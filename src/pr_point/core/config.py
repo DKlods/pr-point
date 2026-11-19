@@ -79,6 +79,17 @@ class Settings(BaseSettings):
     health_host: str = "127.0.0.1"
     health_port: int = Field(default=8080, ge=1, le=65535)
 
+    # Phase 4 Earn policy. Values are injected from the environment and are
+    # snapshotted onto attempts where they affect money or timing.
+    task_attempt_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+    report_comment_max_length: int = Field(default=500, ge=0, le=2000)
+    report_duplicate_window_minutes: int = Field(default=60, ge=0, le=1440)
+    rate_limit_start_per_minute: int = Field(default=5, ge=1, le=600)
+    rate_limit_verify_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_report_per_hour: int = Field(default=5, ge=1, le=600)
+    rate_limit_hide_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_callback_per_minute: int = Field(default=60, ge=1, le=6000)
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:

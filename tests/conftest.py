@@ -49,6 +49,14 @@ SETTINGS_ENV_VARS = (
     "WORKER_HEARTBEAT_TTL_SECONDS",
     "HEALTH_HOST",
     "HEALTH_PORT",
+    "TASK_ATTEMPT_TTL_MINUTES",
+    "REPORT_COMMENT_MAX_LENGTH",
+    "REPORT_DUPLICATE_WINDOW_MINUTES",
+    "RATE_LIMIT_START_PER_MINUTE",
+    "RATE_LIMIT_VERIFY_PER_MINUTE",
+    "RATE_LIMIT_REPORT_PER_HOUR",
+    "RATE_LIMIT_HIDE_PER_MINUTE",
+    "RATE_LIMIT_CALLBACK_PER_MINUTE",
     "PR_POINT_TEST_DATABASE_URL",
     "PR_POINT_TEST_REDIS_URL",
 )
@@ -122,7 +130,12 @@ async def clean_db(db_engine: AsyncEngine) -> None:
         await connection.execute(
             text(
                 "TRUNCATE TABLE users, wallet_accounts, ledger_transactions, "
-                "ledger_entries, referral_rewards, referral_carries "
+                "ledger_entries, referral_rewards, referral_carries, "
+                "campaigns, campaign_countries, campaign_funding_operations, "
+                "campaign_refund_operations, tasks, task_attempts, task_completions, "
+                "task_submissions, user_hidden_tasks, reports, notification_outbox, "
+                "fee_waivers, managed_chats, processed_updates, "
+                "auto_campaigns, auto_campaign_posts "
                 "RESTART IDENTITY CASCADE"
             )
         )

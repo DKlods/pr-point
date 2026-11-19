@@ -20,7 +20,9 @@ from pr_point.core.i18n import i18n
 from pr_point.core.locales import LocaleResolver, TelegramLocaleResolver
 from pr_point.core.shutdown import install_stop_handlers
 from pr_point.infrastructure.db import Database
+from pr_point.infrastructure.rate_limit import RateLimiter
 from pr_point.infrastructure.redis import RedisClient
+from pr_point.infrastructure.telegram import TelegramGateway
 
 if TYPE_CHECKING:
     from pr_point.core.config import Settings
@@ -64,7 +66,13 @@ def build_bot(settings: Settings, token: str) -> Bot:
     )
 
 
-def build_dispatcher(settings: Settings, *, session_factory=None) -> Dispatcher:
+def build_dispatcher(
+    settings: Settings,
+    *,
+    session_factory=None,
+    rate_limiter=None,
+    telegram_gateway: TelegramGateway | None = None,
+) -> Dispatcher:
     """Create a dispatcher with storage, user resolution, localization, and routers.
 
     ``session_factory`` is optional so ``--check`` can validate imports and the
@@ -72,6 +80,8 @@ def build_dispatcher(settings: Settings, *, session_factory=None) -> Dispatcher:
     """
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher["settings"] = settings
+    dispatcher["rate_limiter"] = rate_limiter
+    dispatcher["telegram_gateway"] = telegram_gateway
 
     if session_factory is not None:
         dispatcher["session_factory"] = session_factory
@@ -93,7 +103,11 @@ async def run_bot(settings: Settings, token: str) -> None:
     redis_client = RedisClient(settings)
     health = HealthServer(settings, database, redis_client)
     bot = build_bot(settings, token)
-    dispatcher = build_dispatcher(settings, session_factory=database.session_factory)
+    dispatcher = build_dispatcher(
+        settings,
+        session_factory=database.session_factory,
+        rate_limiter=RateLimiter(redis_client.client),
+    )
     stop_event = asyncio.Event()
     restore_handlers = install_stop_handlers(stop_event)
     polling: asyncio.Task[None] | None = None
@@ -133,6 +147,7 @@ async def run_bot(settings: Settings, token: str) -> None:
                 polling_timeout=settings.polling_timeout_seconds,
                 handle_signals=False,
                 close_bot_session=False,
+                allowed_updates=["message", "callback_query", "my_chat_member"],
             ),
             name="bot-polling",
         )

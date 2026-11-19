@@ -245,6 +245,24 @@ Requirement IDs are used by `docs/TEST_PLAN.md`.
 - Re-check via API where supported; otherwise declare manual verification.
 - On failure, release the reserve to the campaign (or owner if the campaign is closed). Never create a negative user balance or claw back spent Points.
 
+### 5.3 Phase 4 delivered behaviour (subscription tasks)
+
+Phase 4 implements `subscribe_channel` and `subscribe_group` end to end; every other task type remains unavailable and is not shown as a fake catalogue item.
+
+- **Catalogue** — separate Channels and Groups entries, real eligible counts, stable newest-first pagination, page/per-page display, and category-specific empty states. A task with an active attempt stays visible so the user can reach Check. Hidden and completed tasks are excluded. Eligibility is computed from active task/campaign status, target type, remaining capacity, campaign escrow, owner, Premium, country, and prior completion.
+- **Card** — target, instructions, performer reward, verification description, retention, country/premium targeting, status, and Start or Check. Viewing a card reserves nothing.
+- **Explicit Start** — validates the task/campaign, capacity, escrow, self-task, prior completion, active attempt, Premium, country, and target chat/type; then resolves the target, confirms the bot is an administrator, and checks the user's current membership. Only after these pass does it create the attempt and reserve the gross amount in one transaction.
+- **Already subscribed** — `member`, `administrator`, or `creator` means no reward is due for an existing subscription, so Start is refused without a reservation.
+- **Verification** — official `getChatMember`. `restricted` requires `is_member=true`. Channel `left`/`kicked` are "not subscribed". For groups, `left` is shown as an unverified/pending join state and never pays until Telegram reports admitted membership.
+- **Failures** — 429, network, and 5xx are temporary: the user is asked to retry, the attempt remains open, and nothing is released or paused. Missing chat, bot removed, and confirmed admin loss pause affected campaigns with `pause_reason=bot_lost_admin` and notify the owner. A generic 400/403 is classified by method and message, not assumed to be permission loss.
+- **Settlement** — locks the attempt/task/campaign/accounts, re-checks ownership, status, capacity, and reservation, resolves the base-rate/waiver decision at settlement, posts balanced integer entries, creates exactly one completion and one `task_attempt_settlement:{attempt_id}` transaction, updates counters/status, records the 10% referral reward (funded or accrued), and enqueues outbox events. Duplicate confirmation returns the existing completion.
+- **Release and expiry** — permanent failure, cancellation, unavailability, or expiry closes the attempt and releases the reservation exactly once to campaign escrow. The worker also expires due attempts. Draining blocks new attempts while outstanding attempts may still settle or release.
+- **Access restoration** — `my_chat_member` updates access metadata but never auto-resumes a paused campaign; the owner must act and pass fresh verification.
+- **Country and Premium** — only the explicitly stored `users.country_code` and stored `is_premium` attribute are used; geolocation is never inferred.
+- **Hide/report** — Hide is idempotent and changes no money/state. Report stores a localized reason with an optional bounded comment, is linked to task/reporter, rejects rapid duplicates, and confirms submission. No full moderation dashboard is added.
+- **Rate limits** — Redis fixed windows guard Start, Check/verification, report, hide, and callback traffic. Values are environment-configurable. PostgreSQL remains authoritative and Redis loss fails closed for these entry points.
+- **Private targets** — invite links are secrets. Phase 4 neither generates invite links nor exposes their full URLs in buttons or logs.
+
 ---
 
 ## 6. Advertise module requirements

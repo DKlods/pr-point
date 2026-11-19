@@ -142,3 +142,336 @@ msgstr "Золотой"
 
 msgid "level.platinum.name"
 msgstr "Платиновый"
+
+msgid "earn.title"
+msgstr "💰 Заработать"
+
+msgid "earn.home.summary"
+msgstr "Доступно заданий: каналы — {channel}, группы — {group}."
+
+msgid "earn.home.country_missing"
+msgstr "Страна не выбрана. Укажите её, чтобы видеть подходящие задания."
+
+msgid "earn.home.country_selected"
+msgstr "Страна: {country}."
+
+msgid "earn.button.channels"
+msgstr "📣 Каналы ({count})"
+
+msgid "earn.button.groups"
+msgstr "👥 Группы ({count})"
+
+msgid "earn.button.country"
+msgstr "🌍 Страна"
+
+msgid "earn.button.menu"
+msgstr "🏠 Главное меню"
+
+msgid "earn.button.previous"
+msgstr "← Назад"
+
+msgid "earn.button.next"
+msgstr "Вперёд →"
+
+msgid "earn.button.open"
+msgstr "Открыть"
+
+msgid "earn.button.start"
+msgstr "Начать задание"
+
+msgid "earn.button.check.channel"
+msgstr "Проверить подписку"
+
+msgid "earn.button.check.group"
+msgstr "Проверить участие"
+
+msgid "earn.button.hide"
+msgstr "Скрыть"
+
+msgid "earn.button.report"
+msgstr "Пожаловаться"
+
+msgid "earn.category.channel"
+msgstr "Канал"
+
+msgid "earn.category.group"
+msgstr "Группа"
+
+msgid "earn.list.title.channel"
+msgstr "📣 Задания по каналам"
+
+msgid "earn.list.title.group"
+msgstr "👥 Задания по группам"
+
+msgid "earn.list.page"
+msgstr "Страница {page} из {pages} · заданий: {total}"
+
+msgid "earn.list.empty.channel"
+msgstr "Подходящих заданий по каналам пока нет."
+
+msgid "earn.list.empty.group"
+msgstr "Подходящих заданий по группам пока нет."
+
+msgid "earn.list.item"
+msgstr "{number}. {title} — {reward} баллов"
+
+msgid "earn.card.title"
+msgstr "Задание: {title}"
+
+msgid "earn.card.category"
+msgstr "Тип: {category}"
+
+msgid "earn.card.target"
+msgstr "Цель: {target}"
+
+msgid "earn.card.instructions"
+msgstr "Что сделать: {instructions}"
+
+msgid "earn.card.reward"
+msgstr "Награда: {reward} баллов"
+
+msgid "earn.card.verification.channel"
+msgstr "Проверка: подписка на канал подтверждается Telegram."
+
+msgid "earn.card.verification.group"
+msgstr "Проверка: участие в группе подтверждается Telegram."
+
+msgid "earn.card.retention"
+msgstr "Сохранить подписку: {days} дн."
+
+msgid "earn.card.no_retention"
+msgstr "Сохранять подписку не требуется."
+
+msgid "earn.card.targeting"
+msgstr "Кому доступно: {countries}"
+
+msgid "earn.card.targeting.all"
+msgstr "все страны"
+
+msgid "earn.card.targeting.premium"
+msgstr "Только для Telegram Premium."
+
+msgid "earn.card.status"
+msgstr "Статус: {status}"
+
+msgid "earn.card.active_attempt"
+msgstr "Задание уже начато. Выполните его и нажмите проверку."
+
+msgid "earn.card.start_hint"
+msgstr "Нажмите «Начать задание» только когда будете готовы выполнить его сейчас."
+
+msgid "earn.start.created"
+msgstr "Задание начато. На выполнение отведено {minutes} мин."
+
+msgid "earn.start.already_active"
+msgstr "Это задание уже начато. Завершите его и нажмите проверку."
+
+msgid "earn.verify.rate_limited"
+msgstr "Слишком много проверок. Повторите через {seconds} с."
+
+msgid "earn.verify.temporary"
+msgstr "Telegram временно недоступен. Попробуйте проверить ещё раз позже."
+
+msgid "earn.verify.access_lost"
+msgstr "Бот потерял доступ к цели. Задание приостановлено."
+
+msgid "earn.verify.expired"
+msgstr "Срок выполнения задания истёк. Резерв возвращён кампании."
+
+msgid "earn.verify.success"
+msgstr "Готово! Начислено {reward} баллов."
+
+msgid "earn.verify.already_settled"
+msgstr "Это задание уже засчитано."
+
+msgid "earn.verify.invalid"
+msgstr "Проверка невозможна. Резерв возвращён кампании."
+
+msgid "earn.verify.pending_group"
+msgstr "Заявка на вступление ещё не подтверждена. Дождитесь одобрения и проверьте снова."
+
+msgid "earn.verify.not_member.channel"
+msgstr "Подписка на «{target}» не найдена. Подпишитесь и проверьте снова."
+
+msgid "earn.verify.not_member.group"
+msgstr "Участие в «{target}» не найдено. Вступите и проверьте снова."
+
+msgid "earn.error.task_not_found"
+msgstr "Задание не найдено."
+
+msgid "earn.error.task_not_available"
+msgstr "Задание сейчас недоступно."
+
+msgid "earn.error.already_completed"
+msgstr "Вы уже выполнили это задание."
+
+msgid "earn.error.already_subscribed"
+msgstr "Вы уже подписаны. Награда за существующую подписку не начисляется."
+
+msgid "earn.error.campaign_exhausted"
+msgstr "Свободных мест или бюджета больше нет."
+
+msgid "earn.error.not_eligible"
+msgstr "Вы не подходите под условия задания."
+
+msgid "earn.error.report_duplicate"
+msgstr "Вы уже отправили жалобу на это задание недавно."
+
+msgid "earn.error.already_active"
+msgstr "Задание уже начато."
+
+msgid "earn.error.attempt_not_found"
+msgstr "Попытка не найдена."
+
+msgid "earn.error.attempt_not_active"
+msgstr "Попытка уже завершена."
+
+msgid "earn.error.unavailable"
+msgstr "Действие временно недоступно. Попробуйте позже."
+
+msgid "earn.hide.done"
+msgstr "Задание скрыто."
+
+msgid "earn.report.title"
+msgstr "Выберите причину жалобы."
+
+msgid "earn.report.reason.spam"
+msgstr "Спам"
+
+msgid "earn.report.reason.misleading"
+msgstr "Вводит в заблуждение"
+
+msgid "earn.report.reason.prohibited"
+msgstr "Запрещённый контент"
+
+msgid "earn.report.reason.broken_target"
+msgstr "Ссылка или цель не работает"
+
+msgid "earn.report.reason.other"
+msgstr "Другое"
+
+msgid "earn.report.comment_prompt"
+msgstr "Отправьте короткий комментарий (до {max_length} символов) или пропустите этот шаг."
+
+msgid "earn.report.skip"
+msgstr "Пропустить комментарий"
+
+msgid "earn.report.submitted"
+msgstr "Жалоба отправлена. Спасибо!"
+
+msgid "earn.report.too_long"
+msgstr "Комментарий слишком длинный. Максимум — {max_length} символов."
+
+msgid "earn.country.title"
+msgstr "🌍 Страна"
+
+msgid "earn.country.missing"
+msgstr "Страна пока не выбрана."
+
+msgid "earn.country.current"
+msgstr "Текущая страна: {country}."
+
+msgid "earn.country.hint"
+msgstr "Выберите страну вручную. Мы не определяем её по геолокации."
+
+msgid "earn.country.saved"
+msgstr "Страна сохранена."
+
+msgid "rate.limited"
+msgstr "Слишком много запросов. Повторите через {seconds} с."
+
+msgid "rate.unavailable"
+msgstr "Ограничитель запросов временно недоступен. Попробуйте позже."
+
+msgid "status.active"
+msgstr "активно"
+
+msgid "status.paused"
+msgstr "приостановлено"
+
+msgid "status.completed"
+msgstr "завершено"
+
+msgid "status.draft"
+msgstr "черновик"
+
+msgid "status.cancelled"
+msgstr "отменено"
+
+msgid "status.rejected"
+msgstr "отклонено"
+
+msgid "status.unavailable"
+msgstr "недоступно"
+
+msgid "country.RU"
+msgstr "Россия"
+
+msgid "country.KZ"
+msgstr "Казахстан"
+
+msgid "country.BY"
+msgstr "Беларусь"
+
+msgid "country.UA"
+msgstr "Украина"
+
+msgid "country.UZ"
+msgstr "Узбекистан"
+
+msgid "country.KG"
+msgstr "Кыргызстан"
+
+msgid "country.TJ"
+msgstr "Таджикистан"
+
+msgid "country.AM"
+msgstr "Армения"
+
+msgid "country.AZ"
+msgstr "Азербайджан"
+
+msgid "country.GE"
+msgstr "Грузия"
+
+msgid "country.MD"
+msgstr "Молдова"
+
+msgid "country.TR"
+msgstr "Турция"
+
+msgid "country.AE"
+msgstr "ОАЭ"
+
+msgid "country.DE"
+msgstr "Германия"
+
+msgid "country.GB"
+msgstr "Великобритания"
+
+msgid "country.US"
+msgstr "США"
+
+msgid "country.CA"
+msgstr "Канада"
+
+msgid "country.IN"
+msgstr "Индия"
+
+msgid "country.ID"
+msgstr "Индонезия"
+
+msgid "country.BR"
+msgstr "Бразилия"
+
+msgid "notify.task.settled"
+msgstr "Задание #{task_id} засчитано. Начислено {reward} баллов, комиссия {fee}."
+
+msgid "notify.task.released"
+msgstr "Задание #{task_id}: резерв возвращён кампании (статус {status})."
+
+msgid "notify.task.completed_owner"
+msgstr "По кампании выполнено задание #{task_id}."
+
+msgid "notify.bot_lost_admin"
+msgstr "Кампания #{campaign_id}: бот потерял права администратора в чате {chat_id}. Кампания приостановлена."

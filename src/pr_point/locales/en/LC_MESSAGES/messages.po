@@ -142,3 +142,336 @@ msgstr "Gold"
 
 msgid "level.platinum.name"
 msgstr "Platinum"
+
+msgid "earn.title"
+msgstr "💰 Earn"
+
+msgid "earn.home.summary"
+msgstr "Available tasks: channels — {channel}, groups — {group}."
+
+msgid "earn.home.country_missing"
+msgstr "No country selected. Choose one to see matching tasks."
+
+msgid "earn.home.country_selected"
+msgstr "Country: {country}."
+
+msgid "earn.button.channels"
+msgstr "📣 Channels ({count})"
+
+msgid "earn.button.groups"
+msgstr "👥 Groups ({count})"
+
+msgid "earn.button.country"
+msgstr "🌍 Country"
+
+msgid "earn.button.menu"
+msgstr "🏠 Main menu"
+
+msgid "earn.button.previous"
+msgstr "← Back"
+
+msgid "earn.button.next"
+msgstr "Next →"
+
+msgid "earn.button.open"
+msgstr "Open"
+
+msgid "earn.button.start"
+msgstr "Start task"
+
+msgid "earn.button.check.channel"
+msgstr "Check subscription"
+
+msgid "earn.button.check.group"
+msgstr "Check membership"
+
+msgid "earn.button.hide"
+msgstr "Hide"
+
+msgid "earn.button.report"
+msgstr "Report"
+
+msgid "earn.category.channel"
+msgstr "Channel"
+
+msgid "earn.category.group"
+msgstr "Group"
+
+msgid "earn.list.title.channel"
+msgstr "📣 Channel tasks"
+
+msgid "earn.list.title.group"
+msgstr "👥 Group tasks"
+
+msgid "earn.list.page"
+msgstr "Page {page} of {pages} · tasks: {total}"
+
+msgid "earn.list.empty.channel"
+msgstr "No matching channel tasks yet."
+
+msgid "earn.list.empty.group"
+msgstr "No matching group tasks yet."
+
+msgid "earn.list.item"
+msgstr "{number}. {title} — {reward} Points"
+
+msgid "earn.card.title"
+msgstr "Task: {title}"
+
+msgid "earn.card.category"
+msgstr "Type: {category}"
+
+msgid "earn.card.target"
+msgstr "Target: {target}"
+
+msgid "earn.card.instructions"
+msgstr "What to do: {instructions}"
+
+msgid "earn.card.reward"
+msgstr "Reward: {reward} Points"
+
+msgid "earn.card.verification.channel"
+msgstr "Verification: channel subscription is confirmed by Telegram."
+
+msgid "earn.card.verification.group"
+msgstr "Verification: group membership is confirmed by Telegram."
+
+msgid "earn.card.retention"
+msgstr "Keep the subscription: {days} days."
+
+msgid "earn.card.no_retention"
+msgstr "No retention period is required."
+
+msgid "earn.card.targeting"
+msgstr "Available to: {countries}"
+
+msgid "earn.card.targeting.all"
+msgstr "all countries"
+
+msgid "earn.card.targeting.premium"
+msgstr "Telegram Premium only."
+
+msgid "earn.card.status"
+msgstr "Status: {status}"
+
+msgid "earn.card.active_attempt"
+msgstr "This task is already started. Complete it and press check."
+
+msgid "earn.card.start_hint"
+msgstr "Press “Start task” only when you are ready to do it now."
+
+msgid "earn.start.created"
+msgstr "Task started. You have {minutes} minutes to complete it."
+
+msgid "earn.start.already_active"
+msgstr "This task is already started. Complete it and press check."
+
+msgid "earn.verify.rate_limited"
+msgstr "Too many checks. Try again in {seconds} s."
+
+msgid "earn.verify.temporary"
+msgstr "Telegram is temporarily unavailable. Try checking again later."
+
+msgid "earn.verify.access_lost"
+msgstr "The bot lost access to the target. The task was paused."
+
+msgid "earn.verify.expired"
+msgstr "The task time limit expired. The reservation was returned to the campaign."
+
+msgid "earn.verify.success"
+msgstr "Done! {reward} Points credited."
+
+msgid "earn.verify.already_settled"
+msgstr "This task has already been credited."
+
+msgid "earn.verify.invalid"
+msgstr "Verification is not possible. The reservation was returned to the campaign."
+
+msgid "earn.verify.pending_group"
+msgstr "The join request is not approved yet. Wait for approval and check again."
+
+msgid "earn.verify.not_member.channel"
+msgstr "No subscription to “{target}” found. Subscribe and check again."
+
+msgid "earn.verify.not_member.group"
+msgstr "No membership in “{target}” found. Join and check again."
+
+msgid "earn.error.task_not_found"
+msgstr "Task not found."
+
+msgid "earn.error.task_not_available"
+msgstr "This task is not available right now."
+
+msgid "earn.error.already_completed"
+msgstr "You have already completed this task."
+
+msgid "earn.error.already_subscribed"
+msgstr "You are already subscribed. Rewards are not paid for existing subscriptions."
+
+msgid "earn.error.campaign_exhausted"
+msgstr "No free slots or budget remain."
+
+msgid "earn.error.not_eligible"
+msgstr "You do not match the task requirements."
+
+msgid "earn.error.report_duplicate"
+msgstr "You have already reported this task recently."
+
+msgid "earn.error.already_active"
+msgstr "The task is already started."
+
+msgid "earn.error.attempt_not_found"
+msgstr "Attempt not found."
+
+msgid "earn.error.attempt_not_active"
+msgstr "This attempt is already closed."
+
+msgid "earn.error.unavailable"
+msgstr "This action is temporarily unavailable. Please try again later."
+
+msgid "earn.hide.done"
+msgstr "Task hidden."
+
+msgid "earn.report.title"
+msgstr "Choose a report reason."
+
+msgid "earn.report.reason.spam"
+msgstr "Spam"
+
+msgid "earn.report.reason.misleading"
+msgstr "Misleading"
+
+msgid "earn.report.reason.prohibited"
+msgstr "Prohibited content"
+
+msgid "earn.report.reason.broken_target"
+msgstr "Broken link or target"
+
+msgid "earn.report.reason.other"
+msgstr "Other"
+
+msgid "earn.report.comment_prompt"
+msgstr "Send a short comment (up to {max_length} characters) or skip this step."
+
+msgid "earn.report.skip"
+msgstr "Skip comment"
+
+msgid "earn.report.submitted"
+msgstr "Report submitted. Thank you!"
+
+msgid "earn.report.too_long"
+msgstr "The comment is too long. Maximum is {max_length} characters."
+
+msgid "earn.country.title"
+msgstr "🌍 Country"
+
+msgid "earn.country.missing"
+msgstr "No country selected yet."
+
+msgid "earn.country.current"
+msgstr "Current country: {country}."
+
+msgid "earn.country.hint"
+msgstr "Choose a country manually. We do not infer it from geolocation."
+
+msgid "earn.country.saved"
+msgstr "Country saved."
+
+msgid "rate.limited"
+msgstr "Too many requests. Try again in {seconds} s."
+
+msgid "rate.unavailable"
+msgstr "The rate limiter is temporarily unavailable. Please try again later."
+
+msgid "status.active"
+msgstr "active"
+
+msgid "status.paused"
+msgstr "paused"
+
+msgid "status.completed"
+msgstr "completed"
+
+msgid "status.draft"
+msgstr "draft"
+
+msgid "status.cancelled"
+msgstr "cancelled"
+
+msgid "status.rejected"
+msgstr "rejected"
+
+msgid "status.unavailable"
+msgstr "unavailable"
+
+msgid "country.RU"
+msgstr "Russia"
+
+msgid "country.KZ"
+msgstr "Kazakhstan"
+
+msgid "country.BY"
+msgstr "Belarus"
+
+msgid "country.UA"
+msgstr "Ukraine"
+
+msgid "country.UZ"
+msgstr "Uzbekistan"
+
+msgid "country.KG"
+msgstr "Kyrgyzstan"
+
+msgid "country.TJ"
+msgstr "Tajikistan"
+
+msgid "country.AM"
+msgstr "Armenia"
+
+msgid "country.AZ"
+msgstr "Azerbaijan"
+
+msgid "country.GE"
+msgstr "Georgia"
+
+msgid "country.MD"
+msgstr "Moldova"
+
+msgid "country.TR"
+msgstr "Türkiye"
+
+msgid "country.AE"
+msgstr "UAE"
+
+msgid "country.DE"
+msgstr "Germany"
+
+msgid "country.GB"
+msgstr "United Kingdom"
+
+msgid "country.US"
+msgstr "United States"
+
+msgid "country.CA"
+msgstr "Canada"
+
+msgid "country.IN"
+msgstr "India"
+
+msgid "country.ID"
+msgstr "Indonesia"
+
+msgid "country.BR"
+msgstr "Brazil"
+
+msgid "notify.task.settled"
+msgstr "Task #{task_id} credited. {reward} Points paid, fee {fee}."
+
+msgid "notify.task.released"
+msgstr "Task #{task_id}: the reservation was returned to the campaign (status {status})."
+
+msgid "notify.task.completed_owner"
+msgstr "A completion was recorded for campaign task #{task_id}."
+
+msgid "notify.bot_lost_admin"
+msgstr "Campaign #{campaign_id}: the bot lost administrator rights in chat {chat_id}. The campaign was paused."

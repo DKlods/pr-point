@@ -201,7 +201,8 @@ def test_dispatcher_registers_phase3_wiring() -> None:
     settings = Settings(_env_file=None)
     assert build_dispatcher(settings)["settings"] is settings
     configured = build_dispatcher(settings, session_factory=object())
-    assert len(configured.sub_routers) == 2
+    names = [router.name for router in configured.sub_routers]
+    assert names == ["start", "earn", "menu"]
 
 
 async def test_start_handler_replies_with_localized_menu(clean_db, session_factory) -> None:
@@ -254,7 +255,7 @@ async def test_menu_requires_registration(clean_db, session_factory) -> None:
 
 
 async def test_unavailable_menu_action_is_explicit(clean_db, session_factory) -> None:
-    message = FakeMessage(menu_label("menu.earn", "en"), telegram_user())
+    message = FakeMessage(menu_label("menu.cheques", "en"), telegram_user())
 
     await handle_menu_text(
         message,

@@ -1,23 +1,45 @@
 """Register all user-facing routers."""
 
 from aiogram import Dispatcher, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, StateFilter
 
-from pr_point.bot.callbacks import LocaleCallback, NavCallback
+from pr_point.bot.callbacks import (
+    CountrySelectCallback,
+    EarnPageCallback,
+    LocaleCallback,
+    NavCallback,
+    ReportReasonCallback,
+    ReportSkipCallback,
+    TaskActionCallback,
+)
 
 
 def setup_routers(dispatcher: Dispatcher) -> None:
     """Create fresh routers per dispatcher so tests can build several safely."""
-    from pr_point.bot.handlers import menu, start
+    from pr_point.bot.handlers import earn, menu, start
 
     start_router = Router(name="start")
     start_router.message.register(start.handle_start, CommandStart())
+
+    earn_router = Router(name="earn")
+    earn_router.my_chat_member.register(earn.handle_my_chat_member)
+    earn_router.callback_query.register(earn.handle_earn_page, EarnPageCallback.filter())
+    earn_router.callback_query.register(earn.handle_task_action, TaskActionCallback.filter())
+    earn_router.callback_query.register(earn.handle_country_select, CountrySelectCallback.filter())
+    earn_router.callback_query.register(earn.handle_report_reason, ReportReasonCallback.filter())
+    earn_router.callback_query.register(earn.handle_report_skip, ReportSkipCallback.filter())
+    # A report comment may be any message type; the state filter keeps this
+    # handler from swallowing ordinary chat while no report is in progress.
+    earn_router.message.register(
+        earn.handle_report_comment, StateFilter(earn.EarnStates.waiting_report_comment)
+    )
 
     menu_router = Router(name="menu")
     menu_router.message.register(menu.handle_menu_text)
     menu_router.callback_query.register(menu.handle_nav, NavCallback.filter())
     menu_router.callback_query.register(menu.handle_locale, LocaleCallback.filter())
 
-    # /start must run before the catch-all menu text router.
+    # /start and the stateful report handler must run before the catch-all menu.
     dispatcher.include_router(start_router)
+    dispatcher.include_router(earn_router)
     dispatcher.include_router(menu_router)

@@ -1,4 +1,8 @@
-"""Opaque inline-callback payloads with ownership and staleness checks."""
+"""Opaque inline-callback payloads with ownership and staleness checks.
+
+Every internal action and screen name is language-neutral. Localized labels are
+looked up at render time and are never used as callback identifiers.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +10,17 @@ import time
 
 from aiogram.filters.callback_data import CallbackData
 
+from pr_point.application.earn import COUNTRY_CHOICES, REPORT_REASONS
 from pr_point.core.locales import SUPPORTED_LOCALES
 
 STALE_CALLBACK_SECONDS = 900
 _FUTURE_SKEW_SECONDS = 60
 
-SCREENS: frozenset[str] = frozenset({"account", "language", "menu"})
+SCREENS: frozenset[str] = frozenset(
+    {"account", "language", "menu", "earn", "earn_channel", "earn_group", "country"}
+)
+EARN_CATEGORIES: frozenset[str] = frozenset({"channel", "group"})
+TASK_ACTIONS: frozenset[str] = frozenset({"view", "start", "check", "hide", "report", "back"})
 
 
 class NavCallback(CallbackData, prefix="nav"):
@@ -22,6 +31,42 @@ class NavCallback(CallbackData, prefix="nav"):
 
 class LocaleCallback(CallbackData, prefix="loc"):
     locale: str
+    owner: int
+    issued: int
+
+
+class EarnPageCallback(CallbackData, prefix="ep"):
+    category: str
+    page: int
+    owner: int
+    issued: int
+
+
+class TaskActionCallback(CallbackData, prefix="ta"):
+    action: str
+    task_id: int
+    category: str
+    page: int
+    owner: int
+    issued: int
+
+
+class ReportReasonCallback(CallbackData, prefix="rr"):
+    task_id: int
+    reason: str
+    category: str
+    page: int
+    owner: int
+    issued: int
+
+
+class CountrySelectCallback(CallbackData, prefix="cs"):
+    code: str
+    owner: int
+    issued: int
+
+
+class ReportSkipCallback(CallbackData, prefix="rs"):
     owner: int
     issued: int
 
@@ -50,26 +95,154 @@ def locale_callback(locale: str, telegram_id: int, *, issued: int | None = None)
     )
 
 
+def earn_page_callback(
+    category: str,
+    page: int,
+    telegram_id: int,
+    *,
+    issued: int | None = None,
+) -> EarnPageCallback:
+    if category not in EARN_CATEGORIES:
+        raise ValueError(f"unknown category: {category}")
+    return EarnPageCallback(
+        category=category,
+        page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def task_action_callback(
+    action: str,
+    task_id: int,
+    category: str,
+    page: int,
+    telegram_id: int,
+    *,
+    issued: int | None = None,
+) -> TaskActionCallback:
+    if action not in TASK_ACTIONS:
+        raise ValueError(f"unknown task action: {action}")
+    if category not in EARN_CATEGORIES:
+        raise ValueError(f"unknown category: {category}")
+    return TaskActionCallback(
+        action=action,
+        task_id=task_id,
+        category=category,
+        page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def report_reason_callback(
+    task_id: int,
+    reason: str,
+    category: str,
+    page: int,
+    telegram_id: int,
+    *,
+    issued: int | None = None,
+) -> ReportReasonCallback:
+    if reason not in REPORT_REASONS:
+        raise ValueError(f"unknown report reason: {reason}")
+    if category not in EARN_CATEGORIES:
+        raise ValueError(f"unknown category: {category}")
+    return ReportReasonCallback(
+        task_id=task_id,
+        reason=reason,
+        category=category,
+        page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def country_callback(
+    code: str, telegram_id: int, *, issued: int | None = None
+) -> CountrySelectCallback:
+    if code not in COUNTRY_CHOICES:
+        raise ValueError(f"unknown country: {code}")
+    return CountrySelectCallback(
+        code=code,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def report_skip_callback(telegram_id: int, *, issued: int | None = None) -> ReportSkipCallback:
+    return ReportSkipCallback(
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
 def _fresh(issued: int, now: int) -> bool:
     age = now - issued
     return -_FUTURE_SKEW_SECONDS <= age <= STALE_CALLBACK_SECONDS
 
 
-def is_valid_nav(callback: NavCallback, actor_telegram_id: int, now: int | None = None) -> bool:
+def _owned_and_fresh(owner: int, issued: int, actor: int, now: int | None) -> bool:
     current = issued_now() if now is None else now
-    return (
-        callback.screen in SCREENS
-        and callback.owner == actor_telegram_id
-        and _fresh(callback.issued, current)
+    return owner == actor and _fresh(issued, current)
+
+
+def is_valid_nav(callback: NavCallback, actor_telegram_id: int, now: int | None = None) -> bool:
+    return callback.screen in SCREENS and _owned_and_fresh(
+        callback.owner, callback.issued, actor_telegram_id, now
     )
 
 
 def is_valid_locale(
     callback: LocaleCallback, actor_telegram_id: int, now: int | None = None
 ) -> bool:
-    current = issued_now() if now is None else now
-    return (
-        callback.locale in SUPPORTED_LOCALES
-        and callback.owner == actor_telegram_id
-        and _fresh(callback.issued, current)
+    return callback.locale in SUPPORTED_LOCALES and _owned_and_fresh(
+        callback.owner, callback.issued, actor_telegram_id, now
     )
+
+
+def is_valid_earn_page(
+    callback: EarnPageCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return (
+        callback.category in EARN_CATEGORIES
+        and callback.page >= 1
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def is_valid_task_action(
+    callback: TaskActionCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return (
+        callback.action in TASK_ACTIONS
+        and callback.category in EARN_CATEGORIES
+        and callback.task_id > 0
+        and callback.page >= 1
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def is_valid_report_reason(
+    callback: ReportReasonCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return (
+        callback.reason in REPORT_REASONS
+        and callback.category in EARN_CATEGORIES
+        and callback.task_id > 0
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def is_valid_country(
+    callback: CountrySelectCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return callback.code in COUNTRY_CHOICES and _owned_and_fresh(
+        callback.owner, callback.issued, actor_telegram_id, now
+    )
+
+
+def is_valid_report_skip(
+    callback: ReportSkipCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)

@@ -293,3 +293,50 @@ On `429`, read `retry_after` and reschedule. Do not busy-loop. Use outbox thrott
 - [x] No country/timezone assumption.
 - [x] No screenshot overclaim.
 - [ ] Live staging verification with a real bot (later phase).
+
+---
+
+## 8. Phase 4 implementation record
+
+### 8.1 Update subscription
+
+`allowed_updates` is explicit: `message`, `callback_query`, `my_chat_member`. `my_chat_member` is handled from the bot's own membership update, not from user membership updates.
+
+### 8.2 Membership interpretation
+
+| `getChatMember` status | `is_member` | Channel | Group |
+|---|---|---|---|
+| `member` | any | pass | pass |
+| `administrator` | any | pass | pass |
+| `creator` | any | pass | pass |
+| `restricted` | `true` | pass | pass |
+| `restricted` | `false` | not subscribed | not admitted |
+| `left` | — | not subscribed | join request/unverified |
+| `kicked` | — | not subscribed | not admitted |
+
+A `left` status cannot prove whether a join request is pending. Phase 4 therefore never pays a group task on `left`; the user must retry after Telegram reports admitted membership.
+
+### 8.3 Error classification
+
+Classification uses the failing method plus the Bot API message:
+
+| Condition | Class | Product result |
+|---|---|---|
+| `429` / `TelegramRetryAfter` | `rate_limited` | temporary retry message with `retry_after` |
+| network exception | `network` | temporary retry message |
+| 5xx / `TelegramServerError` | `server` | temporary retry message |
+| chat missing / `peer_id_invalid` | `chat_not_found` | pause target, owner notice |
+| bot kicked/not a member/blocked | `bot_removed` | pause target, owner notice |
+| explicit rights/administrator failure | `bot_not_admin` | pause target, owner notice |
+| invalid participant/user | `invalid_request` | no reward, attempt released |
+| other 400/403/unknown | `unknown` | permanent failure, no reward |
+
+A generic 400/403 is not automatically treated as permission loss. Temporary classes never pause a campaign, release a reservation, or turn into a successful completion.
+
+### 8.4 Live verification status
+
+No real bot token or controlled test chat was available. Live Telegram membership verification was **not executed**. All verification tests in this phase use injected/mocked gateway responses and are reported separately from live results. The manual staging checklist is in `docs/TEST_PLAN.md` §15.
+
+### 8.5 Private invite links
+
+Bot API cannot discover a private chat without an invite link or prior context. Phase 4 does not call `createChatInviteLink` and does not expose stored invite links in buttons or logs. Targets whose URL is a `/+…` or `/joinchat/…` link are shown without an Open button.

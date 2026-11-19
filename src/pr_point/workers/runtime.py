@@ -1,8 +1,4 @@
-"""Worker process: heartbeat loop and graceful shutdown.
-
-Phase 1 intentionally has no jobs. Phase 2+ registers outbox/notification
-handlers; the loop and shutdown contract stay the same.
-"""
+"""Worker process: heartbeat loop, attempt expiry, outbox delivery, shutdown."""
 
 from __future__ import annotations
 
@@ -11,8 +7,13 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from pr_point.application.outbox import process_due_notifications
+from pr_point.application.settlement import expire_due_attempts
+from pr_point.bot.app import build_bot
+from pr_point.core.config import ConfigurationError
 from pr_point.core.shutdown import install_stop_handlers
 from pr_point.infrastructure.db import Database
+from pr_point.infrastructure.notifications import BotNotificationSender
 from pr_point.infrastructure.redis import RedisClient
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ async def _heartbeat(redis_client: RedisClient, ttl: int) -> None:
 async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
     database = Database(settings)
     redis_client = RedisClient(settings)
+    bot = None
+    sender = None
     try:
         try:
             await database.ping()
@@ -45,9 +48,26 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
                 "and check DATABASE_URL/REDIS_URL."
             ) from exc
 
+        try:
+            bot = build_bot(settings, settings.require_bot_token())
+            sender = BotNotificationSender(bot)
+        except ConfigurationError:
+            logger.warning("worker.notifications_disabled reason=bot_token_missing")
+
         logger.info("worker.started")
         while not stop_event.is_set():
             await _heartbeat(redis_client, settings.worker_heartbeat_ttl_seconds)
+            try:
+                expired = await expire_due_attempts(database.session_factory)
+                if expired:
+                    logger.info("worker.attempts_expired count=%s", expired)
+                if sender is not None:
+                    delivered = await process_due_notifications(database.session_factory, sender)
+                    if delivered:
+                        logger.info("worker.notifications_delivered count=%s", delivered)
+            except Exception:
+                # A job failure must not stop the loop or lose the heartbeat.
+                logger.exception("worker.job_failed")
             try:
                 await asyncio.wait_for(
                     stop_event.wait(),
@@ -56,6 +76,8 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
             except TimeoutError:
                 continue
     finally:
+        if bot is not None:
+            await bot.session.close()
         await database.close()
         await redis_client.close()
         logger.info("worker.stopped")

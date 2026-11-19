@@ -4,8 +4,23 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from pr_point.application.earn import (
+    COUNTRY_CHOICES,
+    REPORT_REASONS,
+    EarnPage,
+    EarnTaskCard,
+)
 from pr_point.application.users import ProfileView
-from pr_point.bot.callbacks import LocaleCallback, issued_now, nav_callback
+from pr_point.bot.callbacks import (
+    LocaleCallback,
+    country_callback,
+    earn_page_callback,
+    issued_now,
+    nav_callback,
+    report_reason_callback,
+    report_skip_callback,
+    task_action_callback,
+)
 from pr_point.core.i18n import translate
 from pr_point.core.locales import SUPPORTED_LOCALES
 
@@ -138,3 +153,370 @@ def language_keyboard(current_locale: str, telegram_id: int) -> InlineKeyboardMa
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def country_name(code: str, locale: str) -> str:
+    key = f"country.{code}"
+    text = translate(key, locale=locale)
+    return code if text == key else text
+
+
+def _category_label(category: str, locale: str) -> str:
+    return translate(f"earn.category.{category}", locale=locale)
+
+
+def _status_label(status: str, locale: str) -> str:
+    key = f"status.{status}"
+    text = translate(key, locale=locale)
+    return status if text == key else text
+
+
+def render_earn_home(locale: str, channel: int, group: int, country: str | None) -> str:
+    lines = [
+        translate("earn.title", locale=locale),
+        translate("earn.home.summary", locale=locale, channel=channel, group=group),
+    ]
+    if country is None:
+        lines.append(translate("earn.home.country_missing", locale=locale))
+    else:
+        lines.append(
+            translate(
+                "earn.home.country_selected",
+                locale=locale,
+                country=country_name(country, locale),
+            )
+        )
+    return "\n".join(lines)
+
+
+def earn_home_keyboard(
+    locale: str, telegram_id: int, channel: int, group: int
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.channels", locale=locale, count=channel),
+                    callback_data=earn_page_callback("channel", 1, telegram_id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("earn.button.groups", locale=locale, count=group),
+                    callback_data=earn_page_callback("group", 1, telegram_id).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.country", locale=locale),
+                    callback_data=nav_callback("country", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_earn_page(page: EarnPage, locale: str) -> str:
+    lines = [
+        translate(f"earn.list.title.{page.category}", locale=locale),
+        translate(
+            "earn.list.page",
+            locale=locale,
+            page=page.page,
+            pages=page.pages,
+            total=page.total,
+        ),
+    ]
+    if not page.items:
+        lines.append(translate(f"earn.list.empty.{page.category}", locale=locale))
+        return "\n".join(lines)
+    offset = (page.page - 1) * page.page_size
+    for index, card in enumerate(page.items, start=offset + 1):
+        lines.append(
+            translate(
+                "earn.list.item",
+                locale=locale,
+                number=index,
+                title=card.title,
+                reward=card.reward_points,
+            )
+        )
+    return "\n".join(lines)
+
+
+def earn_page_keyboard(page: EarnPage, locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    authenticated = issued_now()
+    for card in page.items:
+        label = card.title if len(card.title) <= 40 else card.title[:39] + "…"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=task_action_callback(
+                        "view",
+                        card.task_id,
+                        page.category,
+                        page.page,
+                        telegram_id,
+                        issued=authenticated,
+                    ).pack(),
+                )
+            ]
+        )
+    navigation: list[InlineKeyboardButton] = []
+    if page.has_previous:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("earn.button.previous", locale=locale),
+                callback_data=earn_page_callback(
+                    page.category, page.page - 1, telegram_id, issued=authenticated
+                ).pack(),
+            )
+        )
+    if page.has_next:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("earn.button.next", locale=locale),
+                callback_data=earn_page_callback(
+                    page.category, page.page + 1, telegram_id, issued=authenticated
+                ).pack(),
+            )
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=nav_callback("earn", telegram_id, issued=authenticated).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=authenticated).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_task_card(card: EarnTaskCard, locale: str) -> str:
+    countries = (
+        ", ".join(country_name(code, locale) for code in card.countries)
+        if card.countries
+        else translate("earn.card.targeting.all", locale=locale)
+    )
+    retention = (
+        translate("earn.card.retention", locale=locale, days=card.retention_days)
+        if card.retention_days
+        else translate("earn.card.no_retention", locale=locale)
+    )
+    lines = [
+        translate("earn.card.title", locale=locale, title=card.title),
+        translate(
+            "earn.card.category",
+            locale=locale,
+            category=_category_label(card.category, locale),
+        ),
+        translate("earn.card.target", locale=locale, target=card.title),
+        translate("earn.card.instructions", locale=locale, instructions=card.instructions),
+        translate("earn.card.reward", locale=locale, reward=card.reward_points),
+        translate(
+            f"earn.card.verification.{card.category}",
+            locale=locale,
+        ),
+        retention,
+        translate("earn.card.targeting", locale=locale, countries=countries),
+        translate(
+            "earn.card.status", locale=locale, status=_status_label(card.task_status, locale)
+        ),
+    ]
+    if card.premium_only:
+        lines.append(translate("earn.card.targeting.premium", locale=locale))
+    if card.existing_attempt_id is not None:
+        lines.append(translate("earn.card.active_attempt", locale=locale))
+    elif card.can_start:
+        lines.append(translate("earn.card.start_hint", locale=locale))
+    return "\n".join(lines)
+
+
+def task_keyboard(
+    card: EarnTaskCard, locale: str, telegram_id: int, *, page: int
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    if card.target_url is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.open", locale=locale),
+                    url=card.target_url,
+                )
+            ]
+        )
+    if card.existing_attempt_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(f"earn.button.check.{card.category}", locale=locale),
+                    callback_data=task_action_callback(
+                        "check", card.task_id, card.category, page, telegram_id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    elif card.can_start:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.start", locale=locale),
+                    callback_data=task_action_callback(
+                        "start", card.task_id, card.category, page, telegram_id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("earn.button.hide", locale=locale),
+                callback_data=task_action_callback(
+                    "hide", card.task_id, card.category, page, telegram_id, issued=issued
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.report", locale=locale),
+                callback_data=task_action_callback(
+                    "report", card.task_id, card.category, page, telegram_id, issued=issued
+                ).pack(),
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=earn_page_callback(
+                    card.category, page, telegram_id, issued=issued
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_country(locale: str, current: str | None) -> str:
+    lines = [translate("earn.country.title", locale=locale)]
+    if current is None:
+        lines.append(translate("earn.country.missing", locale=locale))
+    else:
+        lines.append(
+            translate(
+                "earn.country.current",
+                locale=locale,
+                country=country_name(current, locale),
+            )
+        )
+    lines.append(translate("earn.country.hint", locale=locale))
+    return "\n".join(lines)
+
+
+def country_keyboard(locale: str, telegram_id: int, current: str | None) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    buttons = [
+        InlineKeyboardButton(
+            text=("✅ " if code == current else "") + country_name(code, locale),
+            callback_data=country_callback(code, telegram_id, issued=issued).pack(),
+        )
+        for code in COUNTRY_CHOICES
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=nav_callback("earn", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_report_reasons(locale: str) -> str:
+    return translate("earn.report.title", locale=locale)
+
+
+def report_reasons_keyboard(
+    task_id: int,
+    category: str,
+    page: int,
+    locale: str,
+    telegram_id: int,
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=translate(f"earn.report.reason.{reason}", locale=locale),
+                callback_data=report_reason_callback(
+                    task_id, reason, category, page, telegram_id, issued=issued
+                ).pack(),
+            )
+        ]
+        for reason in REPORT_REASONS
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=task_action_callback(
+                    "view", task_id, category, page, telegram_id, issued=issued
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_report_comment(locale: str, max_length: int) -> str:
+    return translate("earn.report.comment_prompt", locale=locale, max_length=max_length)
+
+
+def report_comment_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.report.skip", locale=locale),
+                    callback_data=report_skip_callback(telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_report_submitted(locale: str) -> str:
+    return translate("earn.report.submitted", locale=locale)

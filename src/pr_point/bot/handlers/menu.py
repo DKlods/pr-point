@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,6 +16,7 @@ from pr_point.bot.callbacks import (
 from pr_point.bot.handlers.common import load_profile, reject_callback
 from pr_point.bot.menu import (
     ACCOUNT_ACTION,
+    EARN_ACTION,
     IMPLEMENTED_ACTIONS,
     action_for_label,
     build_main_menu,
@@ -49,6 +51,7 @@ async def handle_menu_text(
     user=None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
+    state: FSMContext | None = None,
 ) -> None:
     action = action_for_label(message.text)
     if action is None:
@@ -69,8 +72,15 @@ async def handle_menu_text(
         await message.answer(translate("start.registration_required", locale=locale))
         return
 
+    if state is not None:
+        await state.clear()
+
     if action == ACCOUNT_ACTION:
         await _send_account(message, user, session_factory, locale)
+    elif action == EARN_ACTION:
+        from pr_point.bot.handlers.earn import send_earn_home
+
+        await send_earn_home(message, user, session_factory, locale)
 
 
 async def handle_nav(
@@ -79,6 +89,7 @@ async def handle_nav(
     user=None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
+    state: FSMContext | None = None,
 ) -> None:
     if (
         user is None
@@ -88,6 +99,9 @@ async def handle_nav(
     ):
         await reject_callback(callback, locale)
         return
+
+    if state is not None:
+        await state.clear()
 
     if callback_data.screen == "account":
         profile = await load_profile(session_factory, user.id)
@@ -100,6 +114,14 @@ async def handle_nav(
             render_language(locale),
             reply_markup=language_keyboard(locale, callback.from_user.id),
         )
+    elif callback_data.screen == "earn":
+        from pr_point.bot.handlers.earn import edit_earn_home
+
+        await edit_earn_home(callback, user, session_factory, locale)
+    elif callback_data.screen == "country":
+        from pr_point.bot.handlers.earn import show_country_screen
+
+        await show_country_screen(callback, user, session_factory, locale)
     else:
         await callback.message.edit_text(
             render_main_menu(locale),

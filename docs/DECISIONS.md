@@ -400,6 +400,36 @@
 **Why:** Creating rows on arbitrary updates makes a random message look like consent, loses the one-time deep-link context, and lets duplicate deliveries race. Executing referral payouts or cheque claims in Phase 3 would ship financial flows before their controls. Callback ownership/staleness checks prevent a forwarded or replayed button from opening another user's screen or triggering an old action.  
 **Consequences:** Every handler except `/start` must tolerate `user is None` and ask for `/start`. The referral binding is a single nullable FK; rewards remain a later settlement concern. Callback screens need a re-issue path after 15 minutes. Locale reads hit PostgreSQL on every update until the planned Redis cache exists.
 
+### ADR-066 — Attempt escrow owner IDs are reserved before the attempt insert
+
+**Decision:** `task_attempts.id` is `GENERATED ALWAYS`. To create the per-attempt escrow account in the same transaction as the attempt, the service reserves the next sequence value, creates the escrow account with that temporary owner ID, inserts the attempt, then replaces the escrow owner with the real attempt ID before any posting.  
+**Why:** The approved schema requires `wallet_accounts.owner_id` to be non-negative and to match the attempt owner type. Creating a wallet account with a random or reused owner could collide with another attempt's escrow or violate ownership integrity.  
+**Consequences:** Sequence values may have gaps when a Start transaction rolls back; gaps carry no financial meaning. The transaction, not the sequence, remains authoritative for whether an attempt/escrow exists.
+
+### ADR-067 — Temporary Telegram failures never pause, release, or reward
+
+**Decision:** Verification failures are classified by method and Bot API message. `429`, network errors, and 5xx are temporary: the attempt stays open, `verifier_payload.last_check` records the failure, and the user is asked to retry. Only confirmed access loss (`chat_not_found`, `bot_removed`, explicit rights failure) pauses campaigns/tasks. Only a permanent verifier failure or expiry releases the reservation.  
+**Why:** Conflating a transient Telegram outage with permission loss would pause healthy campaigns and release funded reservations; treating it as success would pay for unverified work. The specification forbids both.  
+**Consequences:** A temporary outage can delay a completion until the operator/user retries or the attempt expires. No attempt is punished for a failure outside the user's control. A generic 400/403 is not assumed to mean permission loss.
+
+### ADR-068 — Earn traffic uses configurable Redis fixed windows that fail closed
+
+**Decision:** Start, Check/verification, report, hide, and callback actions call a Redis fixed-window limiter whose limits and windows are settings. Missing or failed Redis returns `unavailable` and the action is refused with a retry message. PostgreSQL still owns all financial and task state.  
+**Why:** Telegram updates and user taps are bursty and untrusted; a dedicated limiter protects both Telegram API quota and the database. Failing open would let an outage amplify uncontrolled Telegram traffic.  
+**Consequences:** A Redis outage temporarily blocks these Earn actions even though financial invariants remain intact. Limits are per scope and subject; tests can inject `DisabledRateLimiter` explicitly. No scattered hardcoded limits are allowed.
+
+### ADR-069 — Active attempts remain listed; completed and hidden tasks do not
+
+**Decision:** The Earn catalogue excludes tasks the user completed or hid, but includes a task with the user's active attempt, marked with `existing_attempt_id` and a Check button. Viewing it does not reserve.  
+**Why:** Hiding an in-progress attempt's card would strand a reservation until expiry and make Check unreachable. Showing completed tasks would invite a second reward that the database correctly rejects.  
+**Consequences:** Listing eligibility and attempt-state rendering must be computed together. A hidden task is excluded even if an old attempt exists; the expiry worker still closes that attempt and releases its reservation.
+
+### ADR-070 — Private invite links are never exposed or generated in Phase 4
+
+**Decision:** Target URLs are rendered only when they are public `http(s)` URLs and are not `/+…`, `/joinchat/…`, or invite-query links. Phase 4 does not call `createChatInviteLink`, does not log full links, and does not add a private-invite management flow.  
+**Why:** Invite links are secrets; leaking one grants chat access. Generating links inside task delivery would also create an unbounded, unrevocable credential flow before the owner/admin controls exist.  
+**Consequences:** A private target without a public username shows no Open button in this phase and is effectively not usable as an Earn target until a later approved private-link flow exists.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

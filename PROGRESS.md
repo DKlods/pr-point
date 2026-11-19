@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 3 complete — awaiting owner review
+**Current phase:** Phase 4 complete — awaiting owner review
 **Last updated:** 19 November 2026
 
-> Phase 2 review corrections are applied, and Phase 3 adds registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Campaigns, task execution, cheque claims, Stars payments, referral payouts, auto-publishing, reporting, and admin screens remain unimplemented and are labelled as unavailable in the menu. Phase 4 has not started.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 adds the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Later task types and the campaign creation UI remain unimplemented and are labelled as unavailable in the menu. Phase 5 has not started.
 
 ---
 
@@ -17,7 +17,7 @@
 | **Phase 1** | Repository and infrastructure skeleton (package, uv lock, config, logging, Compose, health checks, aiogram entrypoint) | **Complete — review pending** |
 | **Phase 2** | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | **Complete — review corrections applied** |
 | **Phase 3** | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | **Complete — review pending** |
-| Phase 4 | Channel/group task verifiers, permission validation, `my_chat_member` pause | Not started |
+| **Phase 4** | Channel/group subscription Earn workflows, `getChatMember`, attempts/escrow, settlement/release, permission-loss pause, hide/report, rate limits | **Complete — review pending** |
 | Phase 5 | View-post flow: timed attempts, persistent timestamps, TTL/expiry, hide/report/next | Not started |
 | Phase 6 | Reaction, bot action, Web App, Boost verifiers and capability checks | Not started |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | Not started |
@@ -361,6 +361,73 @@ Behaviour:
 
 
 
+### 3.5 Phase 4 implementation (19 November 2026)
+
+**Scope delivered — channel and group subscription tasks only**
+
+```text
+src/pr_point/application/earn.py            listing, eligibility, preflight, attempt+reserve, hide/report, country
+src/pr_point/application/verification.py    separate channel/group verifiers over getChatMember
+src/pr_point/application/settlement.py      atomic settlement, fee waiver, referral, exactly-once release, expiry
+src/pr_point/application/chat_access.py     my_chat_member permission-loss pausing and owner notice
+src/pr_point/application/outbox.py          idempotent outbox insert and locked retry processor
+src/pr_point/infrastructure/telegram.py     aiogram gateway + method/context error classification
+src/pr_point/infrastructure/rate_limit.py   Redis fixed-window limiter (fail-closed)
+src/pr_point/infrastructure/notifications.py localized outbox delivery over aiogram
+src/pr_point/bot/handlers/earn.py           Earn screens, Start/Check, hide/report, my_chat_member
+src/pr_point/bot/callbacks.py               signed Earn/task/report/country callbacks
+src/pr_point/bot/screens.py                 localized Earn/list/card/country/report renderers
+src/pr_point/bot/handlers/__init__.py       router registration and FSM routing
+src/pr_point/bot/app.py                     limiter/gateway injection and allowed_updates
+src/pr_point/workers/runtime.py             expiry + outbox jobs each worker cycle
+tests/test_earn_postgres.py                 real-PostgreSQL lifecycle, concurrency, settlement, release
+tests/test_earn_flow.py                     handler flow with a controlled mocked gateway
+tests/test_verification.py                  mocked-Telegram state/error matrix
+tests/test_rate_limit.py                    fake and real Redis limiter tests
+tests/test_earn_ui.py                       RU/EN screens, callbacks, stale/foreign/spam rejection
+tests/test_notifications.py                 localized outbox rendering and failure safety
+```
+
+**Behaviour**
+
+- Earn has separate **Channels** and **Groups** categories with real eligibility counts, stable ordering, page/per-page display, category-specific empty states, Back, and Main Menu. Only subscription task types appear; later types are not invented.
+- Viewing a card never reserves funds. **Start** runs an explicit preflight (task/campaign status, capacity, campaign escrow, self-task, prior completion, active attempt, Premium, country, target chat/type) and only then calls Telegram.
+- Membership is checked before attempt creation. An already-subscribed user is rejected without a reservation. `member`, `administrator`, and `creator` pass; `restricted` passes only with `is_member=true`; `left`/`kicked` do not pay.
+- The attempt and its gross reservation are created in one transaction under task/campaign locks. The attempt snapshots the base fee policy, fee rate, performer share, and verifier context. A repeated Start returns the existing active attempt and never posts a second reserve.
+- Settlement locks the attempt, task, campaign, and wallet accounts; re-checks ownership, status, capacity, and reservation; resolves the fee waiver at `settled_at`; uses integer math; writes a balanced ledger transaction, one completion, task/campaign updates, the 10% referral reward (funded or accrued), and outbox events; then commits.
+- Permanent verification failures close the attempt and release the reservation exactly once back to campaign escrow. Temporary failures (429, network, 5xx) are recorded but never release, close, pause, or reward; the attempt stays recoverable until expiry.
+- Expired attempts are released back to campaign escrow by both Check and the worker expiry job. Draining campaigns accept no new attempts but outstanding attempts may settle or release; `completed` is only set after capacity is reached.
+- `my_chat_member` is explicitly subscribed. Confirmed admin/access loss pauses affected active/draining campaigns and tasks with `pause_reason=bot_lost_admin`, notifies the owner through the outbox, and preserves reservations. Restoration updates access metadata but never auto-resumes.
+- Telegram errors are classified by method and message context; a generic 400/403 is not automatically treated as permission loss.
+- Hide is idempotent through `user_hidden_tasks` and changes no money or task state. Report records a localized reason and optional bounded comment, prevents rapid duplicates, and confirms submission. There is no moderation dashboard.
+- Country targeting uses the stored, explicitly selected `users.country_code`; no geolocation is inferred. Telegram Premium eligibility uses the stored attribute.
+- Start, Check, report, hide, and callback paths are guarded by configurable Redis fixed-window limits. PostgreSQL remains authoritative; Redis failure fails closed for uncontrolled Telegram actions.
+- Private invite URLs (`/+…`, `/joinchat/…`, invite query parameters) are treated as secrets: never turned into buttons, never logged, and never generated.
+- The worker runs expiry and outbox delivery each cycle; delivery failures only change outbox retry state.
+
+**Verification (executed 19 November 2026)**
+
+| Check | Result |
+|---|---|
+| `uv sync --frozen` | passed (lock unchanged) |
+| `ruff check src tests` / `ruff format --check src tests` | passed |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **210 passed** |
+| Real-PostgreSQL Earn tests | 27 passed, including repeated reservation/capacity concurrency |
+| Real Redis limiter test | passed |
+| `alembic check` | no new upgrade operations |
+| Live Telegram membership verification | **not executed — no bot token/controlled chat available** |
+| Mocked Telegram verification | executed; explicitly not equivalent to live verification |
+
+**Known Phase 4 limitations**
+
+- No live Telegram test was possible. The manual staging checklist is in `docs/TEST_PLAN.md` §15.
+- Retention tasks pay at settlement; the multi-day retention hold from the specification remains a later capability.
+- Campaigns are read from existing Phase 2 records only; no campaign creation/wizard or advertiser UI exists.
+- Private invite links are hidden rather than delivered to workers; this phase explicitly does not generate invite links.
+- No referral dashboard, admin reports UI, or public statistics.
+
+---
+
 ## 4. Verified technical baseline
 
 Runtime verification was performed in Docker, not on the host interpreter.
@@ -644,6 +711,32 @@ Each has a safe default and consequence in [`docs/DECISIONS.md`](docs/DECISIONS.
 
 ## 15. Recommended next step
 
-**Owner reviews Phase 2 corrections and Phase 3.** Phase 4 (channel/group task verifiers, permission validation, `my_chat_member` pause) has **not** started, as instructed.
+**Owner reviews Phase 4.** Phase 5 (view-post timed attempts) has **not** started, as instructed.
 
 Do not add later-phase workflows before their recorded phases.
+
+---
+
+## 16. Phase 4 acceptance checklist
+
+- [x] Channel and group workflows remain separate in UI, verifiers, errors, copy, and task types.
+- [x] Earn lists real eligible counts, paginates in stable order, and has category-specific empty states.
+- [x] Cards show target, instructions, reward, verification, retention, targeting, and status.
+- [x] Viewing a card makes no reservation; Start is explicit.
+- [x] Start validates status, capacity, escrow, self-task, prior completion, active attempt, Premium, country, and target.
+- [x] Already-subscribed users are rejected without a reward or reservation.
+- [x] Attempt creation and gross reservation are one transaction; repeated/concurrent Start reserves once.
+- [x] `getChatMember` states and `restricted/is_member` are handled exactly as specified.
+- [x] Temporary Telegram failures never become success, release, or permission loss.
+- [x] Settlement is atomic, exactly-once, integer-based, balanced, and waiver-resolved at settlement.
+- [x] Referral rewards are funded or accrued; no second balance system was introduced.
+- [x] Permanent failure and expiry release exactly once to campaign escrow.
+- [x] Draining blocks new attempts while outstanding attempts settle or release.
+- [x] Permission loss pauses campaigns/tasks, notifies the owner, preserves reservations, and does not auto-resume.
+- [x] Hide is idempotent; report is linked, bounded, duplicate-protected, and confirmed.
+- [x] Start/check/report/hide/callback rate limits are configurable Redis fixed windows and fail closed.
+- [x] RU/EN catalogs have identical IDs and placeholders; language switching does not corrupt attempts.
+- [x] Stale and foreign callbacks are rejected.
+- [x] Real PostgreSQL/Redis tests pass; Ruff, full pytest, and `alembic check` pass.
+- [x] Live Telegram verification is reported as not executed; a staging checklist is provided.
+- [x] No campaign creation UI, later task types, cheques, Stars, referral UI, admin panel, or public Web App was added.

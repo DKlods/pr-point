@@ -482,3 +482,50 @@ File generation alone is not completion.
 - [x] Separate test DB/Redis and privacy rules.
 - [x] Definition of done.
 - [x] Phase 1–3 tests implemented; later-phase tests not started.
+
+---
+
+## 15. Phase 4 executed test record and staging checklist
+
+### 15.1 Executed on 19 November 2026
+
+Environment: Windows/PowerShell; Python 3.14.10 via uv; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`.
+
+| Layer | Tests | Result |
+|---|---|---|
+| Unit — verification states and error classification | `tests/test_verification.py` | passed |
+| Unit — callbacks, stale/foreign ownership, RU/EN screens | `tests/test_earn_ui.py` | passed |
+| Unit — rate limiter (fake Redis) and configuration | `tests/test_rate_limit.py` | passed |
+| Unit — localized outbox sender | `tests/test_notifications.py` | passed |
+| Mocked-Telegram handler flow (Start/already subscribed/temporary/Check/report) | `tests/test_earn_flow.py` | passed |
+| Real PostgreSQL — listing/eligibility/hide/country/pagination | `tests/test_earn_postgres.py` | passed |
+| Real PostgreSQL — attempt/reservation, repeated and concurrent Start | `tests/test_earn_postgres.py` | passed, 5 repeated runs per concurrency case |
+| Real PostgreSQL — settlement, duplicate confirmation, fee waiver, referral funded/accrued | `tests/test_earn_postgres.py` | passed |
+| Real PostgreSQL — release, expiry, unavailable campaign, temporary verification recovery | `tests/test_earn_postgres.py` | passed |
+| Real PostgreSQL — permission loss/restoration, outbox retry/dead-letter | `tests/test_earn_postgres.py` | passed |
+| Real PostgreSQL — language switch during an attempt | `tests/test_earn_postgres.py` | passed |
+| Real Redis — fixed window enforcement | `tests/test_rate_limit.py` | passed |
+| Full suite | `pytest -q` | **210 passed** |
+| Ruff | `ruff check src tests`, `ruff format --check src tests` | passed |
+| Alembic | `alembic check` | no new upgrade operations |
+| Live Telegram | real bot token + controlled channel/group | **not executed — no credentials/test chat available** |
+
+Mocked Telegram responses are **not** counted as live verification.
+
+### 15.2 Manual staging checklist (not executed)
+
+1. Create a controlled test bot and a private test channel plus a test supergroup; add the bot as administrator with member-list access.
+2. Create one funded active channel campaign and one funded active group campaign through a controlled fixture/seed path; never seed production data.
+3. Start the worker with a real `BOT_TOKEN`; confirm `allowed_updates` includes `my_chat_member`.
+4. As a fresh Telegram user, open Earn, verify separate channel/group counts, empty states, pagination, Back, and Main Menu in RU and EN.
+5. Open a card and confirm no attempt or reservation appears in the database. Press Start and confirm one attempt plus one `attempts_reserve` transaction.
+6. Press Start again and confirm no second reservation. Confirm Check before joining returns "not subscribed" for the channel and a pending/unverified message for the group.
+7. Join the channel/group, press Check, and confirm Telegram reports `member`/`administrator`/`creator`; verify one completion and the exact integer split.
+8. Leave and retry Start; confirm an existing-subscription rejection when still a member, and no reward after leaving.
+9. Remove the bot's admin rights and confirm the campaign/task become paused with `bot_lost_admin`, the owner receives an outbox notification, and the reservation remains.
+10. Restore admin rights and confirm the campaign does not auto-resume.
+11. Simulate 429/network/5xx with a controlled proxy or test harness; confirm a retry message, an open attempt, and no release/pause.
+12. Let an attempt expire; confirm the worker releases it once to campaign escrow.
+13. Hide a task and confirm it disappears without money/status changes; submit a report and confirm one linked row and a confirmation message.
+14. Switch RU/EN during an active attempt and confirm the attempt still settles with unchanged amounts.
+15. Exercise report/hide/Start/callback spam and confirm configured Redis rate limits respond with a retry message.

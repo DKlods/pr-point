@@ -1224,3 +1224,80 @@ Rules:
 - [x] Manual review escalation.
 - [x] Bot permission loss/resume.
 - [ ] Implementation and transition tests (later phases).
+
+---
+
+## 24. Phase 4 implementation notes (subscription tasks)
+
+Phase 4 implements the existing approved states without adding tables or enums.
+
+### 24.1 Start, reservation, settlement
+
+```text
+[card view]                         no rows, no reservation
+    |
+    v
+[Start] preflight (task/campaign active, capacity, escrow, owner, completion,
+         Premium, country, target chat/type)          -> reject, no reservation
+    |
+    v
+[Telegram] getChat -> type match; getChatMember(bot) -> admin/creator
+           getChatMember(user) -> membership
+    | temporary (429/network/5xx) -> retry message, no attempt, no pause
+    | access loss -> pause campaign/task + owner outbox, no attempt
+    | already member -> "already subscribed", no attempt
+    v
+[one transaction] insert attempt(active, expires_at) + lock campaign escrow
+                  + post attempts_reserve key task_attempt_reserve:{id}
+    |
+    v
+[Check] lock attempt/task/campaign/accounts
+    | expired -> release to campaign escrow (attempt=expired)
+    | task/campaign unavailable -> release (attempt=failed)
+    | capacity reached -> release (attempt=failed)
+    | membership passes -> settle (attempt=settled, completion, counters,
+      waiver at settled_at, referral, outbox)
+    | permanent verifier failure -> release (attempt=failed)
+    | temporary verifier failure -> record last_check, keep attempt active
+    v
+[worker each cycle] expire_due_attempts -> release exactly once (attempt=expired)
+                    process_due_notifications -> send/retry/dead-letter
+```
+
+Rules implemented:
+
+- The attempt row and the `attempts_reserve` transaction commit together under task/campaign locks.
+- The attempt escrow account is owned by the attempt ID; a sequence value is reserved before insert so no other attempt can share the account.
+- `task_attempt_settlement:{attempt_id}` and `task_attempt_release:{attempt_id}` make settlement/release idempotent. A second terminal call observes `settled`/`failed`/`expired` and returns without posting.
+- Fee waiver selection is evaluated inside settlement using `settled_at`. The attempt's base `fee_rate_bps` remains unchanged as historical evidence.
+- `active` campaigns become `draining` when capacity, escrow, or expiry removes the last usable slot; `completed` is set only when `completed_count` reaches capacity. No new attempt is created from `draining`, but outstanding attempts may settle or release.
+- Referral rewards are created only after a completion exists and are funded from `marketing_budget` when possible; otherwise they are stored as accrued `referral_payable` liability.
+
+### 24.2 Permission loss and restoration
+
+```text
+my_chat_member(new status)
+    |
+    +-- administrator/creator -> update managed chat access metadata only
+    |                            (campaign stays paused; no auto-resume)
+    |
+    +-- member/restricted/left/kicked
+            -> pause ACTIVE/DRAINING campaigns whose target_chat_id matches
+               pause_reason=bot_lost_admin; pause active tasks
+               keep attempt rows and reservations untouched
+               enqueue owner notification through the outbox
+```
+
+A temporary Telegram API failure is not a `my_chat_member` access-loss event and never invokes this transition.
+
+### 24.3 Hide, report, country
+
+- Hide inserts `user_hidden_tasks` with `ON CONFLICT DO NOTHING`; it changes no task, campaign, attempt, or wallet row.
+- Report inserts one `reports` row with `target_type=task`, the reporter, a validated reason, and an optional bounded comment. Open/in-review/escalated reports within the configured window reject rapid duplicates.
+- Country selection writes only `users.country_code` and `country_selected_at` from an explicit selector; there is no geolocation path.
+
+### 24.4 Localization and callbacks
+
+- All new screens, buttons, errors, empty states, expiry/rate-limit messages, country names, and notifications exist in RU and EN with identical message IDs and placeholders.
+- Changing language updates `users.locale`; attempt state, amounts, and expiry live in PostgreSQL and are never rebuilt from localized text.
+- Callback payloads remain language-neutral and include owner and issue time. Foreign or older-than-15-minute callbacks are rejected; a report FSM is cleared by main-menu and section navigation.

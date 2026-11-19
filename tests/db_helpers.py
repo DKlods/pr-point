@@ -11,17 +11,24 @@ from pr_point.domain.enums import (
     CampaignStatus,
     CampaignTargetType,
     LedgerOperationType,
+    StarOrderStatus,
     TaskSourceKind,
     TaskStatus,
     TaskType,
     VerifierMode,
+    WaiverStatus,
     WalletAccountType,
     WalletOwnerType,
 )
 from pr_point.domain.ledger import EntrySpec
 from pr_point.infrastructure.db.ledger import WalletLedgerService
-from pr_point.infrastructure.db.models.campaign import Campaign, Task
+from pr_point.infrastructure.db.models.campaign import (
+    Campaign,
+    CampaignCountry,
+    Task,
+)
 from pr_point.infrastructure.db.models.identity import User
+from pr_point.infrastructure.db.models.payment import FeeWaiver, StarOrder
 from pr_point.infrastructure.db.models.task_execution import (
     TaskAttempt,
     TaskCompletion,
@@ -34,12 +41,17 @@ async def make_user(
     *,
     referral_code: str | None = None,
     referred_by_user_id: int | None = None,
+    country_code: str | None = None,
+    is_premium: bool = False,
+    locale: str = "ru",
 ) -> User:
     user = User(
         telegram_id=telegram_id,
-        locale="ru",
+        locale=locale,
         referral_code=referral_code or f"test-{telegram_id}",
         referred_by_user_id=referred_by_user_id,
+        country_code=country_code,
+        is_premium=is_premium,
     )
     session.add(user)
     await session.flush()
@@ -204,3 +216,116 @@ async def make_settled_completion(
     session.add(completion)
     await session.flush()
     return completion
+
+
+async def make_campaign_task(
+    session: AsyncSession,
+    *,
+    owner: User,
+    task_type: TaskType = TaskType.SUBSCRIBE_CHANNEL,
+    gross: int = 100,
+    max_completions: int = 3,
+    fee_bps: int = 1000,
+    status: CampaignStatus = CampaignStatus.ACTIVE,
+    task_status: TaskStatus = TaskStatus.ACTIVE,
+    chat_id: int = -1001234567890,
+    country_codes: tuple[str, ...] = (),
+    premium_only: bool = False,
+    retention_days: int | None = None,
+    title: str | None = "Test channel",
+    target_url: str | None = "https://t.me/test_channel",
+    fund: bool = True,
+) -> tuple[Campaign, Task]:
+    """Create a funded active campaign and its single manual task."""
+    target_type = (
+        CampaignTargetType.GROUP
+        if task_type is TaskType.SUBSCRIBE_GROUP
+        else CampaignTargetType.CHANNEL
+    )
+    budget = gross * max_completions
+    campaign = Campaign(
+        owner_id=owner.id,
+        title=title,
+        task_type=task_type,
+        target_type=target_type,
+        target_chat_id=chat_id,
+        target_url=target_url,
+        verification_mode=VerifierMode.AUTOMATIC,
+        budget_total=budget,
+        gross_cost_per_completion=gross,
+        max_completions=max_completions,
+        fee_rate_bps=fee_bps,
+        performer_share_bps=10_000 - fee_bps,
+        fee_policy_snapshot={"rounding_version": 1},
+        content_locale="ru",
+        instructions="Follow the target.",
+        premium_only=premium_only,
+        retention_days=retention_days,
+        status=status,
+        activated_at=datetime.now(UTC),
+    )
+    session.add(campaign)
+    await session.flush()
+
+    task = Task(
+        campaign_id=campaign.id,
+        source_kind=TaskSourceKind.MANUAL,
+        task_type=task_type,
+        target_chat_id=chat_id,
+        verifier_mode=VerifierMode.AUTOMATIC,
+        instructions="Follow the target.",
+        content_locale="ru",
+        max_completions=max_completions,
+        retention_days=retention_days,
+        status=task_status,
+        activated_at=datetime.now(UTC),
+    )
+    session.add(task)
+    await session.flush()
+
+    for code in country_codes:
+        session.add(CampaignCountry(campaign_id=campaign.id, country_code=code))
+    await session.flush()
+
+    if fund:
+        escrow = await WalletLedgerService(session).get_or_create_account(
+            owner_type=WalletOwnerType.CAMPAIGN,
+            owner_id=campaign.id,
+            account_type=WalletAccountType.CAMPAIGN_ESCROW,
+        )
+        await fund_from_clearing(
+            session, escrow.id, budget, key=f"test_campaign_fund:{campaign.id}"
+        )
+    return campaign, task
+
+
+async def make_fee_waiver(
+    session: AsyncSession,
+    user: User,
+    *,
+    starts_at: datetime | None = None,
+    ends_at: datetime | None = None,
+    status: WaiverStatus = WaiverStatus.ACTIVE,
+) -> FeeWaiver:
+    now = datetime.now(UTC)
+    order = StarOrder(
+        user_id=user.id,
+        payload=f"test-waiver-{user.id}-{now.timestamp()}",
+        stars_amount=1,
+        points_amount=1,
+        status=StarOrderStatus.PAID,
+        expires_at=now + timedelta(days=30),
+        paid_at=now,
+    )
+    session.add(order)
+    await session.flush()
+    waiver = FeeWaiver(
+        user_id=user.id,
+        source_order_id=order.id,
+        starts_at=starts_at or now - timedelta(hours=1),
+        ends_at=ends_at or now + timedelta(days=1),
+        status=status,
+    )
+    session.add(waiver)
+    await session.flush()
+    return waiver
