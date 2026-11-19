@@ -1,9 +1,9 @@
 # PR Point — Security (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No security controls have been implemented.
+**Implementation state (19 November 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks for Phase 3 screens. Not implemented: least-privilege database roles, rate limiting, admin authorization, Web App `initData` validation, cheque/invite encryption at rest, incident tooling.
 
 ---
 

@@ -1,9 +1,9 @@
 # PR Point — State Flows and Sequence Diagrams (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved design — ledger implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No state machines, handlers, or workers have been written.
+**Implementation state (19 November 2026):** Ledger, wallet, attempt/cheque/referral account rules and triggers are implemented. Attempt, campaign, cheque, Stars, and referral UI/service state machines are not implemented yet; the tables for them exist. `campaign_status_events` is deferred (ADR-063).
 
 > Every transition below must be implemented as an explicit, tested application-service operation. No handler may flip a status directly in SQL. Guards and side effects are part of the contract.
 
@@ -98,7 +98,7 @@ stateDiagram-v2
 | `paused` | `active` | Owner action; fresh access/target/budget/policy check | Show tasks; clear pause reason; audit |
 | `paused` | `draining` | Resume succeeds but no capacity remains | No new attempts; notify owner |
 | `paused` | `cancelled` | Owner/admin; reason | Refund unreserved; pending reserves resolved |
-| `draining` | `active` | Transition was automatic; capacity/budget available again; no human pause/cancel; not expired | Show tasks; record trigger in `campaign_status_events` |
+| `draining` | `active` | Transition was automatic; capacity/budget available again; no human pause/cancel; not expired | Show tasks; record the trigger in structured logs (no `campaign_status_events` yet, ADR-063) |
 | `draining` | `completed` | Target reached or conclusively exhausted; **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder; close task |
 | `draining` | `cancelled` | Owner/admin finalizes cancellation | Refund remaining unreserved escrow after reserves resolve |
 | `draining` | `expired` | `now() >= expires_at` and no reservations | Refund unreserved; close |
@@ -860,7 +860,8 @@ sequenceDiagram
     else invalid/expired
         S->>DB: release reservation if policy requires; COMMIT
     else valid
-        S->>L: post task_attempt_settlement (attempt escrow -G, performer +R, platform_fee_revenue +F)
+        S->>DB: resolve fee waiver at settled_at (active window?)
+        S->>L: post task_attempt_settlement (attempt escrow -G, performer +R, platform_fee_revenue +F; F=0 if waived)
         L->>DB: ledger transaction + entries
         S->>DB: insert completion; increment counters
         opt referral eligible
@@ -882,6 +883,8 @@ sequenceDiagram
 ```
 
 A failed notification never rolls back settlement. A duplicate verifier callback returns the existing completion. A referral is **never** paid from a user balance or an attempt escrow; it is paid from `marketing_budget` or accrued in `referral_payable`.
+
+Fee-waiver timing (ADR-064): the attempt stores the base policy at creation; the settlement transaction resolves waiver eligibility from `settled_at` and active waiver rows, then writes `fee_rate_bps`, `fee_waiver_id`, `platform_fee`, and `performer_reward` on the completion. Attempts that start inside a waiver window but settle after it pay the normal fee; attempts that start before a waiver and settle inside it are waived. Nothing is recalculated later.
 
 ---
 

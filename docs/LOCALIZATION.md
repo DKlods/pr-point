@@ -1,9 +1,9 @@
 # PR Point — Localization (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved localization design — catalogs implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No locale catalogs or localization code have been written.
+**Implementation state (19 November 2026):** RU/EN gettext catalogs, aiogram I18n wiring, locale normalization, and a Telegram-fallback resolver exist since Phase 1; Phase 3 adds database-backed locale preference, the ReplyKeyboard action registry, and localized registration/menu/profile copy. Locale completeness and placeholder parity run in tests; the Redis locale cache and the dedicated `scripts/check_locales.py` static checker are not implemented.
 
 ---
 
@@ -370,7 +370,7 @@ CI must fail when:
 
 Suggested implementation:
 
-- `scripts/check_locales.py` (Phase 3) parses `.po`/`.pot` with Babel/`polib` or Python `gettext`.
+- `scripts/check_locales.py` (planned, not implemented) parses `.po`/`.pot` with Babel/`polib` or Python `gettext`.
 - Ruff custom rule or a grep-based allowlist check for hardcoded strings.
 - Pytest tests for locale resolution, action registry, plural forms, and mid-FSM switching.
 - CI job runs after `uv sync --frozen`.
@@ -424,4 +424,4 @@ If the FSM stored a translated label (forbidden), the switch would corrupt the f
 - [x] Content locale policy defined.
 - [x] CI checks defined.
 - [x] Mid-FSM switch behavior defined.
-- [ ] Catalogs, middleware, registry, and CI script (Phase 3, not started).
+- [x] Catalogs, middleware, and the action registry (Phase 3); the Redis cache and `check_locales.py` remain planned.

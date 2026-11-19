@@ -1,11 +1,11 @@
 # PR Point — Data Model (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved design — implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No migrations or SQLAlchemy models have been written.
+**Implementation state (19 November 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, and reconciliation are implemented and tested against PostgreSQL 18.7. Campaign, cheque, Stars, task-execution, and referral *workflows* are not implemented; only their schema exists. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
 
-> This is the logical and physical baseline for Phase 2. Field names may be adjusted during implementation only if the invariants, indexes, constraints, and deletion policies in this document are preserved and the change is recorded in `docs/DECISIONS.md`.
+> This is the logical and physical baseline for implementation. Field names may be adjusted only if the invariants, indexes, constraints, and deletion policies in this document are preserved and the change is recorded in `docs/DECISIONS.md`.
 
 ---
 
@@ -461,7 +461,7 @@ Additional rules:
 
 - Account updates use `SELECT ... FOR UPDATE` in ascending account ID order; check the signed balance rule after posting.
 - The reconciliation job compares `balance` with `SUM(entries)` and checks transaction shape.
-- Only the wallet service may insert ledger rows; application database roles enforce this by privilege (Phase 2).
+- Only the wallet service may insert ledger rows. This is enforced today by service ownership and review; separate least-privilege database roles for ledger writes are planned and not yet implemented.
 
 ### 6.5 Account lifecycle
 
@@ -551,7 +551,7 @@ CHECK ((status = 'draining') = (draining_started_at IS NOT NULL))
 - `draining` accepts no new attempts/reservations.
 - Existing attempts continue to `settled`, `failed`, `expired`, or `cancelled`.
 - `completed` is permitted only when no attempt is in `started`, `waiting`, `submitted`, or `pending_retention` for any task of the campaign, and no attempt escrow has a non-zero balance. Enforced by the completion service inside the transaction plus a reconciliation check.
-- `draining` → `active` is allowed only when the transition was automatic (capacity/budget/target-driven) and no human pause/cancel occurred. The service records the trigger in `campaign_status_events`.
+- `draining` → `active` is allowed only when the transition was automatic (capacity/budget/target-driven) and no human pause/cancel occurred. Until `campaign_status_events` exists (ADR-063), the service records the trigger in structured logs; administrative status changes are recorded in `admin_audit_logs`.
 - `draining` → `cancelled`/`expired` follows the normal refund rules.
 
 Indexes:
@@ -720,7 +720,7 @@ INDEX (status, created_at)
 | `reserved_amount` | `BIGINT` | NOT NULL, `> 0`; snapshotted gross cost |
 | `fee_rate_bps` | `INTEGER` | NOT NULL, `0..10000`; snapshotted at creation |
 | `performer_share_bps` | `INTEGER` | NOT NULL, `0..10000`; `fee_rate_bps + performer_share_bps = 10000` |
-| `fee_policy_snapshot` | `JSONB` | NOT NULL; rounding version, waiver eligibility at start |
+| `fee_policy_snapshot` | `JSONB` | NOT NULL; fee policy, rounding version, and waiver policy copied at creation; does **not** decide waiver eligibility |
 | `escrow_account_id` | `BIGINT` | NOT NULL, UNIQUE, FK `wallet_accounts(id)` `ON DELETE RESTRICT` |
 | `started_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
 | `confirm_after` | `TIMESTAMPTZ` | Nullable; timer gate for `view_post` |
@@ -847,6 +847,14 @@ CHECK ((status = 'reversed') = (reversal_transaction_id IS NOT NULL))
 ```
 
 `attempt_id` is `NOT NULL` and `UNIQUE`: a completion always references exactly one attempt, and an attempt has at most one completion. Attempts that never settle have no completion row; they are not forced to create one.
+
+Fee-policy timing:
+
+- The attempt snapshots the campaign's base policy (`fee_rate_bps`, `performer_share_bps`, `rounding_version`, waiver policy) when it is created (ADR-036).
+- Waiver **eligibility is resolved at settlement**, using `settled_at` and the active `fee_waivers` rows then. Starting or viewing a task never consumes or reserves waiver time.
+- Only the settlement transaction writes the completion: it stores the applied `fee_rate_bps` (0 when waived), the single effective `fee_waiver_id`, `platform_fee`, and `performer_reward`. Historical completions are never recalculated from current settings or later waivers.
+- When several waiver rows overlap, `fee_waiver_id` records the deterministic choice: the row with the earliest `ends_at`, then the lowest `id`. The financial result is the same for every active row (fee 0).
+- A default waiver is a **time window**, not a single-use token: it may cover several completions that settle inside the window. One completion can reference only one waiver row, and the `UNIQUE(attempt_id)` constraint plus the `task_attempt_settlement:{attempt_id}` idempotency key prevent a repeated settlement from recording a second fee decision. A future per-waiver cap needs its own counter/constraint in a migration; the default policy has no cap.
 
 Reversal never deletes the row and never edits `settlement_transaction_id`. It sets `status='reversed'` and adds a compensating transaction, preserving both sides of history.
 
@@ -1068,6 +1076,8 @@ INDEX (user_id, status, ends_at)
 ```
 
 Stacking policy (default): each qualifying paid order creates its own waiver row; the effective window is the union of active rows. No cap unless the owner configures one. A refund revokes only the unused future portion of the waiver from that order.
+
+Resolution policy (ADR-064): eligibility is evaluated at settlement against `settled_at`; the completion stores the applied rate and at most one `fee_waiver_id`. Starting an attempt never reserves waiver time. Because the default entitlement is a window rather than a single-use token, one waiver may discount several settlements inside its window; this is not double-spending. A capped entitlement would require an explicit counter and constraint added by migration.
 
 ---
 
@@ -1413,7 +1423,7 @@ Quest rewards must use the ledger service; no UI-only reward logic.
 2. Every entry references an existing account and transaction.
 3. Entries are immutable.
 4. No available/escrow account has a negative balance.
-5. `payment_clearing` is the only account allowed to be negative; its magnitude reconciles with paid Stars orders.
+5. The only accounts allowed to be negative are `payment_clearing` (external contra; its negative magnitude reconciles with paid/refunded Stars orders) and `platform_adjustment` (cumulative net of individually audited admin operations, each tied to an `admin_operations` row). No spendable user balance, escrow, marketing budget, referral payable, or platform fee revenue may be negative; `referral_expense` follows its signed convention (`<= 0`).
 6. Every completion has exactly one settlement transaction.
 7. Every cheque claim has exactly one claim transaction.
 8. Every paid Star order has exactly one top-up transaction and at most one refund transaction.
@@ -1498,7 +1508,9 @@ Default screenshot retention: 90 days after final decision, unless an open dispu
 
 ---
 
-## 18. Migration order (Phase 2)
+## 18. Migration order (implemented in `596c41844c6d`)
+
+The initial revision followed this order:
 
 1. Extensions and enum types.
 2. `settings`, `setting_history`, `levels`.
@@ -1531,4 +1543,4 @@ Migrations must be reversible where safe. Destructive down-migrations for financ
 - [x] Explicit deletion/retention policies.
 - [x] Indexes for catalogue, review, outbox, ledger, and reconciliation queries.
 - [x] System accounts and seed data identified.
-- [ ] SQLAlchemy models and migrations (Phase 2, not started).
+- [x] SQLAlchemy models and the initial migration (`596c41844c6d`, Phase 2).

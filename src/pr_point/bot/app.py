@@ -13,6 +13,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import TelegramObject
 from aiogram.utils.i18n.middleware import I18nMiddleware
 
+from pr_point.bot.handlers import setup_routers
+from pr_point.bot.middlewares import UserContextMiddleware, UserLocaleI18nMiddleware
 from pr_point.core.health import HealthServer
 from pr_point.core.i18n import i18n
 from pr_point.core.locales import LocaleResolver, TelegramLocaleResolver
@@ -62,17 +64,26 @@ def build_bot(settings: Settings, token: str) -> Bot:
     )
 
 
-def build_dispatcher(settings: Settings) -> Dispatcher:
-    """Create a dispatcher with storage and localization wired in.
+def build_dispatcher(settings: Settings, *, session_factory=None) -> Dispatcher:
+    """Create a dispatcher with storage, user resolution, localization, and routers.
 
-    Phase 1 registers no business routers. Phase 2+ adds them without changing
-    the middleware contract.
+    ``session_factory`` is optional so ``--check`` can validate imports and the
+    localization wiring without touching PostgreSQL.
     """
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher["settings"] = settings
 
-    resolver = TelegramLocaleResolver(settings.default_locale)
-    ResolverI18nMiddleware(resolver).setup(dispatcher)
+    if session_factory is not None:
+        dispatcher["session_factory"] = session_factory
+        user_middleware = UserContextMiddleware(session_factory)
+        dispatcher.message.outer_middleware(user_middleware)
+        dispatcher.callback_query.outer_middleware(user_middleware)
+        UserLocaleI18nMiddleware().setup(dispatcher)
+    else:
+        resolver = TelegramLocaleResolver(settings.default_locale)
+        ResolverI18nMiddleware(resolver).setup(dispatcher)
+
+    setup_routers(dispatcher)
     return dispatcher
 
 
@@ -82,7 +93,7 @@ async def run_bot(settings: Settings, token: str) -> None:
     redis_client = RedisClient(settings)
     health = HealthServer(settings, database, redis_client)
     bot = build_bot(settings, token)
-    dispatcher = build_dispatcher(settings)
+    dispatcher = build_dispatcher(settings, session_factory=database.session_factory)
     stop_event = asyncio.Event()
     restore_handlers = install_stop_handlers(stop_event)
     polling: asyncio.Task[None] | None = None

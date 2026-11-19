@@ -1,10 +1,10 @@
 # PR Point — Product Specification (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved product baseline — implemented incrementally  
 **Version:** 1.0  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No business code has been written.
+**Implementation state (19 November 2026):** Registration, locale selection, main menu, and the account profile are implemented (Phase 3). Earn, advertise, cheque, Stars, referral payout, mandatory-subscription, statistics, support, and admin flows are **not** implemented; menu entries for them are explicitly marked unavailable. Schema for most future tables exists.
 
 > This document restates the approved product baseline for implementation and review. It does not replace the canonical technical specification. If this document and the canonical specification conflict, the canonical specification wins; the conflict must be recorded in `docs/DECISIONS.md`.
 
@@ -496,7 +496,7 @@ Initial configurable defaults:
 
 ## 18. Acceptance summary
 
-Phase 0 acceptance is documentation-only:
+Phase 0 acceptance was documentation-only:
 
 1. Repository inspection is recorded and confirms no implementation code exists.
 2. The canonical specification has been read in full.
@@ -506,7 +506,7 @@ Phase 0 acceptance is documentation-only:
 6. ERD and sequence diagrams exist for every task type, campaign funding/settlement, cheque claim, Stars purchase, and locale selection.
 7. Risks and open owner decisions are listed with safe defaults.
 8. Ledger conservation and all status transitions are documented and reviewed.
-9. No business code has been written.
+9. No business code had been written at the Phase 0 gate; Phase 1–3 now add infrastructure, ledger, and registration/menu/profile code.
 10. Work stops for owner review.
 
 ---

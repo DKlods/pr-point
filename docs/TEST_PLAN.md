@@ -481,4 +481,4 @@ File generation alone is not completion.
 - [x] CI commands and staging e2e plan.
 - [x] Separate test DB/Redis and privacy rules.
 - [x] Definition of done.
-- [ ] Test implementation (later phases, not started).
+- [x] Phase 1–3 tests implemented; later-phase tests not started.

@@ -156,6 +156,10 @@ async def test_migration_from_empty_database(test_database_url: str, roundtrip: 
         assert setting_count == 11
         assert revision
 
+        # Re-running the upgrade is a no-op, and the metadata matches the DB.
+        _assert_success(_run_alembic(fresh_url, "upgrade", "head"))
+        _assert_success(_run_alembic(fresh_url, "check"))
+
         if roundtrip:
             _assert_success(_run_alembic(fresh_url, "downgrade", "base"))
             engine = create_async_engine(fresh_url, poolclass=NullPool)

@@ -1,0 +1,134 @@
+"""Persistent-menu text routing and the account/language inline screens."""
+
+from __future__ import annotations
+
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from pr_point.application.users import UserService
+from pr_point.bot.callbacks import (
+    LocaleCallback,
+    NavCallback,
+    is_valid_locale,
+    is_valid_nav,
+)
+from pr_point.bot.handlers.common import load_profile, reject_callback
+from pr_point.bot.menu import (
+    ACCOUNT_ACTION,
+    IMPLEMENTED_ACTIONS,
+    action_for_label,
+    build_main_menu,
+    menu_label,
+)
+from pr_point.bot.screens import (
+    account_keyboard,
+    language_keyboard,
+    render_account,
+    render_language,
+    render_main_menu,
+)
+from pr_point.core.i18n import translate
+from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+
+
+async def _send_account(
+    message: Message,
+    user,
+    session_factory: async_sessionmaker[AsyncSession],
+    locale: str,
+) -> None:
+    profile = await load_profile(session_factory, user.id)
+    await message.answer(
+        render_account(profile, locale),
+        reply_markup=account_keyboard(message.from_user.id, locale),
+    )
+
+
+async def handle_menu_text(
+    message: Message,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+) -> None:
+    action = action_for_label(message.text)
+    if action is None:
+        await message.answer(
+            translate("menu.unknown", locale=locale),
+            reply_markup=build_main_menu(locale),
+        )
+        return
+
+    if action not in IMPLEMENTED_ACTIONS:
+        await message.answer(
+            translate("menu.unavailable", locale=locale, action=menu_label(action, locale)),
+            reply_markup=build_main_menu(locale),
+        )
+        return
+
+    if user is None or session_factory is None:
+        await message.answer(translate("start.registration_required", locale=locale))
+        return
+
+    if action == ACCOUNT_ACTION:
+        await _send_account(message, user, session_factory, locale)
+
+
+async def handle_nav(
+    callback: CallbackQuery,
+    callback_data: NavCallback,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+) -> None:
+    if (
+        user is None
+        or session_factory is None
+        or callback.message is None
+        or not is_valid_nav(callback_data, callback.from_user.id)
+    ):
+        await reject_callback(callback, locale)
+        return
+
+    if callback_data.screen == "account":
+        profile = await load_profile(session_factory, user.id)
+        await callback.message.edit_text(
+            render_account(profile, locale),
+            reply_markup=account_keyboard(callback.from_user.id, locale),
+        )
+    elif callback_data.screen == "language":
+        await callback.message.edit_text(
+            render_language(locale),
+            reply_markup=language_keyboard(locale, callback.from_user.id),
+        )
+    else:
+        await callback.message.edit_text(
+            render_main_menu(locale),
+            reply_markup=build_main_menu(locale),
+        )
+    await callback.answer()
+
+
+async def handle_locale(
+    callback: CallbackQuery,
+    callback_data: LocaleCallback,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+) -> None:
+    if (
+        user is None
+        or session_factory is None
+        or callback.message is None
+        or not is_valid_locale(callback_data, callback.from_user.id)
+    ):
+        await reject_callback(callback, locale)
+        return
+
+    async with UnitOfWork(session_factory) as uow:
+        user = await UserService(uow.session).set_locale(user.id, callback_data.locale)
+
+    await callback.message.edit_text(
+        render_language(user.locale),
+        reply_markup=language_keyboard(user.locale, callback.from_user.id),
+    )
+    await callback.answer(translate("language.saved", locale=user.locale))

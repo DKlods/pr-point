@@ -386,7 +386,19 @@
 
 **Decision:** `DATA_MODEL.md` and `STATE_FLOWS.md` mention a `campaign_status_events` audit trail, but the table catalogue does not define it. Phase 2 does not create it.  
 **Why:** Inventing columns for an unspecified table would silently diverge from the approved model.  
-**Consequences:** Campaign status auditing stays in `admin_audit_logs` for now; a dedicated table needs a schema decision and an additive migration before advertiser history screens ship.
+**Consequences:** Campaign status auditing stays in `admin_audit_logs` for now; a dedicated table needs a schema decision and an additive migration before advertiser history screens ship. Automatic lifecycle transitions are recorded in structured logs only and are **not** persisted as separate audit rows.
+
+### ADR-064 — Fee waiver is resolved at settlement, not at attempt creation
+
+**Decision:** The attempt snapshots the campaign's base fee policy (`fee_rate_bps`, performer share, rounding version, waiver policy). Waiver eligibility is evaluated only inside the settlement transaction, against `settled_at` and the user's active `fee_waivers` rows. The completion stores the applied `fee_rate_bps`, at most one effective `fee_waiver_id`, `platform_fee`, and `performer_reward`. With overlapping waiver rows the stored reference is the earliest `ends_at`, then the lowest `id`.  
+**Why:** A waiver is a time-based entitlement, so deciding at attempt creation would either lock a waiver for an attempt that never settles or silently deny a waiver granted while the task was in progress. Storing the result on the completion keeps history reproducible without recalculation.  
+**Consequences:** Settlement code must read waivers under the same transaction that posts the fee. A default waiver is a window and may cover several settlements; it is not a single-use token, and "consumed twice" means the same completion/fee decision recorded twice, which `UNIQUE(attempt_id)` and the `task_attempt_settlement:{attempt_id}` key prevent. A future capped entitlement requires an explicit counter and migration.
+
+### ADR-065 — Registration only on `/start`; deep links are parsed, never executed
+
+**Decision:** No middleware creates users. `/start` calls one registration service that inserts by `telegram_id` with `ON CONFLICT DO NOTHING`, refreshes profile fields on later starts, writes locale only on first registration, and binds a `ref_<code>` payload only then. A `cheque_<code>` payload is recognized but not claimed. Inline callback data contains only a screen ID, the owner's Telegram ID, and an issue timestamp; handlers load the account from the authenticated update and reject foreign or older-than-15-minute callbacks.  
+**Why:** Creating rows on arbitrary updates makes a random message look like consent, loses the one-time deep-link context, and lets duplicate deliveries race. Executing referral payouts or cheque claims in Phase 3 would ship financial flows before their controls. Callback ownership/staleness checks prevent a forwarded or replayed button from opening another user's screen or triggering an old action.  
+**Consequences:** Every handler except `/start` must tolerate `user is None` and ask for `/start`. The referral binding is a single nullable FK; rewards remain a later settlement concern. Callback screens need a re-issue path after 15 minutes. Locale reads hit PostgreSQL on every update until the planned Redis cache exists.
 
 ---
 

@@ -1,9 +1,9 @@
 # PR Point — Architecture (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved architecture — infrastructure and ledger implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No business code has been written.
+**Implementation state (19 November 2026):** `bot`, `workers`, `core`, and `infrastructure` exist; PostgreSQL schema, wallet, ledger, idempotency, and reconciliation are implemented. Bot user flows, campaign/task/cheque/Stars/referral workflows, admin UI, and background jobs beyond the worker heartbeat are **not** implemented. Redis is used only for health/heartbeat and future FSM/cache needs.
 
 ---
 
@@ -13,8 +13,8 @@ PR Point is a **modular monolith**. One repository, one domain model, one Postgr
 
 | Process | Responsibility | First delivery |
 |---|---|---|
-| `bot` | Telegram updates, commands, callbacks, FSM workflows, rendering | Phase 1 skeleton; real flows later |
-| `worker` | Durable outbox, expiries, retention checks, review escalation, auto-task jobs, reconciliation | Phase 2+ |
+| `bot` | Telegram updates, commands, callbacks, FSM workflows, rendering | Skeleton + registration/menu in Phase 3 |
+| `worker` | Durable outbox, expiries, retention checks, review escalation, auto-task jobs, reconciliation | Heartbeat only; jobs start in later phases |
 | `api` | FastAPI endpoints for Telegram Mini Apps and authenticated integrations | Phase 6 (Web App and bot-action integration) |
 | `scheduler` | Periodic job dispatch; one elected scheduler | Runs inside `worker` in v1 |
 
@@ -604,7 +604,7 @@ Exact versions and test evidence: [`PHASE0_DEPENDENCY_VERIFICATION.md`](PHASE0_D
 | Settings | pydantic-settings 2.16.3 / pydantic 2.14.3 |
 | API | FastAPI 0.165.0 / uvicorn 0.54.0 (later phase) |
 | Localization | aiogram I18n + Babel 2.18.0 |
-| Secret encryption | cryptography 50.0.2 (planned, Phase 2) |
+| Secret encryption | cryptography 50.0.2 (dependency present; cheque/invite encryption not implemented) |
 | Tests | pytest 9.2.0 / pytest-asyncio 1.5.0 / httpx 0.28.1 |
 | Quality | Ruff 0.17.5; mypy 2.4.1 optional |
 | Dependency lock | uv 0.13.9 + `uv.lock` |
@@ -625,4 +625,4 @@ Open technical risks and fallbacks are recorded in `docs/DECISIONS.md`.
 - [x] RU/EN localization architecture.
 - [x] Deployment and failure-mode model.
 - [x] Version matrix verified by install/import/live tests.
-- [ ] Business implementation (deliberately not started).
+- [x] Phase 1–3 business scope (infrastructure, ledger, registration/menu/profile); later phases deliberately not started.

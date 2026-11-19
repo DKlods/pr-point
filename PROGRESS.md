@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 2 complete — awaiting owner review
+**Current phase:** Phase 3 complete — awaiting owner review
 **Last updated:** 19 November 2026
 
-> Phase 2 added the PostgreSQL schema, the initial Alembic revision, the immutable double-entry wallet ledger, idempotent posting, referral reward accounting, and reconciliation/concurrency tests against real PostgreSQL 18.7. It does not add any bot handler, campaign UI, cheque flow, Stars payment flow, user-facing referral flow, or admin UI. Phase 3 has not started.
+> Phase 2 review corrections are applied, and Phase 3 adds registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Campaigns, task execution, cheque claims, Stars payments, referral payouts, auto-publishing, reporting, and admin screens remain unimplemented and are labelled as unavailable in the menu. Phase 4 has not started.
 
 ---
 
@@ -15,8 +15,8 @@
 |---|---|---|
 | **Phase 0** | Repository inspection, full spec read, Telegram/stack verification, architecture/economy/data-model/localization/security/test documents | **Complete — review pending** |
 | **Phase 1** | Repository and infrastructure skeleton (package, uv lock, config, logging, Compose, health checks, aiogram entrypoint) | **Complete — review pending** |
-| **Phase 2** | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | **Complete — review pending** |
-| Phase 3 | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | Not started |
+| **Phase 2** | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | **Complete — review corrections applied** |
+| **Phase 3** | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | **Complete — review pending** |
 | Phase 4 | Channel/group task verifiers, permission validation, `my_chat_member` pause | Not started |
 | Phase 5 | View-post flow: timed attempts, persistent timestamps, TTL/expiry, hide/report/next | Not started |
 | Phase 6 | Reaction, bot action, Web App, Boost verifiers and capability checks | Not started |
@@ -288,6 +288,75 @@ PROGRESS.md
 - Reconciliation is a callable service, not yet a scheduled worker job.
 - Balance drift cannot be auto-repaired by design; it must become an incident.
 
+### 3.4 Phase 2 review corrections and Phase 3 implementation (19 November 2026)
+
+**Part A — documentation corrections**
+
+- One canonical negative-balance rule now appears in `DATA_MODEL.md`: only `payment_clearing` and the audited `platform_adjustment` clearing account may be negative; `referral_expense` keeps its `<= 0` convention.
+- Fee-waiver timing is defined once: the attempt snapshots the base fee policy at creation; eligibility is resolved at settlement from `settled_at` and active `fee_waivers`; the completion stores the applied rate, at most one waiver, and final amounts (ADR-064). The default waiver is a time window, not a single-use token.
+- `campaign_status_events` is not created; automatic transitions are logged, administrative changes go to `admin_audit_logs` (ADR-063).
+- Stale Phase 0 implementation-status claims were replaced with design/implemented/tested/planned/limitation wording in `ARCHITECTURE.md`, `DATA_MODEL.md`, `ECONOMY.md`, `STATE_FLOWS.md`, `PRODUCT_SPEC.md`, `LOCALIZATION.md`, `SECURITY.md`, and `DECISIONS.md`.
+- `DATA_MODEL.md` §18 now describes the migration actually shipped in `596c41844c6d`.
+
+**Part B — additional Phase 2 integrity tests**
+
+Added `tests/test_ledger_integrity_postgres.py` (real PostgreSQL):
+
+- Referral carry concurrency with a first insert and with an existing carry row; expected totals are computed independently from integer arithmetic, and exactly one carry row remains.
+- Wallet ownership integrity: `owner_type` cannot be mutated, owner types produce distinct identities, duplicate creation is idempotent, and a cross-type account combination is rejected.
+- `balance_after` equals the running account balance for every entry and matches the final wallet balance.
+- Idempotency under concurrency: same key/same plan posts once, same key/different plan has exactly one winner, and different operation IDs post twice.
+- `test_migration_postgres.py` now also re-runs `upgrade head` and executes `alembic check` after a fresh migration.
+
+**Part C — Phase 3 implementation**
+
+```text
+src/pr_point/application/users.py                  registration, start payload, locale, profile
+src/pr_point/bot/menu.py                           approved action registry and ReplyKeyboard
+src/pr_point/bot/callbacks.py                      opaque callbacks + ownership/staleness checks
+src/pr_point/bot/screens.py                        account/language renderers and inline keyboards
+src/pr_point/bot/middlewares/user_context.py       load users by Telegram ID; never create here
+src/pr_point/bot/middlewares/i18n.py               use the persisted locale for the update
+src/pr_point/bot/handlers/start.py                 idempotent /start and deep-link parsing
+src/pr_point/bot/handlers/menu.py                  menu routing, account, language
+src/pr_point/bot/handlers/common.py                profile loader and expired-callback response
+src/pr_point/core/i18n.py                          explicit-locale translate() helper
+src/pr_point/bot/app.py                            middleware/router wiring with optional DB
+src/pr_point/locales/{ru,en}/LC_MESSAGES/messages.*  Phase 3 copy
+tests/test_users_postgres.py                       real-PostgreSQL registration/profile/concurrency
+tests/test_start_flow.py                           unit + handler tests
+tests/test_ledger_integrity_postgres.py            Phase 2 review tests
+tests/test_migration_postgres.py                   repeatability and alembic check
+```
+
+Behaviour:
+
+- Registration happens only through `/start`. Repeated starts update Telegram profile fields and `last_seen_at`, never duplicate the row, never rebind a referral, and never reset a manual locale.
+- Locale precedence is persisted `users.locale` → Telegram `language_code` on first registration → `ru`. A manual choice sets `locale_source='manual'` and is never overwritten.
+- `ref_<opaque>` and `cheque_<opaque>` payloads are bounded and parsed. A referral binds only on first registration, never to self, and creates no reward. A cheque payload produces an explicit "not supported" notice and claims nothing.
+- The persistent menu uses the approved 8 actions with a language-neutral registry; only **My Account** is implemented. Other actions answer with a localized "not available in this build" message, so no button pretends to work.
+- Account data is read from PostgreSQL only: internal ID, Telegram identity, locale, Premium flag, available Points, level, completed count, and next level.
+- Inline callbacks carry a screen, owner Telegram ID, and issue timestamp. A foreign owner or a callback older than 15 minutes is rejected with an expiry notice and a refreshed menu; callback data never selects the account or an amount.
+- Language changes persist to `users.locale` and re-render the screen in the new locale.
+
+**Verification (executed 19 November 2026)**
+
+| Check | Result |
+|---|---|
+| `uv run ruff check src tests` | passed |
+| `uv run ruff format --check src tests` | passed |
+| `uv run pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **135 passed** |
+| New Phase 3/Part B tests | 42 passed |
+| Real-PostgreSQL concurrency tests | passed |
+| Live Telegram UX (real bot token, real chat) | **not performed — no credentials used** |
+
+**Known Phase 3 limitations**
+
+- No Redis locale cache; every update reads `users.locale` from PostgreSQL. Redis loss therefore cannot change behaviour, but the documented cache optimization is still pending.
+- Menu sections other than My Account are intentionally unavailable.
+- The profile shows the available balance; reserved Points, campaign counts, and referral counts are deferred with their workflows.
+- No rate limiting, admin authorization, or Web App `initData` validation exists yet.
+
 ---
 
 
@@ -545,19 +614,36 @@ Each has a safe default and consequence in [`docs/DECISIONS.md`](docs/DECISIONS.
 - [x] Ruff check, Ruff format, and the full suite pass with live PostgreSQL 18.7 / Redis 8.10.3.
 - [x] `PROGRESS.md` and `DECISIONS.md` (ADR-058…ADR-063) updated with actual results.
 - [x] No Phase 3 handler, campaign UI, cheque flow, Stars integration, referral UI, or admin UI added.
+- [x] Review A1–A4 documentation corrections applied.
+- [x] Additional integrity tests added for carry concurrency, ownership, `balance_after`, and concurrent idempotency.
+- [x] `alembic check` is executed in the migration test after a fresh upgrade.
 
 ---
 
-## 14. Recommended next step
+## 14. Phase 3 acceptance checklist
 
-**Owner reviews Phase 2.** After approval, **Phase 3 (users, `/start`, language, navigation, referral binding, ReplyKeyboard registry, basic account)** adds:
+- [x] Registration uses the existing `users` model and Telegram ID as identity.
+- [x] `/start` is idempotent: one row per Telegram ID, profile refresh only.
+- [x] Concurrent `/start` calls create exactly one user (real PostgreSQL).
+- [x] `ref_` and `cheque_` start payloads are parsed with bounded lengths; no reward or claim is executed.
+- [x] Referral binds only on first registration, never to self, never twice.
+- [x] Locale precedence is saved locale → Telegram language on first registration → `ru`.
+- [x] Manual RU/EN choice persists and survives later `/start`.
+- [x] RU and EN catalogs cover every Phase 3 message and button; placeholders match.
+- [x] Approved ReplyKeyboard action registry is language-neutral; labels map to stable action IDs.
+- [x] Only implemented sections are functional; every other section states that it is unavailable.
+- [x] Account profile content comes from PostgreSQL, not from callback or Telegram claims.
+- [x] Inline navigation has Back and Cancel, edits the existing message, and refreshes on expiry.
+- [x] Callback ownership and 15-minute staleness are checked server-side.
+- [x] No campaign, task, cheque, Stars, referral-payout, auto-publish, reporting, or admin flow was added.
+- [x] Ruff check, Ruff format, and the full suite pass with live PostgreSQL 18.7 / Redis 8.10.3.
+- [x] Live Telegram behaviour is reported as not performed (no credentials).
+- [x] `PROGRESS.md` and `DECISIONS.md` updated.
 
-1. Telegram user resolution and upsert on every update.
-2. `/start` deep-link handling, locale selection, and persisted manual choice.
-3. ReplyKeyboard action registry with the approved RU/EN labels.
-4. Referral binding through a one-time start payload.
-5. Basic account screen reading the wallet balance through a read-only repository.
+---
 
-Phase 3 must not add campaigns, tasks, cheques, Stars payments, admin workflows, or background jobs beyond its recorded scope.
+## 15. Recommended next step
+
+**Owner reviews Phase 2 corrections and Phase 3.** Phase 4 (channel/group task verifiers, permission validation, `my_chat_member` pause) has **not** started, as instructed.
 
 Do not add later-phase workflows before their recorded phases.

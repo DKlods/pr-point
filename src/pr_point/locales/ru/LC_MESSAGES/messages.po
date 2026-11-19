@@ -25,3 +25,120 @@ msgstr "Все системы работают."
 
 msgid "health.unavailable"
 msgstr "Временно недоступно. Пожалуйста, попробуйте позже."
+
+msgid "common.friend"
+msgstr "друг"
+
+msgid "common.yes"
+msgstr "Да"
+
+msgid "common.no"
+msgstr "Нет"
+
+msgid "common.back"
+msgstr "Назад"
+
+msgid "common.cancel"
+msgstr "Отмена"
+
+msgid "common.not_available"
+msgstr "—"
+
+msgid "menu.title"
+msgstr "Привет, {name}! Выберите раздел."
+
+msgid "menu.placeholder"
+msgstr "Выберите действие"
+
+msgid "menu.unknown"
+msgstr "Пожалуйста, выберите раздел с помощью меню ниже."
+
+msgid "menu.unavailable"
+msgstr "Раздел «{action}» пока недоступен в этой сборке."
+
+msgid "menu.earn"
+msgstr "💰 Заработать"
+
+msgid "menu.advertise"
+msgstr "📢 Рекламировать"
+
+msgid "menu.cheques"
+msgstr "🧾 Чеки"
+
+msgid "menu.account"
+msgstr "👤 Мой кабинет"
+
+msgid "menu.mandatory_subscriptions"
+msgstr "🔎 ОП / Проверка подписки"
+
+msgid "menu.statistics"
+msgstr "📊 Статистика"
+
+msgid "menu.useful_links"
+msgstr "🔗 Полезные ссылки"
+
+msgid "menu.instructions"
+msgstr "📖 Инструкция"
+
+msgid "start.cheque_unavailable"
+msgstr "Ссылки-чеки пока не поддерживаются."
+
+msgid "start.registration_required"
+msgstr "Сначала отправьте /start, чтобы создать аккаунт."
+
+msgid "nav.expired"
+msgstr "Экран устарел. Меню обновлено."
+
+msgid "account.title"
+msgstr "👤 Мой кабинет"
+
+msgid "account.id"
+msgstr "Внутренний ID: {user_id}"
+
+msgid "account.telegram"
+msgstr "Telegram: {telegram}"
+
+msgid "account.language"
+msgstr "Язык: {language}"
+
+msgid "account.premium"
+msgstr "Telegram Premium: {premium}"
+
+msgid "account.points"
+msgstr "Доступные баллы: {points}"
+
+msgid "account.level"
+msgstr "Уровень: {level} (заданий: {completed})"
+
+msgid "account.next_level"
+msgstr "Следующий уровень: {level} — при {threshold} заданиях"
+
+msgid "account.button.language"
+msgstr "🌐 Язык"
+
+msgid "language.title"
+msgstr "🌐 Язык интерфейса"
+
+msgid "language.current"
+msgstr "Текущий язык: {language}"
+
+msgid "language.hint"
+msgstr "Выберите язык. Настройка сохранится."
+
+msgid "language.saved"
+msgstr "Язык сохранён."
+
+msgid "level.starter.name"
+msgstr "Стартовый"
+
+msgid "level.bronze.name"
+msgstr "Бронзовый"
+
+msgid "level.silver.name"
+msgstr "Серебряный"
+
+msgid "level.gold.name"
+msgstr "Золотой"
+
+msgid "level.platinum.name"
+msgstr "Платиновый"

@@ -16,4 +16,13 @@ i18n = I18n(
     domain="messages",
 )
 
-__all__ = ["i18n"]
+
+def translate(key: str, *, locale: str | None = None, **values: object) -> str:
+    """Return a catalog message for an explicit locale and format placeholders ``{name}``."""
+    text = i18n.gettext(key, locale=locale)
+    if values:
+        return text.format(**values)
+    return text
+
+
+__all__ = ["i18n", "translate"]

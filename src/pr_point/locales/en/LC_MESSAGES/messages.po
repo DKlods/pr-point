@@ -25,3 +25,120 @@ msgstr "All systems operational."
 
 msgid "health.unavailable"
 msgstr "Temporarily unavailable. Please try again later."
+
+msgid "common.friend"
+msgstr "friend"
+
+msgid "common.yes"
+msgstr "Yes"
+
+msgid "common.no"
+msgstr "No"
+
+msgid "common.back"
+msgstr "Back"
+
+msgid "common.cancel"
+msgstr "Cancel"
+
+msgid "common.not_available"
+msgstr "Not available"
+
+msgid "menu.title"
+msgstr "Hi, {name}! Choose a section."
+
+msgid "menu.placeholder"
+msgstr "Choose an action"
+
+msgid "menu.unknown"
+msgstr "Please use the menu below to choose a section."
+
+msgid "menu.unavailable"
+msgstr "“{action}” is not available in this build yet."
+
+msgid "menu.earn"
+msgstr "💰 Earn"
+
+msgid "menu.advertise"
+msgstr "📢 Advertise"
+
+msgid "menu.cheques"
+msgstr "🧾 Cheques"
+
+msgid "menu.account"
+msgstr "👤 My Account"
+
+msgid "menu.mandatory_subscriptions"
+msgstr "🔎 Mandatory Subscription"
+
+msgid "menu.statistics"
+msgstr "📊 Statistics"
+
+msgid "menu.useful_links"
+msgstr "🔗 Useful Links"
+
+msgid "menu.instructions"
+msgstr "📖 How to Use"
+
+msgid "start.cheque_unavailable"
+msgstr "Cheque links are not supported yet."
+
+msgid "start.registration_required"
+msgstr "Send /start first to create your account."
+
+msgid "nav.expired"
+msgstr "This screen has expired. The menu was refreshed."
+
+msgid "account.title"
+msgstr "👤 My Account"
+
+msgid "account.id"
+msgstr "Internal ID: {user_id}"
+
+msgid "account.telegram"
+msgstr "Telegram: {telegram}"
+
+msgid "account.language"
+msgstr "Language: {language}"
+
+msgid "account.premium"
+msgstr "Telegram Premium: {premium}"
+
+msgid "account.points"
+msgstr "Available Points: {points}"
+
+msgid "account.level"
+msgstr "Level: {level} ({completed} tasks completed)"
+
+msgid "account.next_level"
+msgstr "Next level: {level} at {threshold} completed tasks"
+
+msgid "account.button.language"
+msgstr "🌐 Language"
+
+msgid "language.title"
+msgstr "🌐 Interface Language"
+
+msgid "language.current"
+msgstr "Current language: {language}"
+
+msgid "language.hint"
+msgstr "Choose a language. The setting is saved."
+
+msgid "language.saved"
+msgstr "Language saved."
+
+msgid "level.starter.name"
+msgstr "Starter"
+
+msgid "level.bronze.name"
+msgstr "Bronze"
+
+msgid "level.silver.name"
+msgstr "Silver"
+
+msgid "level.gold.name"
+msgstr "Gold"
+
+msgid "level.platinum.name"
+msgstr "Platinum"

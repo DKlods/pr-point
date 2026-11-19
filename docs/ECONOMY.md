@@ -1,9 +1,9 @@
 # PR Point — Economy and Ledger (Phase 0)
 
-**Status:** Draft for owner review — Phase 0 artifact  
+**Status:** Approved design — ledger implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state:** No financial code has been written.
+**Implementation state (19 November 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, and reconciliation are implemented and tested against PostgreSQL 18.7. Campaign, cheque, Stars, and task-settlement workflows that use these rules are not implemented yet; their schema exists.
 
 ---
 
@@ -104,6 +104,8 @@ Flooring the fee (not rounding up) guarantees a positive performer payout for ev
 
 ### 4.2 Fee waiver
 
+The attempt snapshots the campaign's base fee policy at creation. Waiver eligibility is decided **only at settlement**, from the user's active `fee_waivers` rows and `settled_at` (ADR-064). Starting or viewing a task neither reserves nor consumes waiver time.
+
 If a valid waiver applies at settlement time:
 
 ```text
@@ -112,7 +114,7 @@ F = 0
 R = G
 ```
 
-The completion stores `fee_rate_bps = 0` and `fee_waiver_id`.
+The completion stores `fee_rate_bps = 0`, one effective `fee_waiver_id`, and the resulting `platform_fee`/`performer_reward`. A completion is written once by the settlement transaction; history is never recalculated, and a repeated settlement returns the stored completion. The default waiver is a time window that may cover several settlements inside it, not a single-use token; a capped entitlement would need an explicit counter added by migration.
 
 ### 4.3 Referral reward
 
@@ -563,7 +565,8 @@ If a completion is reversed, reverse the referral obligation without deleting hi
 - A paid top-up with `stars_amount >= waiver_min_stars` grants a waiver row.
 - Default window: 24 hours from `paid_at`.
 - Multiple qualifying orders create multiple rows; the effective window is the union.
-- The waiver applies to settlements whose `settled_at` falls inside an active window.
+- The waiver applies to settlements whose `settled_at` falls inside an active window. Eligibility is resolved at settlement, never at attempt creation (ADR-064).
+- When several rows overlap, the stored `fee_waiver_id` is the row with the earliest `ends_at`, then the lowest `id`; the fee result is zero either way.
 
 ### 10.2 Settlement snapshot
 
@@ -860,4 +863,4 @@ Reconciliation drift > 0 is a page-worthy incident. Do not auto-correct balances
 - [x] Locking rules defined.
 - [x] Reconciliation queries defined, including referral and account-sign checks.
 - [x] Withdrawals explicitly disabled.
-- [ ] Ledger implementation and tests (Phase 2, not started).
+- [x] Ledger implementation and tests (Phase 2, `596c41844c6d`; referral and wallet services covered by real-PostgreSQL tests).
