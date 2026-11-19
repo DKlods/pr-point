@@ -124,8 +124,50 @@ PostgreSQL/Redis smoke tests are skipped with a clear message when
 `PR_POINT_TEST_DATABASE_URL` / `PR_POINT_TEST_REDIS_URL` are absent. They are
 not replaced with fake passing tests.
 
+## Database and financial ledger
+
+The schema is managed by Alembic and lives entirely in PostgreSQL. Apply it with:
+
+```bash
+export DATABASE_URL=postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint
+uv run alembic upgrade head
+uv run alembic downgrade base   # only against disposable data
+```
+
+The initial revision creates 38 tables, native enums, the deferred double-entry
+ledger triggers, append-only audit protection, six system wallet accounts, five
+levels, and the `economy.*` settings.
+
+Money is integer Points and moves only through `WalletLedgerService`:
+
+```python
+from pr_point.domain.ledger import EntrySpec
+from pr_point.infrastructure.db.ledger import WalletLedgerService
+from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+
+async with UnitOfWork(session_factory) as uow:
+    await WalletLedgerService(uow.session).post(
+        operation_type=LedgerOperationType.ATTEMPT_SETTLE,
+        idempotency_key="task_attempt_settlement:123",
+        reference_type="task_attempt",
+        reference_id=123,
+        description_code="task.settlement",
+        entries=(
+            EntrySpec(account_id=attempt_escrow_id, amount=-100),
+            EntrySpec(account_id=performer_id, amount=90),
+            EntrySpec(account_id=fee_revenue_id, amount=10),
+        ),
+    )
+```
+
+Rules enforced by PostgreSQL, not only by Python: at least two non-zero entries,
+zero sum, one currency, posted rows immutable, spendable balances non-negative,
+`referral_expense <= 0`. Repeating an idempotency key returns the original
+transaction; reusing it with a different entry plan raises
+`IdempotencyConflictError`.
+
 ## Phase boundary
 
-Phase 1 stops at infrastructure. Phase 2 adds database models, migrations, and
-the wallet/ledger service. Do not add business handlers before that phase is
-approved.
+Phase 2 stops after the database foundation and financial ledger. Phase 3 adds
+users, `/start`, RU/EN handlers, and the basic account screen. No campaign,
+cheque, Stars, referral, or admin workflow exists yet.

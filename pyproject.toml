@@ -59,6 +59,7 @@ filterwarnings = [
 target-version = "py314"
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = ["migrations/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "RUF"]

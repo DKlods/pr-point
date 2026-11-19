@@ -6,10 +6,29 @@ a developer's real ``.env`` can never influence assertions.
 
 from __future__ import annotations
 
+import os
 import socket
+import subprocess
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
+import pytest_asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+# Read before the autouse fixture removes settings-related variables.
+TEST_DATABASE_URL = os.environ.get("PR_POINT_TEST_DATABASE_URL")
+TEST_REDIS_URL = os.environ.get("PR_POINT_TEST_REDIS_URL")
 
 SETTINGS_ENV_VARS = (
     "ENVIRONMENT",
@@ -54,3 +73,77 @@ def free_port() -> int:
 def fake_token() -> str:
     """Syntactically valid but unusable token; never sent to Telegram."""
     return "123456789:" + "A" * 35
+
+
+@pytest.fixture(scope="session")
+def test_database_url() -> str:
+    if not TEST_DATABASE_URL:
+        pytest.skip("PR_POINT_TEST_DATABASE_URL is not set")
+    env = os.environ.copy()
+    env["DATABASE_URL"] = TEST_DATABASE_URL
+    completed = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        pytest.fail(
+            "alembic upgrade head failed for the test database:\n"
+            + completed.stdout
+            + "\n"
+            + completed.stderr
+        )
+    return TEST_DATABASE_URL
+
+
+@pytest_asyncio.fixture
+async def db_engine(test_database_url: str) -> AsyncEngine:
+    engine = create_async_engine(test_database_url, poolclass=NullPool)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def session_factory(
+    db_engine: AsyncEngine,
+) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+
+
+@pytest_asyncio.fixture
+async def clean_db(db_engine: AsyncEngine) -> None:
+    """Disposable per-test state; system accounts are re-seeded."""
+    async with db_engine.begin() as connection:
+        await connection.execute(
+            text(
+                "TRUNCATE TABLE users, wallet_accounts, ledger_transactions, "
+                "ledger_entries, referral_rewards, referral_carries "
+                "RESTART IDENTITY CASCADE"
+            )
+        )
+        await connection.execute(
+            text(
+                "INSERT INTO wallet_accounts "
+                "(owner_type, owner_id, account_type, currency, balance, status) VALUES "
+                "('system', 0, 'platform_fee_revenue', 'PTS', 0, 'active'),"
+                "('system', 0, 'marketing_budget', 'PTS', 0, 'active'),"
+                "('system', 0, 'referral_payable', 'PTS', 0, 'active'),"
+                "('system', 0, 'referral_expense', 'PTS', 0, 'active'),"
+                "('system', 0, 'platform_adjustment', 'PTS', 0, 'active'),"
+                "('system', 0, 'payment_clearing', 'PTS', 0, 'active')"
+            )
+        )
+
+
+@pytest_asyncio.fixture
+async def db_session(
+    clean_db: None,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncSession:
+    async with session_factory() as session:
+        yield session

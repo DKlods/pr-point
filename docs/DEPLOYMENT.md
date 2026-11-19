@@ -221,7 +221,22 @@ docker compose exec -T postgres pg_restore -U prpoint -d prpoint --clean --if-ex
 
 Redis holds FSM state, caches, rate limits, and worker locks. It is not a source of truth for Points or payments; losing it is recoverable and must never corrupt financial state.
 
-Phase 1 has no schema migrations. Alembic migrations and business tables arrive in Phase 2.
+Phase 2 adds the initial Alembic revision. Apply migrations before starting the
+application:
+
+```bash
+export DATABASE_URL=postgresql+asyncpg://prpoint:prpoint@postgres:5432/prpoint
+uv run alembic upgrade head
+```
+
+`alembic upgrade head` creates all 38 approved tables, native enum types, ledger
+triggers, six system wallet accounts, five levels, and the `economy.*` settings.
+It is idempotent only in the sense of Alembic's version table: re-running it on a
+current database is a no-op; migrating a non-empty unmanaged database is not
+supported.
+
+Downgrade to an empty schema is supported (`uv run alembic downgrade base`) and is
+exercised by the migration test.
 
 ---
 

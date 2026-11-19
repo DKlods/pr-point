@@ -352,6 +352,42 @@
 **Why:** Invite links are bearer secrets; a log or support export leak grants channel access.  
 **Consequences:** A dedicated key with rotation; an admin reveal action; an incident procedure for leaks.
 
+### ADR-058 — The whole approved schema ships in one initial migration
+
+**Decision:** Phase 2 creates all 38 tables from the `DATA_MODEL.md` catalogue in a single initial Alembic revision, in the documented order, rather than only the wallet/ledger subset.  
+**Why:** The catalogue is already approved and internally consistent; partial schemas would force cross-table migrations and re-review in almost every later phase.  
+**Consequences:** One large migration to review now, but later phases add only additive revisions. Tables without behaviour yet are unreachable from handlers until their phase ships.
+
+### ADR-059 — Native enum types are created once and never re-created per column
+
+**Decision:** The initial migration issues explicit `CREATE TYPE` statements for every native enum; ORM columns use `postgresql.ENUM(..., create_type=False)`.  
+**Why:** SQLAlchemy otherwise emits duplicate `CREATE TYPE` attempts during table creation and fails.  
+**Consequences:** New enum values require explicit `ALTER TYPE ... ADD VALUE` revisions; autogenerate cannot manage enum value changes.
+
+### ADR-060 — Balance sign rules live in the database and in the service
+
+**Decision:** A `signed_balance_rule` check constraint enforces non-negative `user_available`, campaign/attempt/cheque/refund escrow, `platform_fee_revenue`, `marketing_budget`, and `referral_payable`; `referral_expense <= 0`; `platform_adjustment` and `payment_clearing` are unrestricted. The ledger service pre-checks the same rule under row locks.  
+**Why:** The database is the last line of defence, the service supplies a clean domain error instead of a raw constraint violation.  
+**Consequences:** A balance-changing migration must update both definitions; direct SQL that would create a negative spendable balance fails at commit.
+
+### ADR-061 — Idempotency conflicts compare the stored entry plan
+
+**Decision:** Posting inserts the transaction with `ON CONFLICT DO NOTHING` on `idempotency_key`; an existing key returns the stored transaction only when its operation type, reference, and sorted `(account_id, amount)` plan match, otherwise `IdempotencyConflictError`.  
+**Why:** A silent "return existing" would hide a bug where the same key is reused for a different financial intent; a raise would break legitimate retries.  
+**Consequences:** Callers must build keys from persisted operation IDs (ADR-053); the duplicate path costs one extra read but never posts twice.
+
+### ADR-062 — Posting services never commit
+
+**Decision:** `WalletLedgerService`, `ReferralService`, and future financial services mutate the session only; `UnitOfWork` owns commit and rollback, and deferred ledger triggers therefore validate the entire unit at commit.  
+**Why:** A service-level commit would let a caller persist half of a multi-step financial operation and would fire shape triggers before the caller finishes.  
+**Consequences:** Every caller must use a unit of work; tests assert rollback on injected failures.
+
+### ADR-063 — `campaign_status_events` is deferred
+
+**Decision:** `DATA_MODEL.md` and `STATE_FLOWS.md` mention a `campaign_status_events` audit trail, but the table catalogue does not define it. Phase 2 does not create it.  
+**Why:** Inventing columns for an unspecified table would silently diverge from the approved model.  
+**Consequences:** Campaign status auditing stays in `admin_audit_logs` for now; a dedicated table needs a schema decision and an additive migration before advertiser history screens ship.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

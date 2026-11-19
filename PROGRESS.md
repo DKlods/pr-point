@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 1 complete — awaiting owner review
+**Current phase:** Phase 2 complete — awaiting owner review
 **Last updated:** 19 November 2026
 
-> Phase 1 created the repository and infrastructure skeleton only: package layout, pinned dependencies, configuration, logging, localization plumbing, bot/worker bootstrap, health probes, Compose, CI, and smoke tests. No business logic, ORM models, migrations, wallet, tasks, campaigns, cheques, payments, referrals, or admin workflows exist yet.
+> Phase 2 added the PostgreSQL schema, the initial Alembic revision, the immutable double-entry wallet ledger, idempotent posting, referral reward accounting, and reconciliation/concurrency tests against real PostgreSQL 18.7. It does not add any bot handler, campaign UI, cheque flow, Stars payment flow, user-facing referral flow, or admin UI. Phase 3 has not started.
 
 ---
 
@@ -15,7 +15,7 @@
 |---|---|---|
 | **Phase 0** | Repository inspection, full spec read, Telegram/stack verification, architecture/economy/data-model/localization/security/test documents | **Complete — review pending** |
 | **Phase 1** | Repository and infrastructure skeleton (package, uv lock, config, logging, Compose, health checks, aiogram entrypoint) | **Complete — review pending** |
-| Phase 2 | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | Not started |
+| **Phase 2** | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | **Complete — review pending** |
 | Phase 3 | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | Not started |
 | Phase 4 | Channel/group task verifiers, permission validation, `my_chat_member` pause | Not started |
 | Phase 5 | View-post flow: timed attempts, persistent timestamps, TTL/expiry, hide/report/next | Not started |
@@ -150,6 +150,148 @@ Phase 1 added the repository and infrastructure skeleton. It intentionally conta
 
 ---
 
+### 3.3 Phase 2 implementation (19 November 2026)
+
+Phase 2 implemented the database foundation and the financial ledger. It contains no Telegram handler, campaign wizard, cheque activation, Stars invoice, referral screen, admin UI, or unrelated business logic.
+
+**Scope delivered**
+
+| Requirement | Implementation |
+|---|---|
+| Async SQLAlchemy infrastructure | `infrastructure/db/base.py`, `engine.py`, `mixins.py`; naming convention and `Identity(always=True)` integer keys |
+| Alembic plus initial migration | `alembic.ini`, `migrations/env.py`, `migrations/versions/596c41844c6d_initial_schema.py` |
+| Approved models and constraints | 38 tables split across `infrastructure/db/models/*.py`, matching `DATA_MODEL.md` §18 order |
+| Wallet accounts | `wallet_accounts` with one row per `(owner_type, owner_id, account_type, currency)` |
+| Immutable double-entry ledger | `ledger_transactions` + `ledger_entries`; deferred shape trigger; immutable posted rows |
+| `draft → posted` lifecycle | Draft insert, entries, then status update in one unit of work; commit-time validation |
+| Idempotent operations | Unique `idempotency_key` with `ON CONFLICT DO NOTHING` and stored-plan comparison |
+| Locking and conditional updates | `SELECT … ORDER BY id FOR UPDATE` on every account in the posting; balance rule checked under the lock |
+| Reconciliation | `infrastructure/db/reconciliation.py`, read-only invariant checks |
+| Referral accounting | `infrastructure/db/referral.py`: carry, funded payout, unfunded accrual, later settlement, reversal |
+
+**Tables created (38).** `levels`, `users`, `user_preferences`; `wallet_accounts`, `ledger_transactions`, `ledger_entries`; `campaigns`, `campaign_funding_operations`, `campaign_refund_operations`, `campaign_countries`, `tasks`, `auto_campaigns`, `auto_campaign_posts`; `task_attempts`, `task_submissions`, `task_completions`, `user_hidden_tasks`; `cheques`, `cheque_claims`; `star_packages`, `star_orders`, `star_refund_operations`, `payment_events`, `fee_waivers`; `referral_rewards`, `referral_carries`; `managed_chats`, `mandatory_subscription_configs`, `mandatory_subscription_items`, `mandatory_subscription_check_runs`; `reports`, `support_tickets`, `admin_audit_logs`, `admin_operations`; `settings`, `setting_history`, `notification_outbox`, `processed_updates`.
+
+**Migration history**
+
+```text
+596c41844c6d  initial schema  (down_revision = None)
+```
+
+The revision creates native enum types first, then tables/indexes/constraints, then five trigger functions and six triggers, then seed rows: six `system` wallet accounts, five levels, and 11 `economy.*` settings. `downgrade base` removes triggers, tables, and enum types and leaves only `alembic_version`.
+
+**Wallet account types and sign rules**
+
+| Account type | Owner | Balance rule |
+|---|---|---|
+| `user_available` | user | `>= 0` |
+| `campaign_escrow` | campaign | `>= 0` |
+| `attempt_escrow` | attempt | `>= 0` |
+| `cheque_escrow` | cheque | `>= 0` |
+| `refund_escrow` | star order | `>= 0` |
+| `platform_fee_revenue` | system | `>= 0` |
+| `marketing_budget` | system | `>= 0` |
+| `referral_payable` | system | `>= 0` |
+| `referral_expense` | system | `<= 0` |
+| `platform_adjustment` | system | unrestricted (audited admin ops) |
+| `payment_clearing` | system | unrestricted (external settlement) |
+
+The rules are enforced twice: `ck_wallet_accounts_signed_balance_rule` in PostgreSQL and `balance_allowed()` in `domain/ledger.py`, so a caller gets a domain error rather than a raw constraint failure.
+
+**Transaction lifecycle.** `WalletLedgerService.post()` inserts the transaction as `draft`, locks all referenced accounts in ascending id order, applies signed amounts to the materialized `wallet_accounts.balance`, inserts `ledger_entries` with `balance_after`, then sets `status='posted'` and `posted_at`. The service never commits. `UnitOfWork` commits or rolls back; two deferred constraint triggers fire at commit:
+
+- `ledger_transaction_shape` (on `ledger_entries`) and `ledger_transaction_posted_valid` (on `ledger_transactions`) require at least two entries, at least two non-zero entries, `SUM(amount) = 0`, one currency, and only `active` accounts;
+- `ledger_posted_immutable`, `ledger_entries_immutable`, and `ledger_entries_draft_only` reject edits, deletes, and late entry inserts.
+
+**Idempotency design.** Every posting carries a persisted-operation key, e.g. `campaign_fund:{campaign_id}:{funding_operation_id}`, `task_attempt_reserve|settlement|release:{attempt_id}`, `cheque_claim:{cheque_id}:{user_id}`, `stars_payment:{telegram_payment_charge_id}`, `referral_settlement:{reward_id}:{payout_operation_id}`, `admin_adjustment:{admin_operation_id}`. A duplicate key returns the original transaction id and `created=False` only if the stored operation type, reference, and sorted `(account_id, amount)` plan are identical; otherwise `IdempotencyConflictError`. A draft left by a crashed attempt cannot be silently reused as posted.
+
+**Posting examples (exact, integer Points)**
+
+```text
+Top-up 100:            payment_clearing -100, user_available +100
+Settle gross 100:      attempt_escrow -100, user_available +90, platform_fee_revenue +10
+Referral accrual 9:    referral_expense -9, referral_payable +9
+Referral settlement 9: marketing_budget -9, referral_expense +9,
+                       referral_payable -9, user_available(referrer) +9
+```
+
+Each example is asserted in `tests/test_ledger_postgres.py`.
+
+**Reconciliation checks** (`ReconciliationService.run()`): account balance vs entry sum, posted transaction shape, orphan entries, prohibited negative balances, referral reward status consistency, `referral_payable` vs accrued reward sum, `referral_expense` vs negative accrued sum, campaign funding identity, cheque escrow/claims identity, and missing Stars top-up/refund transactions. It reports issues and never auto-corrects.
+
+**Verified evidence (19 November 2026, live PostgreSQL 18.7 / Redis 8.10.3)**
+
+| Check | Command | Result |
+|---|---|---|
+| Lint | `uv run ruff check .` | exit 0 |
+| Format | `uv run ruff format --check .` | exit 0 (68 files) |
+| Lock | `uv lock --check` | exit 0 |
+| Fresh migration | `alembic upgrade head` on empty `prpoint_test` | exit 0; 38 tables + `alembic_version`, 6 triggers, 6 system accounts, 5 levels, 11 settings |
+| Downgrade | `alembic downgrade base` in migration test | exit 0; only `alembic_version` remains, 0 enum types |
+| Metadata drift | `uv run alembic check` | `No new upgrade operations detected.` |
+| Full suite with live dependencies | `uv run pytest -q` | 84 passed |
+| Suite without live URLs | `uv run pytest -q` | 55 passed, 29 skipped (`PR_POINT_TEST_DATABASE_URL` / `PR_POINT_TEST_REDIS_URL` absent) |
+| Concurrency, repeated | `pytest -k concurrent` × 5 | 2 passed each run, 5/5 |
+
+**Concurrency results.** Two simultaneous 60-Point debits against a 100-Point account produced exactly one posting and one `InsufficientBalanceError`; final balances were 40 and 60. Two simultaneous 100-Point reservations against a single 100-Point campaign escrow produced exactly one reservation; campaign escrow 0, attempt escrows 100 and 0. Both scenarios pass repeatedly because accounts are locked in ascending id order and the balance rule is re-evaluated after the lock.
+
+**Required negative and failure tests (all passing, real PostgreSQL, never SQLite)**
+
+- valid balanced transaction posts and nets to zero;
+- posted transaction with no entries, one entry, an unbalanced pair, or two currencies is rejected;
+- zero-amount entries and a single non-zero entry are rejected;
+- posted transaction and entry updates/deletes are rejected; entries cannot be appended to a posted transaction;
+- duplicate idempotency key returns the same transaction and does not duplicate balances;
+- reusing a key with a different entry plan raises `IdempotencyConflictError`;
+- insufficient balance leaves no transaction and no balance change;
+- frozen or non-`PTS` account posting is rejected;
+- account type/owner type mismatch and non-`PTS` accounts are rejected;
+- rollback after an injected application exception restores all state;
+- an invalid row inserted in the same unit of work makes the whole commit fail and rolls back the posting;
+- reconciliation accepts a correct ledger and detects injected drift and referral liability drift.
+
+**Changed files in Phase 2**
+
+```text
+pyproject.toml                                    (exclude migrations/versions from Ruff)
+alembic.ini
+migrations/env.py
+migrations/script.py.mako
+migrations/versions/596c41844c6d_initial_schema.py
+src/pr_point/domain/enums.py
+src/pr_point/domain/ledger.py
+src/pr_point/infrastructure/db.py                 (deleted; replaced by the package)
+src/pr_point/infrastructure/db/__init__.py
+src/pr_point/infrastructure/db/base.py
+src/pr_point/infrastructure/db/engine.py
+src/pr_point/infrastructure/db/mixins.py
+src/pr_point/infrastructure/db/ledger.py
+src/pr_point/infrastructure/db/referral.py
+src/pr_point/infrastructure/db/reconciliation.py
+src/pr_point/infrastructure/db/unit_of_work.py
+src/pr_point/infrastructure/db/models/*.py
+tests/conftest.py
+tests/db_helpers.py
+tests/test_ledger_postgres.py
+tests/test_migration_postgres.py
+.github/workflows/ci.yml                          (explicit migration step)
+README.md, docs/DEPLOYMENT.md, docs/DECISIONS.md  (ADR-058…ADR-063)
+PROGRESS.md
+```
+
+**Known limitations recorded for later phases**
+
+- `campaign_status_events` is referenced in the documents but absent from the table catalogue; not created (ADR-063).
+- Enum value changes need explicit `ALTER TYPE` migrations; autogenerate does not manage them.
+- `WalletLedgerService` provides posting primitives, not the full campaign/attempt/cheque/payment workflows; those arrive with their phases.
+- Referral `create_reward` relies on the unique `completion_id` to prevent double accrual; a concurrent duplicate raises an integrity error that the caller must treat as already-processed.
+- No retention or purge job exists yet for `processed_updates`/`notification_outbox`; the schema carries the required fields.
+- Reconciliation is a callable service, not yet a scheduled worker job.
+- Balance drift cannot be auto-repaired by design; it must become an incident.
+
+---
+
+
+
 ## 4. Verified technical baseline
 
 Runtime verification was performed in Docker, not on the host interpreter.
@@ -209,14 +351,22 @@ These are recorded in `docs/DECISIONS.md` with rationale. The most load-bearing:
 
 ---
 
-## 6. Financial invariants to be tested in later phases
+## 6. Financial invariants enforced and tested
+
+Ledger and account invariants are enforced by PostgreSQL triggers/constraints and covered by Phase 2 tests:
 
 ```text
-For every posted transaction:  >= 2 non-zero entries; SUM(entries.amount) = 0
+For every posted transaction:  >= 2 non-zero entries; SUM(entries.amount) = 0; one currency
 For every wallet account:      balance = SUM(entries.amount)
 User/escrow/revenue/marketing/referral-payable accounts: balance >= 0
 Referral expense account:      balance <= 0
+Posted ledger rows:            immutable; corrections only by compensating transaction
+Idempotency:                   one posted transaction per key; replay returns it
+```
 
+Reconciliation also checks these aggregate identities; the non-ledger ones are exercised only when their workflows ship:
+
+```text
 Campaign:  funded = campaign_escrow + attempt_escrows + settled_gross + refunded
 Cheque:    amount_total = cheque_escrow + claims + refunds
 Referral:  0 <= carry < 10000; at most one reward per completion;
@@ -314,7 +464,7 @@ This is deliberate: the master prompt requires Phase 0 to stop before business c
 |---|---|---|
 | Python 3.14.10 is not the newest Python (3.15 exists) | Low | Approved baseline; bugfix updates until 2027-10, security fixes until 2030-10; revisit later |
 | aiogram 3.32.0 is recent | Medium | Pinned + smoke tested; fallback to previous 3.x if a regression appears |
-| SQLAlchemy 2.1.x is newer than 2.0 | Medium | Pinned; must be exercised by migration/transaction tests in Phase 1–2 |
+| SQLAlchemy 2.1.x is newer than 2.0 | Low | Pinned; exercised by Phase 2 migrations, trigger, rollback, and concurrency tests |
 | Redis client 7.4.1 is older than server 8.10.3 | Low | Verified with aiogram FSM; upgrade only with tests |
 | Telegram reaction/boost APIs vary by chat setup | Medium | Manual mode declared before funding |
 | Channel post deletion is not reliably delivered | High | Periodic target validation + close/pause policy |
@@ -377,16 +527,37 @@ Each has a safe default and consequence in [`docs/DECISIONS.md`](docs/DECISIONS.
 
 ---
 
-## 13. Recommended next step
+## 13. Phase 2 acceptance checklist
 
-**Owner reviews the Phase 0 corrections and the Phase 1 skeleton.** After approval, **Phase 2 (database, migrations, wallet ledger)** adds:
+- [x] Async SQLAlchemy 2.1 engine, session factory, and declarative base with a stable naming convention.
+- [x] One Alembic revision creating every approved table in documented order.
+- [x] Native enum types created once; columns reference them without re-creation.
+- [x] All documented unique/check/foreign-key constraints and indexes present.
+- [x] Deferred ledger shape trigger and posted-row immutability triggers installed by migration.
+- [x] Append-only `admin_audit_logs` protection.
+- [x] Six system wallet accounts, five levels, and 11 `economy.*` settings seeded.
+- [x] Wallet/ledger service with idempotent posting, ascending row locks, and domain errors.
+- [x] `draft → posted` lifecycle validated at commit, including the no-entry case.
+- [x] Referral carry, funded payout, unfunded accrual, later settlement, and reversal.
+- [x] Reconciliation service covering ledger, referral, campaign, cheque, and Stars invariants.
+- [x] Real-PostgreSQL tests for every required positive, negative, rollback, and concurrency scenario.
+- [x] Migration from a genuinely empty database and downgrade to base verified.
+- [x] Ruff check, Ruff format, and the full suite pass with live PostgreSQL 18.7 / Redis 8.10.3.
+- [x] `PROGRESS.md` and `DECISIONS.md` (ADR-058…ADR-063) updated with actual results.
+- [x] No Phase 3 handler, campaign UI, cheque flow, Stars integration, referral UI, or admin UI added.
 
-1. Alembic environment and the first baseline migration.
-2. Business tables for users, ledger accounts/transactions/entries, and operation records, with the constraints and deferred triggers specified in `DATA_MODEL.md` and `ECONOMY.md`.
-3. The wallet/ledger service with persisted operation IDs, `draft → posted`, immutability, and negative-balance protection.
-4. Reconciliation and concurrency tests, including every ledger rejection case.
-5. Integration tests against PostgreSQL 18.7 with a migrated schema.
+---
 
-Phase 3 then adds user resolution, `/start`, RU/EN catalogs, the ReplyKeyboard action registry, and the basic account screen.
+## 14. Recommended next step
 
-Do not add campaigns, tasks, cheques, Stars payments, referrals, or admin workflows before their recorded phases.
+**Owner reviews Phase 2.** After approval, **Phase 3 (users, `/start`, language, navigation, referral binding, ReplyKeyboard registry, basic account)** adds:
+
+1. Telegram user resolution and upsert on every update.
+2. `/start` deep-link handling, locale selection, and persisted manual choice.
+3. ReplyKeyboard action registry with the approved RU/EN labels.
+4. Referral binding through a one-time start payload.
+5. Basic account screen reading the wallet balance through a read-only repository.
+
+Phase 3 must not add campaigns, tasks, cheques, Stars payments, admin workflows, or background jobs beyond its recorded scope.
+
+Do not add later-phase workflows before their recorded phases.

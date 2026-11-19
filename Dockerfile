@@ -35,6 +35,8 @@ WORKDIR /app
 
 COPY --from=builder --chown=prpoint:prpoint /app/.venv /app/.venv
 COPY --chown=prpoint:prpoint src ./src
+COPY --chown=prpoint:prpoint alembic.ini ./
+COPY --chown=prpoint:prpoint migrations ./migrations
 COPY --chown=prpoint:prpoint pyproject.toml README.md ./
 
 USER prpoint

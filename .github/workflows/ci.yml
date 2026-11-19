@@ -62,6 +62,11 @@ jobs:
       - name: Compile translation catalogs
         run: uv run pybabel compile -d src/pr_point/locales -D messages
 
+      - name: Apply migrations to the CI database
+        env:
+          DATABASE_URL: postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint_test
+        run: uv run alembic upgrade head
+
       - name: Lint
         run: uv run ruff check .
 
