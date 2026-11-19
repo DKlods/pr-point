@@ -1,0 +1,182 @@
+"""Typed application configuration.
+
+Secrets are never stored as plain ``str`` and are never included in
+``safe_summary`` or log output.
+"""
+
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+SUPPORTED_LOCALES: tuple[str, ...] = ("ru", "en")
+DEFAULT_LOCALE = "ru"
+
+_LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}
+_BOT_TOKEN_RE = re.compile(r"^\d{5,15}:[A-Za-z0-9_-]{20,}$")
+
+
+class ConfigurationError(RuntimeError):
+    """Raised when the environment cannot produce a safe, runnable process."""
+
+
+def redact_dsn(dsn: str) -> str:
+    """Return a DSN with any password replaced by ``***``."""
+    try:
+        parts = urlsplit(dsn)
+    except ValueError:
+        return "<invalid-dsn>"
+    if not parts.password:
+        return dsn
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+class Settings(BaseSettings):
+    """Environment-driven settings.
+
+    Every field has a development-safe default except ``bot_token``, which is
+    required only by the bot process.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    environment: Literal["development", "test", "production"] = "development"
+    bot_token: SecretStr | None = None
+
+    database_url: SecretStr = SecretStr(
+        "postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint"
+    )
+    redis_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
+
+    log_level: str = "INFO"
+    log_json: bool = True
+    default_locale: str = DEFAULT_LOCALE
+    supported_locales: str = "ru,en"
+
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=5, ge=0, le=50)
+    db_pool_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    redis_max_connections: int = Field(default=20, ge=1, le=200)
+    startup_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    polling_timeout_seconds: int = Field(default=10, ge=1, le=60)
+    worker_heartbeat_seconds: float = Field(default=10.0, gt=0, le=300)
+    worker_heartbeat_ttl_seconds: int = Field(default=30, ge=5, le=600)
+
+    health_host: str = "127.0.0.1"
+    health_port: int = Field(default=8080, ge=1, le=65535)
+
+    @field_validator("log_level")
+    @classmethod
+    def _validate_log_level(cls, value: str) -> str:
+        normalized = value.upper()
+        if normalized not in _LOG_LEVELS:
+            allowed = ", ".join(sorted(_LOG_LEVELS))
+            raise ValueError(f"LOG_LEVEL must be one of: {allowed}")
+        return normalized
+
+    @field_validator("default_locale")
+    @classmethod
+    def _validate_default_locale(cls, value: str) -> str:
+        normalized = value.lower()
+        if normalized not in SUPPORTED_LOCALES:
+            raise ValueError(f"DEFAULT_LOCALE must be one of: {', '.join(SUPPORTED_LOCALES)}")
+        return normalized
+
+    @field_validator("supported_locales")
+    @classmethod
+    def _validate_supported_locales(cls, value: str) -> str:
+        codes = [part.strip().lower() for part in value.split(",") if part.strip()]
+        if not codes:
+            raise ValueError("SUPPORTED_LOCALES must contain at least one locale")
+        unknown = sorted(set(codes) - set(SUPPORTED_LOCALES))
+        if unknown:
+            raise ValueError("SUPPORTED_LOCALES contains unsupported codes: " + ", ".join(unknown))
+        return ",".join(dict.fromkeys(codes))
+
+    @field_validator("database_url")
+    @classmethod
+    def _validate_database_url(cls, value: SecretStr) -> SecretStr:
+        dsn = value.get_secret_value()
+        if not dsn.startswith("postgresql+asyncpg://"):
+            raise ValueError("DATABASE_URL must use the postgresql+asyncpg:// scheme")
+        return value
+
+    @field_validator("redis_url")
+    @classmethod
+    def _validate_redis_url(cls, value: SecretStr) -> SecretStr:
+        dsn = value.get_secret_value()
+        if not (dsn.startswith("redis://") or dsn.startswith("rediss://")):
+            raise ValueError("REDIS_URL must use the redis:// or rediss:// scheme")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_locale_consistency(self) -> Settings:
+        if self.default_locale not in self.locale_codes:
+            raise ValueError("DEFAULT_LOCALE must be listed in SUPPORTED_LOCALES")
+        return self
+
+    @property
+    def locale_codes(self) -> tuple[str, ...]:
+        return tuple(self.supported_locales.split(","))
+
+    def require_bot_token(self) -> str:
+        """Return the bot token or raise a safe, actionable error."""
+        if self.bot_token is None:
+            raise ConfigurationError(
+                "BOT_TOKEN is not set. Copy .env.example to .env and provide a real "
+                "token from @BotFather. The bot will not start with a placeholder."
+            )
+        token = self.bot_token.get_secret_value().strip()
+        if not token:
+            raise ConfigurationError("BOT_TOKEN is empty. Provide a real token from @BotFather.")
+        if not _BOT_TOKEN_RE.match(token):
+            raise ConfigurationError(
+                "BOT_TOKEN has an invalid format. Expected '<digits>:<secret>'. "
+                "The value is not printed for security reasons."
+            )
+        return token
+
+    def safe_summary(self) -> dict[str, object]:
+        """A loggable view that never contains a secret."""
+        return {
+            "environment": self.environment,
+            "bot_token_set": self.bot_token is not None,
+            "database_dsn": redact_dsn(self.database_url.get_secret_value()),
+            "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),
+            "log_level": self.log_level,
+            "default_locale": self.default_locale,
+            "supported_locales": list(self.locale_codes),
+        }
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Describe a settings validation error without echoing secret inputs.
+
+    Pydantic includes ``input_value`` in its default rendering. That can leak
+    a token or DSN password into logs, so only locations and messages are
+    returned here.
+    """
+    problems: list[str] = []
+    for error in exc.errors(include_url=False, include_input=False):
+        location = ".".join(str(part) for part in error["loc"])
+        problems.append(f"{location}: {error['msg']}")
+    return "; ".join(problems) or "invalid configuration"

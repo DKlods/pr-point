@@ -1,0 +1,19 @@
+"""aiogram I18n wiring.
+
+Catalogs live inside the package (``pr_point/locales``) so an installed wheel
+always carries its translations. ``ru`` is the default and fallback locale.
+"""
+
+from __future__ import annotations
+
+from aiogram.utils.i18n import I18n
+
+from pr_point.core.locales import DEFAULT_LOCALE, LOCALES_DIR
+
+i18n = I18n(
+    path=str(LOCALES_DIR),
+    default_locale=DEFAULT_LOCALE,
+    domain="messages",
+)
+
+__all__ = ["i18n"]

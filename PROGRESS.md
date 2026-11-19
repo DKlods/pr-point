@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 0 complete — awaiting owner review
+**Current phase:** Phase 1 complete — awaiting owner review
 **Last updated:** 19 November 2026
 
-> Phase 0 delivers documentation and verified dependency decisions only. No application code, handlers, models, migrations, Dockerfiles, or configuration have been created. Phase 1 must not start until the owner approves Phase 0.
+> Phase 1 created the repository and infrastructure skeleton only: package layout, pinned dependencies, configuration, logging, localization plumbing, bot/worker bootstrap, health probes, Compose, CI, and smoke tests. No business logic, ORM models, migrations, wallet, tasks, campaigns, cheques, payments, referrals, or admin workflows exist yet.
 
 ---
 
@@ -14,7 +14,7 @@
 | Phase | Scope | Status |
 |---|---|---|
 | **Phase 0** | Repository inspection, full spec read, Telegram/stack verification, architecture/economy/data-model/localization/security/test documents | **Complete — review pending** |
-| Phase 1 | Repository and infrastructure skeleton (package, uv lock, config, logging, Compose, health checks, aiogram entrypoint) | Not started |
+| **Phase 1** | Repository and infrastructure skeleton (package, uv lock, config, logging, Compose, health checks, aiogram entrypoint) | **Complete — review pending** |
 | Phase 2 | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | Not started |
 | Phase 3 | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | Not started |
 | Phase 4 | Channel/group task verifiers, permission validation, `my_chat_member` pause | Not started |
@@ -100,6 +100,53 @@ The independent architecture audit (A1–A12) was applied without restarting Pha
 | A12 | `PROGRESS.md` verified present at the repository root and updated here; no claim is made about a missing file | `PROGRESS.md` |
 
 Referral policy is unchanged: 10% of the settled performer reward by default. It is now funded explicitly rather than through a negative treasury.
+
+---
+
+### 3.2 Phase 1 implementation (19 November 2026)
+
+Phase 1 added the repository and infrastructure skeleton. It intentionally contains no business behaviour.
+
+| Area | Files |
+|---|---|
+| Git baseline | `.gitignore`, root commit `de54409` (`docs: finalize Phase 0 architecture and financial invariants`) |
+| Python and dependencies | `pyproject.toml`, `uv.lock`, `.python-version` managed by `uv` (Python 3.14.10) |
+| Package skeleton | `src/pr_point/{bot,workers,core,infrastructure,domain,application,api}`, `pr_point` version `0.1.0` |
+| Configuration | `src/pr_point/core/config.py` (typed settings, `SecretStr`, bounds, safe summary), `.env.example` |
+| Logging | `src/pr_point/core/logging.py` (JSON/text, token/DSN/invite-link/cheque redaction) |
+| Localization | `src/pr_point/core/{i18n,locales}.py`, RU/EN `.po` and compiled `.mo`, placeholder-parity test |
+| Bot bootstrap | `src/pr_point/bot/app.py`, `__main__.py` (`--check`, `--version`, exit codes 0/1/2/3/4/130) |
+| Worker bootstrap | `src/pr_point/workers/runtime.py`, `__main__.py` (heartbeat, `--check`) |
+| Health | `src/pr_point/core/health.py` (`/healthz`, `/readyz`), Compose health checks |
+| Infrastructure adapters | `src/pr_point/infrastructure/{db,redis}.py` (ping/close only, no models) |
+| Compose | `compose.yaml` (PostgreSQL 18.7, Redis 8.10.3, `app` profile for bot/worker) |
+| Container | `Dockerfile` (digest-pinned, non-root, compile catalogs), `.dockerignore` |
+| Tests | `tests/` — 57 tests, including live PostgreSQL/Redis smoke tests |
+| CI | `.github/workflows/ci.yml` (lock check, Ruff, format, pytest with services) |
+| Documentation | `README.md`, `docs/DEPLOYMENT.md`, this file |
+
+**Architecture boundary.** `bot`, `workers`, `core`, and `infrastructure` are placeholders for later layers. There are no domain entities, SQLAlchemy models, Alembic revisions, repositories, handlers, callback data, FSM business states, or background jobs. The dispatcher has no routers.
+
+**Verified acceptance evidence (19 November 2026):**
+
+| Check | Command | Result |
+|---|---|---|
+| Interpreter | `uv run python -c "import sys; print(sys.version)"` | `3.14.10` |
+| Lock is current | `uv lock --check` | exit 0 |
+| Lint | `uv run ruff check .` | exit 0 |
+| Format | `uv run ruff format --check .` | exit 0 (44 files) |
+| Tests (host) | `uv run pytest -q` | 55 passed, 2 skipped (no DB/Redis URLs) |
+| Tests (live deps) | `uv run pytest -q` with test URLs | 57 passed |
+| Bot check | `docker run --rm pr-point:phase1 pr-point-bot --check` | exit 2 without token, exit 0 with valid-shaped token |
+| Worker check | `docker run --rm pr-point:phase1 pr-point-worker --check` | exit 0 |
+| Rejected token | bot with syntactically valid fake token | exit 3, `Telegram rejected BOT_TOKEN` |
+| Worker heartbeat | Redis `GET pr_point:worker:heartbeat` | ISO timestamp present |
+| Graceful shutdown | `docker stop -t 30` on worker | exit 0, logs `worker.stopped` |
+| Compose lifecycle | `docker compose up -d`, `restart`, `down` | all exit 0 |
+| Compose app profile | `docker compose --profile app config --quiet` | exit 0 |
+| Image build | `docker build -t pr-point:phase1 .` | exit 0 |
+
+**Phase boundary.** Phase 1 stops here. Phase 2 adds Alembic, business tables, and the wallet/ledger service; Phase 3 adds users, `/start`, RU/EN handlers, and the ReplyKeyboard registry. No Phase 2 work has started.
 
 ---
 
@@ -326,23 +373,20 @@ Each has a safe default and consequence in [`docs/DECISIONS.md`](docs/DECISIONS.
 - [x] Every entity status has a transition table or state diagram.
 - [x] Risks and open decisions listed with safe defaults.
 - [x] No business code written.
-- [ ] Owner review and explicit approval to start Phase 1.
+- [x] Owner authorized Phase 1 implementation (19 November 2026).
 
 ---
 
 ## 13. Recommended next step
 
-**Owner reviews Phase 0 and approves (or amends) the documents.**
+**Owner reviews the Phase 0 corrections and the Phase 1 skeleton.** After approval, **Phase 2 (database, migrations, wallet ledger)** adds:
 
-After approval, **Phase 1 (repository and infrastructure skeleton)** should:
+1. Alembic environment and the first baseline migration.
+2. Business tables for users, ledger accounts/transactions/entries, and operation records, with the constraints and deferred triggers specified in `DATA_MODEL.md` and `ECONOMY.md`.
+3. The wallet/ledger service with persisted operation IDs, `draft → posted`, immutability, and negative-balance protection.
+4. Reconciliation and concurrency tests, including every ledger rejection case.
+5. Integration tests against PostgreSQL 18.7 with a migrated schema.
 
-1. Install/verify Git and uv 0.13.9; initialize the repository.
-2. Create `pyproject.toml` with the pinned versions and generate `uv.lock`.
-3. Add `.gitignore`, `.env.example` (placeholders only), Ruff/pytest configuration, and a CI smoke job.
-4. Add `compose.yaml` with digest-pinned PostgreSQL 18.7 and Redis 8.10.3 plus health checks.
-5. Create the package skeleton (`bot`, `worker`, `api` placeholder, `domain`, `application`, `infrastructure`) with import-boundary rules and an aiogram entrypoint that starts and stops cleanly.
-6. Prove the skeleton with lint/format/type-check and a minimal test run.
+Phase 3 then adds user resolution, `/start`, RU/EN catalogs, the ReplyKeyboard action registry, and the basic account screen.
 
-**Phase 2 (database, migrations, wallet ledger)** then adds the first Alembic migration, constraints/triggers, the wallet/ledger service with idempotency, and reconciliation/concurrency tests. **Phase 3** adds user resolution, RU/EN catalogs, and the ReplyKeyboard action registry.
-
-Do not begin Phase 1 until the owner explicitly approves Phase 0.
+Do not add campaigns, tasks, cheques, Stars payments, referrals, or admin workflows before their recorded phases.

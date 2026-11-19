@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import pytest
+from pydantic import SecretStr, ValidationError
+
+from pr_point.core.config import (
+    ConfigurationError,
+    Settings,
+    format_validation_error,
+    redact_dsn,
+)
+
+
+def make_settings(**overrides: object) -> Settings:
+    return Settings(_env_file=None, **overrides)
+
+
+def test_defaults_are_development_safe() -> None:
+    settings = make_settings()
+    assert settings.environment == "development"
+    assert settings.bot_token is None
+    assert settings.log_level == "INFO"
+    assert settings.default_locale == "ru"
+    assert settings.locale_codes == ("ru", "en")
+    assert settings.database_url.get_secret_value().startswith("postgresql+asyncpg://")
+    assert settings.redis_url.get_secret_value().startswith("redis://")
+
+
+def test_missing_token_is_a_clear_error() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+        make_settings().require_bot_token()
+    assert "BOT_TOKEN is not set" in str(excinfo.value)
+    assert "BotFather" in str(excinfo.value)
+
+
+def test_malformed_token_is_rejected_without_echoing_it(fake_token: str) -> None:
+    bad = "not-a-token-value"
+    with pytest.raises(ConfigurationError) as excinfo:
+        make_settings(bot_token=SecretStr(bad)).require_bot_token()
+    assert "invalid format" in str(excinfo.value)
+    assert bad not in str(excinfo.value)
+
+
+def test_valid_token_is_returned(fake_token: str) -> None:
+    assert make_settings(bot_token=SecretStr(fake_token)).require_bot_token() == fake_token
+
+
+@pytest.mark.parametrize("level", ["TRACE", "verbose", ""])
+def test_invalid_log_level(level: str) -> None:
+    with pytest.raises(ValidationError):
+        make_settings(log_level=level)
+
+
+def test_log_level_is_normalized() -> None:
+    assert make_settings(log_level="debug").log_level == "DEBUG"
+
+
+def test_locale_must_be_supported() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(default_locale="de")
+
+
+def test_default_locale_must_be_listed() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(default_locale="en", supported_locales="ru")
+
+
+def test_supported_locales_are_deduplicated() -> None:
+    settings = make_settings(supported_locales="ru,en,ru")
+    assert settings.supported_locales == "ru,en"
+
+
+def test_database_scheme_is_enforced() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(database_url=SecretStr("postgresql://user:pass@localhost/db"))
+
+
+def test_redis_scheme_is_enforced() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(redis_url=SecretStr("http://localhost:6379"))
+
+
+def test_safe_summary_contains_no_secrets(fake_token: str) -> None:
+    settings = make_settings(
+        bot_token=SecretStr(fake_token),
+        database_url=SecretStr("postgresql+asyncpg://user:supersecret@db:5432/prpoint"),
+        redis_url=SecretStr("redis://:redispass@cache:6379/0"),
+    )
+    rendered = repr(settings.safe_summary())
+    assert fake_token not in rendered
+    assert "supersecret" not in rendered
+    assert "redispass" not in rendered
+    assert "***" in rendered
+
+
+def test_redact_dsn_keeps_structure() -> None:
+    redacted = redact_dsn("postgresql+asyncpg://user:pw@host:5432/db?ssl=require")
+    assert redacted == "postgresql+asyncpg://user:***@host:5432/db?ssl=require"
+
+
+def test_redact_dsn_without_password_is_unchanged() -> None:
+    assert redact_dsn("redis://localhost:6379/0") == "redis://localhost:6379/0"
+
+
+def test_validation_error_omits_input_values(fake_token: str) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        make_settings(database_url=SecretStr(f"mysql://user:{fake_token}@host/db"))
+    message = format_validation_error(excinfo.value)
+    assert "DATABASE_URL".lower() in message.lower()
+    assert fake_token not in message
+    assert "mysql://" not in message
+
+
+def test_health_port_bounds() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(health_port=0)

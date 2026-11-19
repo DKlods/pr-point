@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: prpoint
+          POSTGRES_PASSWORD: prpoint
+          POSTGRES_DB: prpoint_test
+        options: >-
+          --health-cmd "pg_isready -U prpoint -d prpoint_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+        ports:
+          - 6379:6379
+
+    env:
+      PR_POINT_TEST_DATABASE_URL: postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint_test
+      PR_POINT_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.9"
+          enable-cache: true
+
+      - name: Install Python 3.14.10
+        run: uv python install 3.14.10
+
+      - name: Verify the lockfile is current
+        run: uv lock --check --python 3.14.10
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras --python 3.14.10
+
+      - name: Compile translation catalogs
+        run: uv run pybabel compile -d src/pr_point/locales -D messages
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format check
+        run: uv run ruff format --check .
+
+      - name: Tests
+        run: uv run pytest -q
