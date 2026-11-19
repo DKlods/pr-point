@@ -1,0 +1,1223 @@
+# PR Point — State Flows and Sequence Diagrams (Phase 0)
+
+**Status:** Draft for owner review — Phase 0 artifact  
+**Date:** 19 November 2026  
+**Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
+**Implementation state:** No state machines, handlers, or workers have been written.
+
+> Every transition below must be implemented as an explicit, tested application-service operation. No handler may flip a status directly in SQL. Guards and side effects are part of the contract.
+
+---
+
+## 1. Conventions
+
+- `→` means an allowed transition.
+- **Guard** means a condition checked inside the transaction.
+- **Side effect** means domain rows, ledger transactions, outbox rows, or notifications written atomically.
+- Terminal states are marked **(terminal)**.
+- A transition not listed is forbidden. Unknown/stale transitions return a safe "expired" or "invalid state" result and never perform a financial action.
+
+---
+
+## 2. User status
+
+```mermaid
+stateDiagram-v2
+    [*] --> active
+    active --> restricted: admin restrict
+    active --> suspended: admin suspend
+    active --> anonymized: privacy request (guards)
+    restricted --> active: admin restore
+    restricted --> suspended: admin suspend
+    restricted --> anonymized: privacy request (guards)
+    suspended --> active: admin restore
+    suspended --> anonymized: privacy request (guards)
+    anonymized --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| `active` | `restricted` | Admin role; reason required | Audit row; hide campaign creation/cheque/top-up; notify user |
+| `active` | `suspended` | Admin role; reason required | Audit row; pause owned campaigns; block flows; notify |
+| `active` | `anonymized` | No balance, no open financial records, no open disputes | Profile anonymized; audit; financial rows retained |
+| `restricted` | `active` | Admin role; reason | Audit; restore capabilities |
+| `restricted` | `suspended` | Admin role; reason | As above |
+| `restricted` | `anonymized` | Same as active anonymization | Same |
+| `suspended` | `active` | Admin role; reason | Audit; restore; campaigns remain paused until separately resumed |
+| `suspended` | `anonymized` | Same as active anonymization | Same |
+| `anonymized` | — | Terminal | No transitions |
+
+Restricted vs suspended:
+
+- `restricted`: can finish existing attempts, cannot create campaigns/cheques or top up.
+- `suspended`: cannot use normal flows; support route remains.
+
+---
+
+## 3. Campaign status
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft
+    draft --> validating: submit
+    draft --> cancelled: discard
+    validating --> active: validation passes + funded
+    validating --> rejected: validation fails
+    validating --> draft: edit/retry
+    validating --> cancelled: abandon
+    active --> draining: capacity/budget exhausted, expired, or cancel requested
+    active --> paused: owner/bot/report/admin
+    active --> cancelled: owner/admin cancel
+    paused --> active: resume after checks
+    paused --> draining: resume finds no remaining capacity
+    paused --> cancelled: cancel
+    draining --> active: automatic recovery (capacity/budget back, no human pause)
+    draining --> completed: target reached/exhausted + no reservations
+    draining --> cancelled: cancel
+    draining --> expired: expires_at
+    completed --> active: budget increase (guard)
+    completed --> cancelled: close/refund
+    rejected --> draft: edit
+    rejected --> cancelled: abandon
+    cancelled --> [*]
+    expired --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| `draft` | `validating` | Owner; required fields; at least one completion | Validation job/outbox |
+| `draft` | `cancelled` | Owner; no funding | Close draft |
+| `validating` | `active` | Target resolved; bot permissions OK; budget funded; policy valid | Escrow funded; task active; audit/outbox |
+| `validating` | `rejected` | Validation failed | Reason stored; notify owner; no Points moved |
+| `validating` | `draft` | Owner edits after rejection | Clear validation state |
+| `validating` | `cancelled` | Owner abandons | No financial movement |
+| `active` | `draining` | No new attempt can be accepted: capacity reached, escrow below one gross cost, `expires_at` passed, or owner cancel requested | Stop new attempts; store `draining_started_at`; keep existing attempts |
+| `active` | `paused` | Owner/admin/bot access loss/report/budget | Hide tasks from Earn; store `pause_reason`; existing attempts follow grace policy |
+| `active` | `cancelled` | Owner/admin; reason | Enter cancellation: stop new attempts; refund unreserved escrow; pending reserves resolved first |
+| `active` | `expired` | `now() >= expires_at` | Stop new attempts; refund unreserved; pending reserves grace/expiry |
+| `paused` | `active` | Owner action; fresh access/target/budget/policy check | Show tasks; clear pause reason; audit |
+| `paused` | `draining` | Resume succeeds but no capacity remains | No new attempts; notify owner |
+| `paused` | `cancelled` | Owner/admin; reason | Refund unreserved; pending reserves resolved |
+| `draining` | `active` | Transition was automatic; capacity/budget available again; no human pause/cancel; not expired | Show tasks; record trigger in `campaign_status_events` |
+| `draining` | `completed` | Target reached or conclusively exhausted; **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder; close task |
+| `draining` | `cancelled` | Owner/admin finalizes cancellation | Refund remaining unreserved escrow after reserves resolve |
+| `draining` | `expired` | `now() >= expires_at` and no reservations | Refund unreserved; close |
+| `completed` | `active` | Budget increase; not expired; access valid | Fund additional escrow; recalculate capacity |
+| `completed` | `cancelled` | Admin close | No new attempts; refund any remainder |
+| `rejected` | `draft` | Owner edits | Clear reason |
+| `rejected` | `cancelled` | Owner abandons | Close |
+
+`pause_reason` values: `owner_paused`, `bot_lost_admin`, `target_unavailable`, `budget_exhausted`, `policy_review`, `report_review`, `admin_paused`, `cancellation_pending`.
+
+Why `draining` exists: a campaign can reach its target while valid attempts are still running. Marking it `completed` at that moment would contradict the escrow and completion records. `draining` is the honest intermediate state: no new work, existing work resolves, then `completed`.
+
+Cancellation with pending reservations:
+
+- Cancellation first enters `draining` with `cancellation_requested_at` set; the owner-visible status may show "cancelling".
+- No new attempts/reservations are accepted.
+- Unreserved campaign escrow is refunded once.
+- Pending attempt escrow remains until each attempt is settled or released; the release destination is the owner's available account.
+- Pending manual submissions are reviewed or expired under the documented policy; they are never silently invalidated.
+- The campaign reaches `cancelled` only when no reservation remains. If the owner insists on immediate closure, a moderator must resolve each attempt explicitly; the campaign does not jump to `cancelled` with dangling escrow.
+- `cancellation_pending` is a pause substate, never a status; it is cleared at the terminal state.
+
+---
+
+## 4. Task status
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft
+    draft --> active: campaign active + validation
+    draft --> cancelled: discard
+    draft --> rejected: validation fails
+    active --> paused: campaign paused/access/report
+    active --> completed: capacity reached
+    active --> cancelled: cancel
+    active --> unavailable: target invalid/deleted
+    paused --> active: campaign active + access restored
+    paused --> cancelled: cancel
+    paused --> unavailable: target invalid
+    unavailable --> active: target restored (admin)
+    unavailable --> cancelled: close
+    completed --> [*]
+    cancelled --> [*]
+    rejected --> draft: edit
+    rejected --> cancelled: abandon
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| `draft` | `active` | Campaign `active`; target/permissions valid | Appear in Earn; audit |
+| `draft` | `cancelled` | No attempts/completions | Close |
+| `draft` | `rejected` | Validation failure | Reason stored |
+| `active` | `paused` | Campaign paused, bot access loss, report, admin | Hide from Earn; keep attempts per grace policy |
+| `active` | `completed` | `completed_count >= max_completions` or campaign completed | No new attempts |
+| `active` | `cancelled` | Owner/admin | No new attempts |
+| `active` | `unavailable` | Target deleted/invalid | Hide; preserve pending attempts with manual resolution |
+| `paused` | `active` | Campaign active; fresh access check | Show; clear reason |
+| `paused` | `cancelled` | Owner/admin | Close |
+| `paused` | `unavailable` | Target invalid | Hide |
+| `unavailable` | `active` | Admin verifies target restored | Show |
+| `unavailable` | `cancelled` | Admin/owner | Close |
+| `rejected` | `draft` | Owner edits | Clear reason |
+| `rejected` | `cancelled` | Abandon | Close |
+
+A task is never `active` while its campaign is not `active` (except read-only display of existing attempts). When the campaign is `draining`, existing tasks remain in their current status for history but the service rejects new attempts; they are not shown in the Earn list unless the user has an existing attempt.
+
+---
+
+## 5. Attempt status
+
+```mermaid
+stateDiagram-v2
+    [*] --> started
+    started --> waiting: target opened / timer started
+    started --> submitted: screenshot submitted
+    started --> settled: verified immediately (timer/API)
+    started --> failed: verifier fail
+    started --> expired: expires_at
+    started --> cancelled: user/admin cancel
+    waiting --> submitted: screenshot submitted
+    waiting --> pending_retention: verified + retention
+    waiting --> settled: verified, no retention
+    waiting --> failed: verifier fail
+    waiting --> expired: expires_at
+    waiting --> cancelled: cancel
+    submitted --> pending_retention: approved + retention
+    submitted --> settled: approved, no retention
+    submitted --> failed: rejected
+    submitted --> expired: review deadline closed
+    submitted --> cancelled: admin cancel
+    pending_retention --> settled: retention passed
+    pending_retention --> failed: retention failed
+    pending_retention --> expired: retention check overdue
+    pending_retention --> cancelled: admin cancel
+    settled --> [*]
+    failed --> [*]
+    expired --> [*]
+    cancelled --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `started` | Task active; user eligible; not owner; no active attempt; budget available | Create attempt + escrow account; reserve gross; ledger `attempt_reserve`; outbox |
+| `started` | `waiting` | Target opened for timed/reaction flow | Store timestamps; no ledger change |
+| `started` | `settled` | Verifier pass; no retention; `confirm_after` passed | Settle; completion; referral; counters; outbox |
+| `started` | `submitted` | Screenshot evidence; manual mode | Create submission; attempt status `submitted` |
+| `started` | `failed` | Verifier fail | Release reservation; failure code |
+| `started` | `expired` | `now() >= expires_at` | Release reservation |
+| `started` | `cancelled` | User/admin cancels | Release reservation |
+| `waiting` | `settled` | Verifier pass; no retention | Settle |
+| `waiting` | `pending_retention` | Verifier pass; retention > 0 | Set `retention_until`; keep reserve |
+| `waiting` | `submitted` | Screenshot evidence | Create submission |
+| `waiting` | `failed` | Verifier fail | Release |
+| `waiting` | `expired` | Expiry | Release |
+| `waiting` | `cancelled` | Cancel | Release |
+| `submitted` | `settled` | Owner/moderator approves; no retention | Settle; submission approved |
+| `submitted` | `pending_retention` | Approved; retention required | Set retention; keep reserve |
+| `submitted` | `failed` | Rejected | Release; submission rejected; reason |
+| `submitted` | `expired` | Review deadline policy closes attempt | Release; submission expired; audit |
+| `submitted` | `cancelled` | Admin cancels | Release |
+| `pending_retention` | `settled` | Retention check passes | Settle |
+| `pending_retention` | `failed` | Retention check fails | Release |
+| `pending_retention` | `expired` | Retention check overdue/unavailable per policy | Release or escalate; never silent auto-approve |
+| `pending_retention` | `cancelled` | Admin cancels | Release |
+
+Important:
+
+- `submitted` is a review-pending state; the reservation remains held.
+- No attempt may transition to `settled` without a verifier result and a balanced settlement transaction.
+- Every `settled` attempt creates exactly one `task_completions` row. Failed, expired, cancelled, and rejected attempts create **none**; the relationship is `task_attempt → 0..1 completion`, never the reverse.
+- The attempt, its escrow account, the `task_attempt_reserve` ledger transaction, the campaign capacity check, and the gross-cost/fee snapshot commit in one transaction. Opening a task card does not create an attempt.
+- Release is exactly once under `task_attempt_release:{attempt_id}`; settlement is exactly once under `task_attempt_settlement:{attempt_id}`. A repeat returns the stored result.
+- Released reservations go to campaign escrow while the campaign is `active`/`draining`, otherwise owner available.
+- A manual screenshot submission and a retention obligation both keep the reservation until resolved; neither is auto-approved by a timer.
+
+---
+
+## 6. Submission status
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending_review
+    pending_review --> approved: approve
+    pending_review --> rejected: reject (reason)
+    pending_review --> needs_resubmission: request resubmission
+    pending_review --> escalated: 24h timeout / dispute
+    pending_review --> expired: policy expiry
+    escalated --> approved: moderator approve
+    escalated --> rejected: moderator reject
+    escalated --> expired: policy close
+    needs_resubmission --> [*]: new submission row allowed
+    approved --> [*]
+    rejected --> [*]
+    expired --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `pending_review` | Valid attempt; reservation active; evidence stored | Notify owner; review queue |
+| `pending_review` | `approved` | Reviewer is owner/moderator; not the performer; settlement valid | Attempt settles; completion; audit |
+| `pending_review` | `rejected` | Reason code required | Attempt fails; reserve released; notify |
+| `pending_review` | `needs_resubmission` | Policy allows; reason | Attempt returns to `waiting`; new submission row allowed; old row terminal |
+| `pending_review` | `escalated` | 24h target elapsed or dispute | Notify owner/moderator; queue |
+| `pending_review` | `expired` | Policy deadline and admin decision | Release; audit; no auto-approve |
+| `escalated` | `approved` | Moderator/admin; valid | Settle |
+| `escalated` | `rejected` | Moderator/admin; reason | Release |
+| `escalated` | `expired` | Admin closes | Release |
+| `needs_resubmission` | — | Terminal for this row | New row with next `sequence_no` |
+
+Only one `pending_review`/`escalated` submission per attempt.
+
+---
+
+## 7. Cheque status
+
+```mermaid
+stateDiagram-v2
+    [*] --> active
+    active --> partially_claimed: first claim
+    active --> fully_claimed: last claim
+    active --> expired: expires_at
+    active --> cancelled: creator/admin cancel
+    partially_claimed --> fully_claimed: last claim
+    partially_claimed --> expired: expires_at
+    partially_claimed --> cancelled: creator/admin cancel
+    fully_claimed --> [*]
+    expired --> [*]
+    cancelled --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `active` | Creator; amount >= min; divisible; balance sufficient | Reserve full amount; create escrow; code |
+| `active` | `partially_claimed` | Claim valid; new count < limit | Transfer one share; claim row; ledger; notify |
+| `active` | `fully_claimed` | Claim valid; new count == limit | Transfer; claim row; status |
+| `active` | `expired` | `now() >= expires_at` | Refund unclaimed escrow |
+| `active` | `cancelled` | Creator/admin; reason | Refund unclaimed escrow |
+| `partially_claimed` | `fully_claimed` | Last valid claim | Transfer; status |
+| `partially_claimed` | `expired` | Expiry | Refund remainder |
+| `partially_claimed` | `cancelled` | Creator/admin | Refund remainder |
+| `fully_claimed` | — | Terminal | No refund |
+| `expired` | — | Terminal | No further claim |
+| `cancelled` | — | Terminal | No further claim |
+
+Concurrency: `SELECT ... FOR UPDATE` on the cheque row, unique `(cheque_id, user_id)`, and `activation_count < activation_limit` in the update predicate.
+
+---
+
+## 8. Star order status
+
+```mermaid
+stateDiagram-v2
+    [*] --> created
+    created --> invoice_sent: sendInvoice success
+    created --> failed: send failure/expiry
+    created --> support_review: anomaly
+    invoice_sent --> pre_checkout_passed: answerPreCheckoutQuery ok
+    invoice_sent --> failed: pre-checkout rejected/expiry
+    invoice_sent --> support_review: anomaly
+    pre_checkout_passed --> paid: successful_payment
+    pre_checkout_passed --> failed: expiry
+    pre_checkout_passed --> support_review: anomaly
+    paid --> refund_pending: reserve Points + commit
+    refund_pending --> refunded: Telegram confirms + compensating ledger
+    refund_pending --> paid: Telegram definitively rejects + release
+    refund_pending --> reconciling: outcome unknown (timeout/network)
+    refund_pending --> support_review: insufficient/partial spend/policy
+    reconciling --> refunded: getStarTransactions confirms refund
+    reconciling --> paid: reconciliation confirms no refund
+    reconciling --> support_review: unresolved beyond SLA
+    support_review --> paid: resolved as paid
+    support_review --> refund_pending: admin approves refund after reserving
+    support_review --> failed: resolved as failed
+    failed --> support_review: reopen
+    refunded --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `created` | Package active; user eligible | Immutable order; expiry |
+| `created` | `invoice_sent` | `sendInvoice` succeeded | Store message ID; notify |
+| `created` | `failed` | Send failed/expired | Safe error; no Points |
+| `invoice_sent` | `pre_checkout_passed` | Payload/user/amount/currency/order/expiry valid; answer within 10s | Store `pre_checkout_at`; no Points |
+| `invoice_sent` | `failed` | Rejected/expired | No Points |
+| `pre_checkout_passed` | `paid` | `successful_payment` matches; charge unique | Ledger top-up; waiver; outbox; one transaction |
+| `pre_checkout_passed` | `failed` | Expiry | No Points |
+| `paid` | `refund_pending` | Refund eligible; full amount reservable; row locked | `user_available → refund_escrow`; `refund_operation_id`; commit |
+| `refund_pending` | `refunded` | Telegram confirmed success | `refund_escrow → payment_clearing`; revoke unused waiver; audit |
+| `refund_pending` | `paid` | Telegram definitively rejected | `refund_escrow → user_available`; reason stored |
+| `refund_pending` | `reconciling` | Timeout/network/ambiguous response | Keep reservation; set `reconciling_since`; worker reconciles |
+| `refund_pending` | `support_review` | Insufficient/full amount not reservable, partial spend, policy | No external call; audit |
+| `reconciling` | `refunded` | `getStarTransactions` confirms the refund | Finalize compensation once |
+| `reconciling` | `paid` | Reconciliation proves no refund occurred | Release reservation once |
+| `reconciling` | `support_review` | Unresolved beyond SLA | Manual decision with audit |
+| `support_review` | `paid`/`failed` | Admin decision | Ledger/audit |
+| `support_review` | `refund_pending` | Admin approves after exact reservation | Resume saga with same/new operation ID |
+
+Never credit on `pre_checkout_query`. Never mark `paid` without `successful_payment`. Never call `refundStarPayment` while a database transaction is open. Never retry an unknown external refund blindly.
+
+The Points reservation is the race guard: while `refund_pending`/`reconciling`, the refundable amount is not spendable, so a concurrent purchase or task cannot consume it and produce a negative balance after Telegram succeeds.
+
+---
+
+## 9. Fee waiver status
+
+```mermaid
+stateDiagram-v2
+    [*] --> active
+    active --> expired: ends_at reached
+    active --> revoked: refund/abuse/admin
+    expired --> [*]
+    revoked --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `active` | Qualifying paid order | Record source order; window |
+| `active` | `expired` | `now() >= ends_at` | No further fee waivers |
+| `active` | `revoked` | Refund/abuse/admin with reason | Revoke only unused future time; audit |
+
+Already-settled completions are never repriced.
+
+---
+
+## 10. Report and support status
+
+### 10.1 Report
+
+```mermaid
+stateDiagram-v2
+    [*] --> open
+    open --> in_review: assign
+    open --> rejected: invalid/spam
+    in_review --> escalated: serious/complex
+    in_review --> resolved: action taken
+    in_review --> rejected: no violation
+    escalated --> resolved: action taken
+    escalated --> rejected: no violation
+    resolved --> [*]
+    rejected --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `open` | Reporter; valid target/reason | Audit; queue |
+| `open` | `in_review` | Moderator/admin assigns | Assignee |
+| `open` | `rejected` | Invalid/spam | Reason; audit |
+| `in_review` | `escalated` | Serious/complex | Notify admin |
+| `in_review` | `resolved` | Action taken | Decision; audit; possible campaign pause |
+| `in_review` | `rejected` | No violation | Reason |
+| `escalated` | `resolved`/`rejected` | Admin decision | Audit |
+
+### 10.2 Support ticket
+
+```mermaid
+stateDiagram-v2
+    [*] --> open
+    open --> in_progress: assign
+    open --> closed: spam/duplicate
+    in_progress --> waiting_user: need user input
+    in_progress --> resolved: resolved
+    waiting_user --> in_progress: user replied
+    waiting_user --> closed: no response (policy)
+    resolved --> closed: confirm/auto-close
+    resolved --> open: reopened within policy
+    closed --> [*]
+```
+
+---
+
+## 11. Auto post and processing status
+
+### 11.1 `auto_campaign_posts`
+
+```mermaid
+stateDiagram-v2
+    [*] --> discovered
+    discovered --> task_created: valid post + budget
+    discovered --> skipped: duplicate/policy/filter
+    discovered --> failed: processing error
+    task_created --> [*]
+    skipped --> [*]
+    failed --> support_review: manual retry
+    support_review --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `discovered` | `channel_post` inserted with unique `(chat_id, message_id)` | Dedupe row |
+| `discovered` | `task_created` | Campaign active/access/budget/policy | Create task; link; audit |
+| `discovered` | `skipped` | Duplicate/filter/policy | Reason |
+| `discovered` | `failed` | Processing error | Safe error; alert |
+| `failed` | `support_review` | Manual retry policy | Admin action |
+
+### 11.2 `notification_outbox`
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> sending: worker claim
+    sending --> sent: Telegram success
+    sending --> failed: transient/permanent
+    failed --> pending: retry at next_attempt_at
+    failed --> dead: max attempts/permanent
+    dead --> pending: manual retry
+    sent --> [*]
+```
+
+### 11.3 `processed_updates`
+
+```mermaid
+stateDiagram-v2
+    [*] --> processing
+    processing --> processed: handler success
+    processing --> failed: handler failure/lease expiry
+    failed --> processing: retry
+    processed --> [*]
+```
+
+### 11.4 Managed chat access
+
+```mermaid
+stateDiagram-v2
+    [*] --> unknown
+    unknown --> ok: check passes
+    unknown --> missing_rights: insufficient rights
+    unknown --> chat_not_found: getChat fails
+    unknown --> kicked: bot removed
+    ok --> missing_rights: permission lost
+    ok --> chat_not_found: chat unavailable
+    ok --> kicked: bot removed
+    ok --> paused: owner pauses
+    missing_rights --> ok: rights restored
+    missing_rights --> paused: owner pauses
+    chat_not_found --> ok: chat restored
+    chat_not_found --> paused: owner pauses
+    kicked --> ok: bot re-added
+    kicked --> paused: owner pauses
+    paused --> ok: owner resumes after check
+```
+
+---
+
+## 12. Campaign funding sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    participant B as Bot
+    participant W as Wizard/FSM
+    participant S as CampaignService
+    participant T as TelegramAdapter
+    participant L as WalletService
+    participant DB as PostgreSQL
+    participant O as Outbox
+
+    A->>B: Create campaign
+    B->>W: start wizard
+    W->>A: select type
+    A->>W: type + target
+    W->>T: resolve target + check bot rights
+    T-->>W: ChatAccess(ok/fail)
+    alt access fail
+        W-->>A: block publication + instructions
+    else access ok
+        W->>A: instructions, cost, budget, filters
+        A->>W: values
+        W->>A: preview (cost, net, fee, capacity, mode, refund)
+        A->>W: confirm
+        W->>S: create_and_fund(draft)
+        S->>DB: BEGIN
+        S->>DB: lock owner wallet
+        S->>DB: check available balance
+        S->>DB: insert campaign + task (validating/active)
+        S->>L: post campaign_fund (owner -> campaign escrow)
+        L->>DB: ledger transaction + entries (sum 0)
+        S->>DB: insert audit + outbox
+        S->>DB: COMMIT
+        S-->>W: campaign active
+        W-->>A: published
+        O->>B: worker sends notification after commit
+    end
+```
+
+Failure at any step rolls back the transaction; no campaign or Points movement remains.
+
+---
+
+## 13. Task type sequences
+
+Every task type uses the same attempt contract, shown once here and assumed in each diagram:
+
+```text
+Open card (no money) → explicit Start → create attempt + reserve (one DB transaction)
+→ perform action → verify → settle once OR release once
+```
+
+The reservation amount and fee policy are snapshotted on the attempt at creation. Verification logic differs per type; the reserve/settle/release path is identical and is owned by the wallet service.
+
+### 13.1 `subscribe_channel`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    actor P as Performer
+    participant B as Bot
+    participant T as TelegramAdapter
+    participant V as ChannelVerifier
+    participant S as SettlementService
+    participant DB as PostgreSQL
+
+    A->>B: create channel task
+    B->>T: getChat / getChatAdministrators
+    T-->>B: chat + bot rights
+    alt bot not admin
+        B-->>A: reject publication, no Points taken
+    else bot admin
+        B->>DB: fund campaign + create task
+    end
+
+    P->>B: open task card
+    B->>DB: check eligibility/capacity
+    B-->>P: card + Open Channel
+    P->>B: Start Task
+    B->>DB: BEGIN; create attempt; reserve gross; snapshot fee; COMMIT
+    P->>T: open channel and subscribe
+    P->>B: Check Subscription
+    B->>V: verify(chat_id, user_id, attempt)
+    V->>T: getChatMember(chat_id, user_id)
+    T-->>V: ChatMember
+    alt member/admin/creator, or restricted with is_member=true
+        V-->>B: pass
+        B->>S: settle(attempt)
+        S->>DB: attempt escrow -> performer + platform_fee_revenue (+ referral)
+        S-->>P: reward credited
+    else left/kicked/not member
+        V-->>B: fail
+        B-->>P: explain how to subscribe and retry (reservation stays until expiry)
+    end
+```
+
+Bot access loss is handled by `my_chat_member` (Section 17).
+
+### 13.2 `subscribe_group`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    actor P as Performer
+    participant B as Bot
+    participant T as TelegramAdapter
+    participant V as GroupVerifier
+    participant S as SettlementService
+
+    A->>B: create group task
+    B->>T: resolve group + check bot membership/rights
+    alt insufficient rights
+        B-->>A: reject publication
+    else ok
+        B->>B: fund + create task (group-specific UI)
+    end
+
+    P->>B: open group task
+    B-->>P: Join Group
+    P->>B: Start Task
+    B->>DB: BEGIN; create attempt; reserve; snapshot fee; COMMIT
+    P->>T: join / request to join
+    P->>B: Check Membership
+    B->>V: verify(chat_id, user_id, attempt)
+    V->>T: getChatMember(chat_id, user_id)
+    T-->>V: ChatMember
+    alt admitted member/admin/creator
+        V-->>B: pass
+        B->>S: settle
+        S-->>P: reward
+    else pending join request / left / kicked
+        V-->>B: fail or pending
+        B-->>P: "request not approved yet" or join instructions
+        Note over B,P: A join request is never treated as admitted membership
+    end
+```
+
+### 13.3 `view_post`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Performer
+    participant B as Bot
+    participant DB as PostgreSQL
+    participant S as SettlementService
+    participant W as Worker
+
+    P->>B: open view task
+    B->>DB: validate eligibility/capacity
+    B->>DB: BEGIN; create attempt (started_at, confirm_after=+10s, expires_at); reserve; COMMIT
+    B-->>P: Open Post + timer state
+    P->>B: I Viewed It
+    B->>DB: load attempt FOR UPDATE
+    alt now < confirm_after
+        B-->>P: "wait N seconds"
+    else attempt expired/cancelled/settled
+        B-->>P: expired/invalid, refresh
+    else valid
+        B->>S: settle(attempt, verifier=timed_confirmation)
+        S->>DB: attempt escrow -> performer + platform_fee_revenue (+ referral)
+        S-->>P: reward credited
+    end
+    W->>DB: expire stale attempts; release reserves
+```
+
+No `asyncio.sleep(10)` blocks a handler. The timer is persisted in PostgreSQL.
+
+### 13.4 `reaction`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    actor P as Performer
+    participant B as Bot
+    participant T as TelegramAdapter
+    participant V as ReactionVerifier
+    participant S as SettlementService
+    participant DB as PostgreSQL
+
+    A->>B: create reaction task
+    B->>T: check bot admin + allowed_updates capability
+    alt personal reaction updates available
+        B->>DB: create task (automatic)
+    else unavailable
+        B-->>A: declare screenshot/manual mode before funding
+        A->>B: confirm manual mode
+        B->>DB: create task (manual)
+    end
+
+    P->>B: open task card
+    P->>B: Start Task
+    B->>DB: BEGIN; create attempt; reserve; snapshot fee; COMMIT
+    P->>T: react in target chat
+    alt automatic
+        T->>B: message_reaction update
+        B->>V: validate chat/message/user/reaction/not removed
+        alt valid
+            V-->>B: pass
+            B->>S: settle once
+            S-->>P: reward
+        else invalid
+            V-->>B: fail
+            B-->>P: explain allowed reactions / retry
+        end
+    else manual
+        P->>B: send screenshot
+        B->>DB: submission pending_review + reserve held
+        Note over B: Owner/moderator review; approve settles, reject releases
+    end
+```
+
+`message_reaction_count` is never used to identify a performer.
+
+### 13.5 `bot_action`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    actor P as Performer
+    participant B as Bot
+    participant API as Integration API
+    participant V as BotActionVerifier
+    participant S as SettlementService
+    participant DB as PostgreSQL
+
+    A->>B: create bot_action task + instructions
+    alt authenticated destination integration exists
+        B->>DB: store encrypted/keyed integration metadata
+        B->>DB: task mode = integration
+    else no integration
+        B->>DB: task mode = manual
+        B-->>A: manual review declared
+    end
+
+    P->>B: open destination bot
+    B->>DB: BEGIN on explicit Start; create attempt; reserve; COMMIT
+    P->>B: send screenshot / complete action
+    alt integration callback
+        API->>API: authenticate signature/key + scope
+        API->>V: validate user/task/nonce/action result
+        V->>S: settle if valid
+        S-->>P: reward
+    else manual
+        B->>DB: submission pending_review + reserve held
+        Note over B: Owner/moderator review; no arbitrary private chat reading
+    end
+```
+
+### 13.6 `web_app`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Performer
+    participant B as Bot
+    participant WA as Telegram Mini App
+    participant API as PR Point API
+    participant V as WebAppVerifier
+    participant S as SettlementService
+    participant DB as PostgreSQL
+
+    P->>B: open Web App task
+    B->>DB: create attempt/nonce; reserve
+    B-->>P: WebApp button
+    P->>WA: open Mini App
+    WA->>API: initData + task/nonce + completion
+    API->>V: validate
+    V->>V: HMAC-SHA256(data_check_string, secret=HMAC(bot_token,"WebAppData"))
+    V->>V: check auth_date <= 5 min, user, task, nonce, replay table
+    alt valid and not replayed
+        V->>S: settle once
+        S-->>P: reward
+    else invalid/stale/replayed
+        V-->>API: reject
+        API-->>P: safe error; no credit
+    end
+```
+
+If the external Mini App cannot send a trusted completion, the task must be declared manual before funding.
+
+### 13.7 `premium_boost`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Advertiser
+    actor P as Performer
+    participant B as Bot
+    participant T as TelegramAdapter
+    participant V as BoostVerifier
+    participant S as SettlementService
+
+    A->>B: create boost task
+    B->>T: check bot admin rights in target channel
+    alt getUserChatBoosts available
+        B->>B: task mode = automatic
+    else unavailable
+        B-->>A: declare screenshot/manual mode
+        B->>B: task mode = manual
+    end
+
+    P->>B: open task
+    B->>B: check Premium eligibility filter only (not boost proof)
+    P->>B: Start Task
+    B->>DB: BEGIN; create attempt; reserve; snapshot fee; COMMIT
+    P->>T: boost channel
+    P->>B: Check Boost
+    alt automatic
+        B->>V: verify(chat_id, user_id)
+        V->>T: getUserChatBoosts(chat_id, user_id)
+        T-->>V: boosts
+        alt boost present
+            V-->>B: pass
+            B->>S: settle
+            S-->>P: reward
+        else no boost
+            V-->>B: fail
+            B-->>P: explain
+        end
+    else manual
+        P->>B: send screenshot
+        B->>B: submission pending_review
+    end
+```
+
+Premium status alone never settles a boost task.
+
+---
+
+## 14. Task settlement sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant V as Verifier
+    participant S as SettlementService
+    participant DB as PostgreSQL
+    participant L as WalletService
+    participant R as ReferralService
+    participant O as Outbox
+
+    V-->>S: verified result (typed)
+    S->>DB: BEGIN
+    S->>DB: lock attempt FOR UPDATE
+    S->>DB: check status, nonce, task, user, reservation, campaign
+    alt already settled
+        S->>DB: return existing completion (idempotent)
+    else invalid/expired
+        S->>DB: release reservation if policy requires; COMMIT
+    else valid
+        S->>L: post task_attempt_settlement (attempt escrow -G, performer +R, platform_fee_revenue +F)
+        L->>DB: ledger transaction + entries
+        S->>DB: insert completion; increment counters
+        opt referral eligible
+            S->>R: calculate reward + carry
+            alt marketing budget sufficient
+                R->>L: post referral_reward (marketing_budget -> referrer)
+                L->>DB: ledger transaction + entries
+            else budget short
+                R->>L: post referral_accrual (referral_expense -> referral_payable)
+                L->>DB: ledger transaction + entries; status=accrued
+            end
+            R->>DB: referral_rewards + referral_carries
+        end
+        S->>DB: insert outbox notifications
+        S->>DB: COMMIT
+        S-->>V: settled
+        O->>O: worker sends after commit
+    end
+```
+
+A failed notification never rolls back settlement. A duplicate verifier callback returns the existing completion. A referral is **never** paid from a user balance or an attempt escrow; it is paid from `marketing_budget` or accrued in `referral_payable`.
+
+---
+
+## 15. Cheque claim sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Claimant
+    participant B as Bot
+    participant C as ChequeService
+    participant DB as PostgreSQL
+    participant L as WalletService
+    participant O as Outbox
+
+    U->>B: deep link start=cheque_<code>
+    B->>C: claim(code, user)
+    C->>DB: BEGIN
+    C->>DB: lookup cheque by keyed hash
+    C->>DB: SELECT ... FOR UPDATE
+    alt not found / cancelled / expired / limit reached
+        C->>DB: COMMIT
+        C-->>B: safe error
+    else creator self-claim
+        C->>DB: COMMIT
+        C-->>B: cannot claim own cheque
+    else already claimed by user
+        C->>DB: COMMIT
+        C-->>B: already claimed (idempotent)
+    else valid
+        C->>DB: insert claim (unique cheque_id,user_id)
+        C->>L: post cheque_claim (cheque escrow -> claimant)
+        L->>DB: ledger transaction + entries
+        C->>DB: increment activation_count; update status
+        C->>DB: insert outbox
+        C->>DB: COMMIT
+        C-->>B: success + amount
+        O->>O: worker notifies after commit
+    end
+```
+
+Concurrent claims serialize on the cheque row and cannot exceed the activation limit.
+
+---
+
+## 16. Telegram Stars purchase and refund sequences
+
+### 16.1 Purchase
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Bot
+    participant P as PaymentService
+    participant TG as Telegram
+    participant DB as PostgreSQL
+    participant L as WalletService
+
+    U->>B: choose package
+    B->>P: create_order(package, user)
+    P->>DB: insert star_order (created, immutable amounts, payload, expiry)
+    P->>TG: sendInvoice(currency=XTR, one price item, payload)
+    TG-->>P: message
+    P->>DB: status=invoice_sent
+    U->>TG: pay
+    TG->>B: pre_checkout_query
+    B->>P: validate order/user/amount/currency/expiry/status
+    alt valid
+        P->>TG: answerPreCheckoutQuery(ok=true) within 10s
+        P->>DB: status=pre_checkout_passed
+    else invalid
+        P->>TG: answerPreCheckoutQuery(ok=false, message)
+        P->>DB: status=failed/support_review
+    end
+    TG->>B: successful_payment
+    B->>P: validate payload, amount, currency, charge id
+    P->>DB: BEGIN; lock order; check charge unique/status
+    P->>L: post stars_topup (payment clearing -> user)
+    L->>DB: ledger transaction + entries
+    P->>DB: status=paid; waiver row if stars >= threshold; outbox
+    P->>DB: COMMIT
+    P-->>U: Points credited
+```
+
+### 16.2 Refund saga
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Admin/Support
+    participant P as PaymentService
+    participant DB as PostgreSQL
+    participant TG as Telegram
+    participant W as RefundWorker
+
+    A->>P: open refund case (order, reason)
+    P->>DB: BEGIN; SELECT order FOR UPDATE
+    P->>DB: verify paid, charge_id, no terminal refund
+    P->>DB: compute refundable = order.points_amount
+    alt full amount reservable
+        P->>DB: post refund_reserve (user_available -> refund_escrow)
+        P->>DB: status=refund_pending; store reservation + operation_id
+        P->>DB: COMMIT
+        P->>TG: refundStarPayment(user_id, charge_id) [no open TX]
+        alt confirmed success
+            TG-->>P: ok
+            P->>DB: BEGIN; lock order
+            P->>DB: post refund_release (refund_escrow -> payment_clearing)
+            P->>DB: status=refunded; revoke unused waiver; audit; COMMIT
+        else definitive rejection
+            TG-->>P: error (permanent)
+            P->>DB: BEGIN; lock order
+            P->>DB: post refund_cancel (refund_escrow -> user_available)
+            P->>DB: status=paid; failure code; audit; COMMIT
+        else timeout / unknown
+            TG--xP: no definitive answer
+            P->>DB: BEGIN; lock order
+            P->>DB: status=reconciling; reconciling_since=now(); COMMIT
+        end
+    else insufficient or partial spend
+        P->>DB: status=support_review; audit; COMMIT
+        P-->>A: manual decision required; no Telegram call
+    end
+    W->>DB: find reconciling orders older than threshold
+    W->>TG: getStarTransactions(offset/limit)
+    alt refund present for charge
+        W->>DB: finalize refund (refunded) once
+    else no refund and provider state is clear
+        W->>DB: release reservation (paid) once
+    else still ambiguous
+        W->>DB: keep reconciling; alert; never blind retry
+    end
+```
+
+Rules:
+
+- The Telegram call happens strictly after the reservation commit and strictly outside any database transaction.
+- `refund_pending` and `reconciling` both hold the Points in `refund_escrow`; the user cannot spend them concurrently.
+- A repeated admin request returns the existing operation while it is non-terminal; a new operation is rejected.
+- A partial refund requires an explicit admin decision, a separately reserved amount, and a separate operation ID.
+- If the user already spent the Points and the full amount cannot be reserved, no external refund is attempted; the case goes to `support_review`.
+- Reconciliation uses `getStarTransactions` where available and the stored `telegram_payment_charge_id`; it never guesses.
+
+---
+
+## 17. Locale selection sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Bot
+    participant MW as I18nMiddleware
+    participant US as UserService
+    participant DB as PostgreSQL
+    participant R as Redis
+    participant CAT as Locale catalogs
+
+    U->>B: /start (maybe language_code)
+    B->>US: get_or_create(telegram_user)
+    US->>DB: load user
+    alt new user
+        US->>US: choose locale = Telegram ru/en, else fallback ru
+        US->>DB: insert user(locale, locale_source=telegram|fallback)
+    else existing
+        US->>US: saved users.locale wins
+    end
+    US->>R: cache locale
+    B->>MW: next update
+    MW->>R: get locale
+    alt cache miss
+        MW->>DB: load users.locale
+        MW->>R: cache
+    end
+    MW->>CAT: bind gettext domain for locale
+    B-->>U: localized greeting + ReplyKeyboard
+
+    U->>B: change language
+    B->>US: set_locale(manual)
+    US->>DB: users.locale, locale_source=manual
+    US->>R: update cache
+    B->>B: re-render current screen; keep FSM data
+    B-->>U: localized screen
+```
+
+Manual choice always overrides Telegram detection. Switching locale mid-FSM never clears form data.
+
+---
+
+## 18. Manual review and 24-hour escalation
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Performer
+    actor O as Owner
+    actor M as Moderator
+    participant B as Bot
+    participant DB as PostgreSQL
+    participant W as Worker
+
+    P->>B: send screenshot
+    B->>DB: validate attempt/reserve; insert submission pending_review
+    B->>DB: outbox notify owner
+    W->>O: review request
+    alt owner approves
+        O->>B: Approve
+        B->>DB: settlement + completion (once)
+        B->>P: reward credited
+    else owner rejects
+        O->>B: Reject + reason
+        B->>DB: release reserve; submission rejected
+        B->>P: rejection reason
+    else owner requests resubmission
+        O->>B: Request resubmission
+        B->>DB: submission needs_resubmission; attempt waiting
+        B->>P: send new evidence
+    else 24h elapsed
+        W->>DB: mark escalated; notify moderator
+        W->>M: escalation
+        M->>B: Approve/Reject
+        B->>DB: settle/release once
+    end
+```
+
+No automatic approval on timeout. An administrator/moderator must decide.
+
+---
+
+## 19. Bot permission loss and resume
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TG as Telegram
+    participant B as Bot
+    participant DB as PostgreSQL
+    participant W as Worker
+    actor O as Owner
+
+    TG->>B: my_chat_member update (bot demoted/removed)
+    B->>DB: BEGIN
+    B->>DB: update managed chat/access state
+    B->>DB: pause affected campaigns/tasks (bot_lost_admin)
+    B->>DB: outbox notify owners
+    B->>DB: COMMIT
+    W->>DB: remove paused tasks from Earn (or query filters them)
+    O->>B: Check Access
+    B->>TG: getChat/getChatAdministrators
+    alt rights restored
+        B->>DB: access ok; owner may Resume
+        O->>B: Resume
+        B->>DB: campaign/task active after budget/policy checks
+    else still missing
+        B-->>O: instructions to restore admin rights
+    end
+```
+
+Resume is never automatic solely because a later check passes; the owner must act.
+
+---
+
+## 20. Wallet account status
+
+```mermaid
+stateDiagram-v2
+    [*] --> active
+    active --> frozen: admin/compliance hold
+    frozen --> active: hold released
+    active --> closed: balance 0 and no pending entries
+    frozen --> closed: balance 0 and hold resolved
+    closed --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `active` | Account created by the wallet service | Opening entry optional; account is usable |
+| `active` | `frozen` | Admin/compliance reason; audit | No new debits/credits except documented resolution entries |
+| `frozen` | `active` | Hold released; audit | Account usable again |
+| `active`/`frozen` | `closed` | `balance = 0`; no pending entries; aggregate terminal | Account becomes read-only; never deleted |
+| `closed` | — | Terminal | No postings; reopening requires a new account, not an update |
+
+`user_available` accounts are normally never closed while the user exists. Escrow accounts close only after their campaign/attempt/cheque is terminal and the balance is zero.
+
+---
+
+## 21. Completion status (settled / reversed)
+
+```mermaid
+stateDiagram-v2
+    [*] --> settled
+    settled --> reversed: admin reversal / fraud correction
+    reversed --> [*]
+```
+
+| From | To | Guard | Side effects |
+|---|---|---|---|
+| — | `settled` | Verifier pass; balanced settlement transaction committed | Completion row; counters; referral; outbox |
+| `settled` | `reversed` | Admin role; reason; reversal policy; idempotency key | Compensating ledger transaction with `reverses_transaction_id`; `status='reversed'`; `reversal_transaction_id`; referral reversal policy applied; audit; outbox |
+
+Rules:
+
+- The original settlement transaction, the completion row, and `settlement_transaction_id` are never deleted or edited.
+- A reversal never creates a negative user/escrow balance. If the performer already spent the Points, the reversal follows the documented debt/support policy; it does not silently overdraw.
+- Reversing a completion does not rewrite already-accrued referral carry by default; a compensating referral entry with a reason is posted instead (see `docs/ECONOMY.md` §9.4).
+- If the referral was `paid` and the referrer already spent it, the referral reversal goes to `support_review`; an accrued referral is cleared against `referral_payable` without touching the referrer's balance.
+- `tasks.completed_count` is decremented only inside the same reversal transaction, never below zero.
+- Only a `settled` completion is reversible. Attempts without a completion cannot be "reversed"; they are released/expired through the attempt flow.
+
+---
+
+## 22. Transition invariants
+
+1. No campaign/task/attempt/cheque/order financial state changes outside an application service.
+2. Every transition re-checks ownership/role/status inside the transaction.
+3. Every transition that releases or settles money has a stable domain idempotency key and a balanced ledger transaction.
+4. A status update and its ledger/outbox writes commit together.
+5. Terminal states cannot be reopened by a callback; only explicit admin/owner operations may create a new record or documented transition.
+6. Stale callbacks/updates never execute an old financial operation.
+7. Every transition writes a safe audit event where the action affects money, access, moderation, or configuration.
+8. `completed` is impossible while any attempt reservation is outstanding; `draining` is the only path from active work to completion.
+9. No attempt is created without a reservation, and no reservation is created by viewing a card.
+10. `update_id` never appears in a financial idempotency key or ledger reference.
+
+---
+
+## 23. State-flow acceptance checklist
+
+- [x] Every enum value has a documented entry/exit or terminal state.
+- [x] Campaign/task/attempt/submission/cheque/order/waiver/report/support/outbox/processed-update/auto-post/managed-chat transitions covered.
+- [x] Sequence diagrams for all seven task types.
+- [x] Campaign funding and settlement.
+- [x] Cheque claim.
+- [x] Stars purchase and refund.
+- [x] Locale selection.
+- [x] Manual review escalation.
+- [x] Bot permission loss/resume.
+- [ ] Implementation and transition tests (later phases).

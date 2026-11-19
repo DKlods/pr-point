@@ -1,0 +1,394 @@
+# PR Point — Security (Phase 0)
+
+**Status:** Draft for owner review — Phase 0 artifact  
+**Date:** 19 November 2026  
+**Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
+**Implementation state:** No security controls have been implemented.
+
+---
+
+## 1. Security objectives
+
+1. Prevent unauthorized or duplicate movement of Points.
+2. Prevent privilege escalation through callbacks, client data, or admin impersonation.
+3. Protect secrets, bearer cheque codes, payment data, and personal data.
+4. Keep financial state recoverable and auditable.
+5. Fail closed for financial operations when integrity is uncertain.
+6. Limit blast radius if the bot token, a worker, or an admin account is compromised.
+7. Preserve user trust through honest verification claims and clear support routes.
+
+---
+
+## 2. Threat model
+
+| Threat | Impact | Primary controls |
+|---|---|---|
+| Forged/duplicate Telegram callback | Duplicate credit/action | Server-side authorization; domain idempotency; ledger keys; stale-callback handling |
+| Duplicate update delivery | Duplicate settlement | Unique idempotency keys; unique constraints; status checks |
+| Last-budget-slot race | Overspend | Row locks/conditional updates; escrow invariant |
+| Concurrent cheque claims | Over-claim | `FOR UPDATE`; unique claim; activation count predicate |
+| Self-completion | Fake earnings | Owner/performer check at eligibility and settlement |
+| Self-referral / referral cycles | Reward abuse | Bind only once; self/cycle checks; one reward per completion |
+| Screenshot reuse | Fraud | `file_unique_id` signals; review; rate limits; no conclusive-proof claim |
+| Payment payload manipulation | Free Points | Immutable server order; payload/amount/currency/user/expiry validation |
+| Pre-checkout credit | Free Points | Credit only on `successful_payment` |
+| Duplicate successful payment | Double credit | Unique charge ID; order status; idempotency |
+| Web App `initData` forgery/replay | Free completion | HMAC/Ed25519 validation; `auth_date`; nonce; replay table |
+| Third-party integration key leak | Unauthorized completions | Scoped keys; hashing; rotation; revocation; signature/timestamp/nonce |
+| Admin account compromise | Financial/data damage | Telegram ID allowlist; server-side role; audit; dual control for large adjustments |
+| Bot token leak | Full bot takeover | Secret manager; rotation; minimal permissions; monitoring |
+| Permission loss | Stuck/incorrect tasks | `my_chat_member`; pause; owner resume |
+| DB/Redis outage | Data loss/downtime | Fail closed; backups; no in-memory money |
+| SQL injection | Data breach | ORM/parameterized queries; no raw interpolation |
+| Log leakage | Secret/PII exposure | Redaction; structured logging; access control |
+| Cheque code leakage | Theft | Opaque code; hash; encryption; no logging; rate limits |
+| Screenshot/PII leakage | Privacy harm | Access control; retention; purge; no public links |
+| Backup theft | Data breach | Encryption at rest; offsite access control; tested restore |
+| Chargeback/dispute | Accounting loss | `support_review`; compensating entries; no negative user balance |
+| Unfunded referral payables | Unpaid obligations | Funded marketing budget; accrual; monitoring and alert |
+
+---
+
+## 3. Authorization
+
+### 3.1 Server-side only
+
+- Every role/ownership check is performed in the application service, inside the transaction where possible.
+- Callback data, FSM data, and client payloads never grant authority.
+- A user cannot complete or review their own task/submission.
+- A campaign owner can review only submissions for their own campaign.
+- A moderator can review escalated/assigned items; an admin can override with audit.
+- Admin actions re-check the actor's current role from the database, not a cached claim alone.
+
+### 3.2 Admin authentication
+
+- Admin identity is a Telegram user ID on an allowlist plus a server-side role (`admin`/`moderator`).
+- The allowlist and roles are configuration/DB data, not callback data.
+- Destructive/financial admin actions require:
+  - an explicit confirmation step;
+  - a reason;
+  - an audit row with actor, entity, before/after safe state, timestamp;
+  - idempotency key for financial adjustments.
+- Large adjustments (default threshold: 100,000 Points) require a second admin approval.
+- Support role cannot edit balances.
+- Session-like admin state uses short-lived FSM data; no long-lived elevated token in chat.
+- If an admin is removed from the allowlist, the next request is denied; in-flight operations re-check role.
+
+### 3.3 User restrictions
+
+- `restricted` and `suspended` states are enforced server-side on every sensitive action, not just hidden in UI.
+- Suspended users cannot create campaigns, claim cheques, top up, or submit tasks.
+- Existing attempts/submissions may finish only if policy explicitly allows; otherwise close/release.
+
+---
+
+## 4. Secrets management
+
+### 4.1 Secret inventory
+
+| Secret | Storage | Rotation |
+|---|---|---|
+| Bot token | Environment/secret manager | Rotate via BotFather; redeploy; revoke old |
+| Webhook secret token | Environment/secret manager | Rotate with webhook reset |
+| Database password | Secret manager | Rotate with DB role update |
+| Redis password/TLS key | Secret manager | Rotate with Redis config |
+| Cheque code pepper | Secret manager, versioned | Rotate with key-version prefix; old codes remain verifiable |
+| Cheque code encryption key | Secret manager, versioned | Rotate with key-version prefix; re-encrypt on access |
+| Integration API keys | Hashed in DB; plaintext shown once | Rotate/revoke per integration |
+| Admin/support session secret | Secret manager | Rotate on compromise |
+| Backup encryption key | Secret manager/offline | Rotate with re-encryption plan |
+
+### 4.2 Rules
+
+- Never commit secrets to Git.
+- Never log secrets, tokens, full cheque codes, raw `initData`, invite links, or integration keys.
+- `.env.example` contains placeholders only.
+- Secrets are injected at runtime; containers do not bake them into images.
+- Production and staging use different bot tokens, DBs, Redis, and keys.
+- Access to secrets is least-privilege and audited where the platform supports it.
+- A secret leak triggers rotation and an incident review, not just deletion from logs.
+
+### 4.3 Cheque code handling
+
+- Generate 20 random bytes with `secrets.token_bytes`.
+- Encode base32 lowercase without padding (32 chars).
+- Store `HMAC-SHA256(pepper, code)` for lookup and AES-GCM ciphertext for creator re-display.
+- Use constant-time comparison for any direct secret comparison.
+- Never log the code, hash input, ciphertext, or full deep link.
+- Rate-limit claims per user and per cheque.
+- Rotate the pepper/key with a version prefix so old codes can still be verified during a migration window.
+
+### 4.4 Private invite links
+
+Private channel/group invite links are bearer secrets. Anyone holding the link can join until it is revoked.
+
+- Store only `invite_link_ciphertext` (AES-GCM) plus a keyed `invite_link_fingerprint`; never a plaintext column.
+- Decrypt only for the owner's own settings screen and for an `admin` role; log the reveal as an audited action.
+- Admin/support UI always masks the link (`https://t.me/+••••••••`) and requires an explicit reveal.
+- Never include a full invite link in application logs, error messages, analytics, outbox payloads, crash reports, or support exports.
+- Restrict invite-link access by owner and role; a moderator cannot reveal another owner's link.
+- Replacement workflow: generate/obtain a new link, store it, write an audit row, and attempt to revoke the old Telegram invite link. If revocation fails, instruct the owner to revoke it in Telegram and mark the old link as compromised.
+- If a link is exposed, treat it as a security incident and rotate it; do not attempt to "hide" the leak by deleting logs.
+- Links are sent to the owning user only on explicit request, never in a group chat or a forwarded broadcast.
+
+---
+
+## 5. Web App and integration security
+
+### 5.1 Telegram Mini App `initData`
+
+- Validate `hash` with HMAC-SHA256 as documented; compare in constant time.
+- Validate `auth_date` freshness (default 5 minutes).
+- Validate Telegram user ID, task ID, nonce, and action result server-side.
+- Store nonce with a single-use TTL (default 15 minutes) and reject replays.
+- Never trust client-supplied `user_id`, `is_completed`, `points`, or task result.
+- For third-party validation, use Ed25519 with Telegram's published public key; do not share the bot token.
+- Serve the Web App/API only over HTTPS.
+- Restrict CORS to the configured Web App origin; no wildcard with credentials.
+- Do not put secrets in frontend code or URLs.
+
+### 5.2 Bot-action integrations
+
+- Automatic verification requires a documented, authenticated server-to-server integration from the destination bot.
+- Issue a scoped key per integration; store only a hash.
+- Require a timestamp and nonce; reject stale/replayed requests.
+- Prefer HMAC request signatures over static bearer keys where possible.
+- Allow revoke/rotate without redeploying PR Point.
+- Encrypt any integration secret at rest; mask in UI; never log.
+- Rate-limit and audit every callback.
+- A missing/invalid integration falls back to manual review only if the task was declared manual; do not silently change verification mode.
+
+### 5.3 Webhook
+
+- Use HTTPS with a valid certificate.
+- Set Telegram `secret_token` and verify `X-Telegram-Bot-Api-Secret-Token` on every request.
+- Reject requests with wrong/missing secret before parsing business payload.
+- Deduplicate `update_id`; keep handlers idempotent.
+- Do not expose admin/API endpoints without authentication.
+- If multiple replicas, use a shared dedupe store/DB and idempotent processing.
+
+---
+
+## 6. Financial security
+
+- All money movements go through the wallet/ledger service.
+- No direct SQL balance edits, including by admins.
+- Every financial operation has a stable domain idempotency key and a balanced transaction.
+- Lock rows in deterministic order; re-check state inside the transaction.
+- Enforce signed-balance rules with DB checks and service checks: user, campaign, attempt, cheque, refund escrow, fee revenue, marketing budget, and referral payable are never negative.
+- Enforce campaign/cheque invariants with reconciliation jobs.
+- Store fee policy snapshots; never recalculate history with new settings.
+- Audit every refund, adjustment, reversal, and manual settlement.
+- Alert on reconciliation drift; do not auto-fix balances.
+- Refunds never create negative user balances; if insufficient, use `support_review`.
+- Referral obligations are explicit: paid from funded `marketing_budget`, otherwise accrued in non-spendable `referral_payable` against `referral_expense`. No negative treasury and no user-balance financing.
+- **External refunds are sagas.** Lock the order, reserve the refundable Points in `refund_escrow`, commit, then call `refundStarPayment` outside the transaction. Confirm → compensate; definitive rejection → release; unknown outcome → `reconciling` and reconcile with `getStarTransactions`. Never retry an unknown external refund blindly. Never hold a DB transaction across a Telegram call.
+- A refund whose Points are already spent, or only partially reservable, goes to `support_review` with an audited admin decision. It never proceeds automatically.
+
+---
+
+## 7. Rate limits and abuse controls
+
+Default limits (configurable; Redis token buckets):
+
+| Action | Limit |
+|---|---|
+| `/start` / deep links | 10/minute per user |
+| Callback queries | 60/minute per user |
+| Task verification checks | 20/minute per user |
+| Screenshot submissions | 5/hour per user per task |
+| Cheque claim attempts | 5/minute and 20/hour per user |
+| Cheque claim attempts per cheque | 30/hour across users |
+| Campaign creation | 5/hour per user |
+| Support tickets | 5/hour per user |
+| Admin broadcasts | Throttled per Telegram limits; explicit confirmation |
+| Integration callbacks | Per-key quota; reject bursts |
+
+Rules:
+
+- Rate limits are ephemeral (Redis) but enforced server-side.
+- If Redis is unavailable, fail closed for sensitive/financial actions with a safe retry message; do not allow unlimited attempts.
+- On Telegram `429`, respect `retry_after`.
+- Detect repeated invalid callbacks/cheque codes and log a safe event; escalate after threshold.
+- Velocity checks: too many completions per user/task/time window, many cheques claimed, many campaign creations.
+
+---
+
+## 8. Screenshot and evidence security
+
+- Store Telegram `file_id`, `file_unique_id`, task/attempt/user, timestamp, caption.
+- Access restricted to the campaign owner, assigned moderator/admin, and support with a ticket.
+- Never expose a public URL or a bot-token-bearing file URL.
+- Use `file_unique_id` to surface duplicate evidence; do not treat it as conclusive.
+- Retention: default 90 days after final decision; purge file IDs/captions; keep financial metadata.
+- If an open dispute/support ticket references evidence, retain until resolution plus policy period.
+- Do not log screenshot contents or file URLs.
+- Do not accept arbitrary external image URLs as evidence; only Telegram file IDs from the bot's upload flow.
+
+---
+
+## 9. Data protection and privacy
+
+### 9.1 Data minimization
+
+Store only:
+
+- Telegram ID, username, first/last name (for display);
+- locale and locale source;
+- user-declared country and selection time;
+- Premium flag (eligibility);
+- Points/ledger/campaign/cheque/order data;
+- moderation/support records;
+- technical logs with safe identifiers.
+
+Do not collect:
+
+- IP addresses, device fingerprints, precise geolocation;
+- phone numbers (unless explicitly needed and consented; not in v1);
+- private chat contents;
+- third-party bot tokens (until a defined integration exists).
+
+### 9.2 Retention
+
+| Data | Default retention |
+|---|---|
+| Financial/ledger records | Indefinite (legal/accounting; pseudonymized if user anonymized) |
+| Screenshots/evidence | 90 days after final decision |
+| Support tickets | 1 year after closure |
+| Reports/moderation | 1 year after resolution |
+| Admin audit logs | 1 year (longer for financial actions) |
+| Notification outbox | 90 days sent, 180 days dead |
+| Application logs | 90 days |
+| Processed updates | 30 days |
+
+Publish the privacy policy and deletion/anonymization rules. Anonymization must not delete financial records needed for accounting; it removes/obfuscates profile fields.
+
+### 9.3 Anonymization
+
+Block until:
+
+- available balance is zero;
+- no active campaign/cheque/order/attempt;
+- no pending review/dispute;
+- referral carry resolved or zeroed by policy.
+
+Then:
+
+- replace username/name with null/tombstone;
+- keep `telegram_id`? If privacy requires deletion, replace with a pseudonymous ID and keep a mapping only if legally required; document the choice. Default: retain `telegram_id` for fraud/legal retention but mark anonymized, or hash it if policy requires.
+- keep ledger/audit rows with the internal user ID.
+
+The exact legal basis/retention must be reviewed before launch.
+
+### 9.4 Backups
+
+- Encrypt backups at rest.
+- Restrict access; separate credentials from the app.
+- Daily backups; retain 14 daily, 8 weekly, 12 monthly (configurable).
+- Test restore before launch and periodically thereafter.
+- Never restore production data into a development environment with real user data; anonymize.
+
+---
+
+## 10. Logging and monitoring
+
+### 10.1 Structured logs
+
+- JSON logs with timestamp, level, event code, correlation ID, safe entity IDs.
+- Stable English event codes; no localized UI text in logs.
+- Redact:
+  - bot token, payment secrets, integration keys;
+  - full cheque code/deep link;
+  - raw `initData`;
+  - invite links;
+  - full Telegram update payloads containing personal data;
+  - screenshot URLs.
+- Access to logs is restricted and audited.
+
+### 10.2 Security events to alert on
+
+- reconciliation drift > 0;
+- duplicate charge/settlement attempts above threshold;
+- repeated invalid callbacks/cheque codes;
+- admin role changes and large adjustments;
+- bot token invalid/unauthorized;
+- webhook secret failures;
+- unusual outbox/worker failures;
+- DB/Redis auth failures;
+- backup failures;
+- marketing budget exhaustion or accrued referral payables above threshold;
+
+### 10.3 Correlation
+
+Use a correlation ID per update/job/payment event to trace logs, ledger transactions, outbox rows, and audit entries without exposing secrets.
+
+---
+
+## 11. Database and infrastructure security
+
+- PostgreSQL/Redis on a private network; no public ports.
+- Separate DB roles: migration role (DDL), app role (DML, least privilege), read-only analytics role.
+- No app superuser.
+- TLS for DB/Redis if supported and if traffic crosses hosts; at minimum private network isolation.
+- Parameterized queries only; no string interpolation into SQL.
+- Migrations reviewed and applied as a release step; backups before destructive changes.
+- Containers run as non-root, read-only root filesystem where practical, no privileged mode.
+- Pin image digests; scan images for vulnerabilities.
+- Keep dependencies updated through a controlled lockfile process; review security advisories.
+- Reverse proxy/TLS for webhook/API; secure headers; request size limits.
+- Health endpoints do not expose secrets/internal topology.
+
+---
+
+## 12. Incident response
+
+### 12.1 Scenarios and first actions
+
+| Scenario | Immediate actions |
+|---|---|
+| Bot token leak | Revoke/rotate token; stop bot if needed; audit recent actions; notify owner; postmortem |
+| Admin compromise | Remove role/allowlist; rotate secrets; audit actions; reverse unauthorized financial changes via compensating entries |
+| Ledger drift | Freeze affected settlements/escrow operations; investigate; do not auto-edit; post a documented correcting transaction |
+| Payment anomaly | Move orders to `support_review`; verify charges; contact Telegram support if needed; no duplicate credit |
+| Cheque code leak | Rotate pepper/key version; monitor claims; cancel unused cheque if warranted |
+| Data breach | Contain; rotate credentials; assess scope; notify per policy/law; preserve logs |
+| DB/Redis outage | Fail closed financially; restore service; verify reconciliation; replay outbox |
+| Backup failure | Alert; fix; run restore test; do not deploy without a recent verified backup |
+
+### 12.2 Postmortem
+
+- Timeline, root cause, affected records, financial impact, containment, corrective actions, owner, due date.
+- Update tests/runbooks to prevent recurrence.
+- Do not hide incidents in logs or rewrite history.
+
+---
+
+## 13. Secure defaults
+
+- Deny by default for admin/integration endpoints.
+- Financial operations fail closed on DB/Redis ambiguity.
+- Supported locales/countries are allowlists, not arbitrary input.
+- No debug mode or stack traces in production.
+- No wildcard CORS.
+- No public DB/Redis.
+- No secrets in `.env.example`, Git, logs, callbacks, screenshots, or user-facing errors.
+- No direct balance edits.
+- No silent fallback from automatic verification to manual; the mode is declared before funding.
+- No auto-approval of pending screenshots on timeout.
+
+---
+
+## 14. Security acceptance checklist
+
+- [x] Threat model covers financial, Telegram, Web App, admin, and infrastructure risks.
+- [x] Server-side authorization rules defined.
+- [x] Admin dual control and audit defined.
+- [x] Secret inventory and rotation defined.
+- [x] Cheque code protection defined.
+- [x] Web App/integration validation defined.
+- [x] Rate limits defined.
+- [x] Screenshot/privacy retention defined.
+- [x] Logging redaction defined.
+- [x] Backup/restore and incident response defined.
+- [x] Secure defaults defined.
+- [ ] Implementation, penetration test, and restore drill (later phases).

@@ -1,0 +1,484 @@
+# PR Point — Test Plan (Phase 0)
+
+**Status:** Draft for owner review — Phase 0 artifact  
+**Date:** 19 November 2026  
+**Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
+**Implementation state:** No tests have been written.
+
+---
+
+## 1. Testing principles
+
+1. Tests are part of implementation, not cleanup.
+2. Financial correctness is proven against real PostgreSQL transactions and locks, not mocks alone.
+3. Every task type has its own verifier tests and failure cases.
+4. Every financial operation is tested twice (duplicate/idempotency) and under concurrency where relevant.
+5. Tests never point at production data, production Redis, or the production bot token.
+6. A phase is not done because files exist; it is done when its acceptance criteria pass.
+7. Tests use an injectable clock, not sleeps, for timers/expiry/waiver windows.
+8. Test data is synthetic and disposable.
+
+---
+
+## 2. Test layers
+
+| Layer | Scope | Infrastructure |
+|---|---|---|
+| Unit | Domain rules, formulas, state transitions, verifier contracts, locale resolution, message keys | No network; fake clock/adapters |
+| Integration | SQLAlchemy/UoW, PostgreSQL constraints/locks, Alembic, Redis rate limits/FSM, outbox | Real PostgreSQL + Redis (disposable) |
+| Concurrency | Simultaneous settlement, cheque claims, duplicate updates, double approval | Real PostgreSQL with multiple sessions/tasks |
+| Contract | Telegram adapter behavior, payment update parsing, integration signatures | Fake/mock HTTP + captured payloads |
+| Localization | Catalog completeness, placeholders, plurals, action registry, mid-FSM switch | Catalog files + fake user context |
+| End-to-end | Realistic bot flows | Staging bot + controlled test chats |
+| Operational | Restart, DB/Redis outage, outbox retry, backup restore | Docker Compose test environment |
+| Security | Authorization, replay, rate limits, secret redaction | Integration + static checks |
+
+---
+
+## 3. Test environment
+
+### 3.1 Isolation
+
+- Separate PostgreSQL database per test run (e.g. `prpoint_test_<run_id>`).
+- Separate Redis database index or instance; flush only that namespace.
+- Separate bot token for staging/e2e; never production.
+- No production credentials in CI.
+- Test containers use the pinned image versions from `docs/PHASE0_DEPENDENCY_VERIFICATION.md`.
+
+### 3.2 Suggested `compose.test.yaml`
+
+- PostgreSQL 18.7 with a tmpfs/volume for test data.
+- Redis 8.10.3 with no persistence.
+- Health checks; tests wait for readiness.
+- No public ports beyond localhost.
+
+### 3.3 Fixtures
+
+- `db_engine`, `db_session`, `uow`, `redis_client`, `fake_clock`, `fake_telegram`, `fake_payment_adapter`.
+- Factories for users, campaigns, tasks, attempts, cheques, orders, outbox rows.
+- A `ledger_assert_balanced()` helper and `assert_campaign_invariant()` / `assert_cheque_invariant()`.
+- Deterministic random seeds for generated scenarios.
+- Per-test transaction rollback for unit/integration tests that do not need committed concurrency data; concurrency tests commit and clean up explicitly.
+
+### 3.4 Clock
+
+Use an injectable `Clock` port:
+
+- `now()`, `monotonic()` where needed.
+- Tests advance time explicitly for:
+  - view-post delay;
+  - attempt expiry;
+  - retention end;
+  - review deadline;
+  - cheque expiry;
+  - waiver window;
+  - order expiry.
+
+Do not use real `sleep` in tests unless testing an operational timeout, and keep it bounded.
+
+---
+
+## 4. Required acceptance scenarios (45)
+
+The canonical spec defines 45 minimum acceptance scenarios. They are reproduced here with test IDs and layers.
+
+### 4.1 Onboarding and localization
+
+| ID | Scenario | Layer |
+|---|---|---|
+| AC-01 | New RU Telegram user gets Russian by locale detection | Unit + integration |
+| AC-02 | New EN Telegram user gets English | Unit + integration |
+| AC-03 | Unsupported/absent Telegram language falls back to RU | Unit |
+| AC-04 | Manual language selection persists on next `/start` | Integration |
+| AC-05 | Switching locale during an FSM flow does not corrupt form data | Integration |
+| AC-06 | All buttons/messages in both locales are translated; no missing keys | Localization CI + unit |
+| AC-07 | ReplyKeyboard labels route to correct action IDs in both languages | Unit + integration |
+
+### 4.2 Tasks
+
+| ID | Scenario | Layer |
+|---|---|---|
+| AC-08 | Channel campaign creation fails without bot admin rights and takes no Points | Integration |
+| AC-09 | Channel subscription verifies a user via `getChatMember` | Unit + contract + integration |
+| AC-10 | Group join uses distinct UI and verifier | Unit + integration |
+| AC-11 | Pending join request is not rewarded as admitted membership | Unit + integration |
+| AC-12 | Bot permission loss pauses affected campaigns | Integration |
+| AC-13 | View task cannot complete before delay and cannot claim actual view proof | Unit + integration |
+| AC-14 | Reactions auto-verify only on matching personal update; otherwise manual | Unit + contract |
+| AC-15 | Bot action cannot auto-verify without authenticated integration | Unit + security |
+| AC-16 | Web App rejects invalid, stale, replayed `initData`/nonce | Unit + security |
+| AC-17 | Premium-only filter and actual boost proof are separate checks | Unit + contract |
+| AC-18 | Retention task holds and releases or settles the correct reserve | Integration + concurrency |
+
+### 4.3 Advertise and economy
+
+| ID | Scenario | Layer |
+|---|---|---|
+| AC-19 | Campaign creation atomically funds escrow | Integration |
+| AC-20 | Two simultaneous users cannot exceed remaining campaign budget | Concurrency |
+| AC-21 | Duplicate completion callback does not duplicate Points | Concurrency |
+| AC-22 | Pending screenshot keeps a reserve until review | Integration |
+| AC-23 | Approve settles exactly once; reject releases exactly once | Integration + concurrency |
+| AC-24 | Cancel returns only unused/resolved campaign reserve | Integration |
+| AC-25 | Fee waiver applies only during eligible window and is recorded on settlement | Unit + integration |
+| AC-26 | Ledger entries sum to zero for every transaction | Integration + property |
+| AC-27 | Reconciliation detects no unexplained balance difference | Integration + ops |
+
+### 4.4 Cheques
+
+| ID | Scenario | Layer |
+|---|---|---|
+| AC-28 | Personal cheque activation | Integration |
+| AC-29 | Multi-cheque activation with exact division | Integration |
+| AC-30 | Non-divisible amount/count rejected clearly | Unit + integration |
+| AC-31 | Self-claim and repeat claim rejected | Integration + security |
+| AC-32 | Concurrent claims cannot exceed activation count | Concurrency |
+| AC-33 | Expired/cancelled cheque cannot be claimed | Integration |
+| AC-34 | Duplicate deep-link/update cannot duplicate credit | Concurrency |
+| AC-35 | Claim attempt rate limit works | Integration + Redis |
+
+### 4.5 Stars, referrals, admin, ops
+
+| ID | Scenario | Layer |
+|---|---|---|
+| AC-36 | `pre_checkout_query` never credits Points | Integration |
+| AC-37 | Valid `successful_payment` credits one order once | Integration |
+| AC-38 | Duplicate payment update does not credit again | Concurrency |
+| AC-39 | Refund reserves Points, then compensates after Telegram confirmation | Integration |
+| AC-39a | Refund saga: definitive rejection releases the reservation once | Integration |
+| AC-39b | Refund saga: unknown outcome enters `reconciling`, no blind retry | Integration + worker |
+| AC-39c | Refund with spent Points goes to `support_review`, no negative balance | Integration |
+| AC-40 | Referral reward applies only after eligible settled task | Integration + unit |
+| AC-40a | Funded referral debits `marketing_budget` and credits the referrer | Integration |
+| AC-40b | Unfunded referral accrues `referral_payable` and stays non-spendable | Integration |
+| AC-40c | Later marketing funding settles the accrued payable once | Integration |
+| AC-41 | Admin adjustment requires reason and audit record | Integration + security |
+| AC-42 | Non-admin cannot invoke admin callbacks | Security |
+| AC-43 | Worker restart resumes outbox jobs safely | Operational |
+| AC-44 | Restore backup into a clean test environment | Operational |
+| AC-45 | No secrets in logs or repository | Static + security |
+
+---
+
+## 5. Task-type test matrix
+
+Each verifier must cover success, failure, permission error, duplicate, expiry, and wrong-target cases.
+
+### 5.1 `subscribe_channel`
+
+- Bot admin -> pass; bot not admin -> publication blocked, no deduction.
+- `getChatMember` statuses: creator/admin/member pass; restricted with `is_member=true` pass; restricted false / left / kicked fail.
+- Target chat invalid/username changed.
+- Duplicate "Check Subscription" returns same result, no double credit.
+- Bot loses admin -> campaign paused `bot_lost_admin`; task hidden; resume only after check.
+- Performer is owner -> blocked.
+- Campaign budget exhausted between card render and check -> safe failure/release.
+
+### 5.2 `subscribe_group`
+
+- Distinct UI/copy/verifier from channel.
+- Join request pending -> fail/pending, no credit.
+- Admitted member -> pass.
+- Bot insufficient rights -> publication blocked.
+- Group-specific access-loss pause.
+- Member leaves/gets kicked before check -> fail.
+
+### 5.3 `view_post`
+
+- Attempt created with `started_at`, `confirm_after=+10s`, `expires_at`, nonce, reservation.
+- Confirm before delay -> fail with remaining time; no credit.
+- Confirm at/after delay -> settle once.
+- Confirm after expiry -> fail/release.
+- Duplicate confirm -> idempotent.
+- No `asyncio.sleep` in handler (code review/static check).
+- UI says timed confirmation, not verified reading.
+- Retention variant holds settlement.
+
+### 5.4 `reaction`
+
+- Personal `message_reaction` matching allowed reaction -> settle.
+- Wrong reaction -> fail.
+- Removed reaction before settlement -> no settle.
+- Anonymous `message_reaction_count` -> never identifies performer.
+- Bot lacks admin/`allowed_updates` -> manual mode declared before funding.
+- Duplicate update -> idempotent.
+- Screenshot fallback -> pending review; approve/reject.
+
+### 5.5 `bot_action`
+
+- Manual screenshot -> pending review; approve/reject.
+- No integration -> cannot auto-verify.
+- Integration: valid signature/timestamp/nonce -> settle; invalid/replayed -> reject.
+- Integration key revoked -> reject.
+- Duplicate callback -> idempotent.
+
+### 5.6 `web_app`
+
+- Valid `initData` HMAC -> settle.
+- Invalid hash -> reject.
+- Stale `auth_date` -> reject.
+- Replayed nonce -> reject.
+- Wrong user/task/nonce -> reject.
+- Client-submitted `is_completed=true` without signature -> reject.
+- Third-party Ed25519 path (if used) -> valid/invalid.
+- Manual fallback declared before funding.
+
+### 5.7 `premium_boost`
+
+- `is_premium=true` but no boost -> fail.
+- `getUserChatBoosts` returns boost -> settle.
+- API unavailable -> manual mode declared; screenshot review.
+- Bot lacks admin -> manual or block.
+- Duplicate check -> idempotent.
+
+### 5.8 Retention
+
+- Reservation held until `retention_until`.
+- Membership still valid -> settle.
+- Membership lost -> release.
+- Technical check unavailable -> manual/escalated; no false automatic claim.
+- Campaign closed while retention pending -> release destination policy.
+
+---
+
+## 6. Financial and concurrency tests
+
+### 6.1 Ledger property tests
+
+For every operation:
+
+- entries sum to zero;
+- account balances reconcile with entries;
+- duplicate call returns the same transaction/result;
+- no negative user/escrow balance;
+- immutable entries cannot be updated/deleted.
+
+Randomized sequences (fixed seeds) of fund/reserve/settle/release/refund/cheque/top-up/referral; assert global conservation and per-aggregate invariants after each step.
+
+### 6.2 Last-budget-slot race
+
+- Campaign with exactly one completion remaining.
+- N concurrent settlement/reservation attempts.
+- Exactly one succeeds; others fail safely; escrow never negative; no duplicate completion.
+
+### 6.2a Attempt reservation contract
+
+- Opening a task card inserts no attempt and moves no Points.
+- Explicit Start creates the attempt and reserves in one transaction; a failure leaves no attempt and no reservation.
+- N concurrent Starts for the last slot: exactly one reserves; the rest get a safe "no capacity" result.
+- Snapshot: campaign price change after Start does not alter the attempt's `reserved_amount` or fee rate.
+- Failed/expired/rejected attempt releases exactly once; a repeat release is a no-op.
+- Settled attempt creates exactly one completion; a failed attempt creates none.
+- Manual submission and retention both keep the reserve until resolved.
+
+### 6.3 Cheque race
+
+- Cheque with activation limit `K`.
+- N concurrent claims by distinct users.
+- Exactly `K` succeed; count/escrow/claims agree.
+- Same user concurrent duplicate claims -> one credit.
+- Creator self-claim -> zero credits.
+
+### 6.4 Double approval
+
+- Two moderators approve/reject the same submission concurrently.
+- One transition wins; no double settlement/release; audit shows one decision.
+
+### 6.5 Duplicate Telegram update
+
+- Same `update_id`/callback delivered twice.
+- One domain effect; second returns existing result.
+
+### 6.6 Payment duplicate
+
+- Same `successful_payment` delivered twice.
+- One credit; charge ID unique.
+
+### 6.7 Fee waiver boundaries
+
+- Settlement exactly at `starts_at` -> waived.
+- Settlement exactly at `ends_at` -> not waived (half-open interval).
+- Before/after -> not waived.
+- Refund revokes only unused future time.
+- Fee waiver with zero platform fee accrues or pays the referral from marketing funds; no negative treasury.
+
+### 6.7a Ledger shape rejection
+
+| Case | Expected |
+|---|---|
+| No entries | commit fails |
+| One entry | commit fails |
+| Two entries, all zero | commit fails |
+| One non-zero + one zero | commit fails |
+| Unbalanced sum | commit fails |
+| Mixed currencies | commit fails |
+| Update/delete posted row | statement fails |
+| Balanced ≥2 non-zero | commits |
+
+### 6.7b Campaign draining
+
+- Reaching capacity while an attempt is `submitted` -> `draining`, not `completed`.
+- Attempt settles -> reservation zero; campaign may become `completed`.
+- Attempt expires with remaining capacity after automatic drain -> `active`.
+- Owner pause + expiry -> never auto-reactivates.
+- Cancellation with a pending submission -> campaign stays `draining`/cancelling until resolved; unreserved escrow refunded once.
+- `completed` attempted with a non-zero attempt escrow -> rejected.
+
+### 6.8 Referral carry
+
+- Repeated small rewards; exact total over time.
+- Different rates create separate carry buckets.
+- No reward for top-up/cheque/refund/admin adjustment.
+- Reversal policy documented.
+
+---
+
+## 7. Localization tests
+
+- Every `.pot` key exists in `ru` and `en`.
+- No empty `msgstr`.
+- Placeholder parity.
+- Plural form counts (ru 3, en 2).
+- Plural values: 1, 2, 5, 11, 21, 22, 25, 101, 111.
+- ReplyKeyboard labels unique per locale; each maps to an action ID.
+- No `F.text` comparison to a translated literal.
+- No hardcoded user-facing strings in presentation modules (allowlist).
+- Callback data contains no translated text.
+- Locale resolution: saved -> Telegram -> fallback; manual override; unsupported language.
+- Mid-FSM switch preserves data and step.
+- Notifications use locale snapshot.
+- Missing translation behavior: test fails in CI; production fallback logs safely and never shows a raw key for financial/safety messages.
+
+---
+
+## 8. Security tests
+
+- Non-admin cannot invoke admin callbacks/commands.
+- Owner cannot complete own task.
+- Owner cannot approve own submission as performer.
+- Self-cheque claim rejected.
+- Self-referral rejected; rebinding rejected; one reward per completion.
+- Stale callback does not execute an old financial action.
+- Forged callback amount/user is ignored; server recomputes.
+- Web App invalid/stale/replayed `initData` rejected.
+- Integration invalid/replayed signature rejected.
+- Rate limits enforced; Redis outage fails closed for sensitive actions.
+- Logs/redaction: no bot token, cheque code, `initData`, integration key, invite link.
+- Repository secret scan: no secrets in Git.
+- SQL injection probes on search/lookup fields.
+- Admin adjustment requires reason/audit; large adjustment requires second approval.
+- Backup access restricted; restore does not leak production data.
+
+---
+
+## 9. Operational tests
+
+- Bot restart: no duplicate processing; FSM may be lost but financial state intact.
+- Worker crash after claiming outbox row: lease expires, row retried, no duplicate notification if idempotent.
+- Outbox max attempts -> dead letter; manual retry.
+- PostgreSQL outage: financial operations fail closed; safe user error; recovery.
+- Redis outage: FSM/rate limits degrade; financial state intact; sensitive actions fail closed.
+- Migration on clean DB: `alembic upgrade head` succeeds.
+- Migration on previous release: upgrade path tested.
+- Backup -> restore into clean environment -> reconciliation passes.
+- Health checks and restart policy.
+- Log rotation/disk pressure.
+
+---
+
+## 10. End-to-end scenarios (staging)
+
+Use a staging bot and controlled test channels/groups:
+
+1. New user `/start` in RU and EN.
+2. Create a channel task; verify as a second test user.
+3. Create a group task with join request; verify no credit until admitted.
+4. View task timer; before/after delay.
+5. Reaction task with personal update and manual fallback.
+6. Manual screenshot review approve/reject.
+7. Create/fund campaign; pause/resume; cancel/refund.
+8. Cheque create/claim/duplicate/expiry.
+9. Stars test-environment purchase; duplicate update; refund.
+10. Referral bind and reward after settlement.
+11. Bot removed from channel; pause; re-add; resume.
+12. Auto task from a new channel post; duplicate delivery; budget exhaustion.
+13. Language switch mid-campaign wizard.
+14. Admin panel authorization and audit.
+
+E2E must not use production chats or real money.
+
+---
+
+## 11. CI commands
+
+```bash
+uv sync --frozen
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q
+uv run alembic upgrade head
+```
+
+Additional checks (added in the phase that introduces them):
+
+```bash
+uv run python scripts/check_locales.py
+uv run python scripts/check_no_hardcoded_ui.py
+```
+
+Recommended CI stages:
+
+1. Static: Ruff format/lint, type check (mypy optional), secret scan.
+2. Unit: fast, no DB.
+3. Integration: PostgreSQL + Redis services.
+4. Concurrency: real PostgreSQL, serialized CI job.
+5. Localization: catalogs + action registry.
+6. Migration: clean DB upgrade; previous-release upgrade.
+7. Build: Docker image.
+8. E2E (nightly/manual): staging bot.
+
+Do not mark a phase done if integration/concurrency tests were skipped.
+
+---
+
+## 12. Test data and privacy
+
+- Synthetic users/chats only.
+- No real phone numbers, private chat contents, or production screenshots.
+- Test cheque codes and integration keys are fake and rotated.
+- Test payment charges use Telegram's test environment.
+- Test DB/Redis are disposable and never production.
+- Artifacts (logs, screenshots) are cleaned up.
+
+---
+
+## 13. Definition of done (per phase)
+
+A phase is complete only when:
+
+- code runs;
+- migration applies to a clean DB;
+- unit/integration/concurrency tests for the phase pass;
+- lint/format pass;
+- localization checks pass (when UI exists);
+- acceptance scenarios for the phase are demonstrated;
+- documentation and `PROGRESS.md` are updated;
+- known limitations/risks are recorded;
+- no unresolved critical financial/security issue remains.
+
+File generation alone is not completion.
+
+---
+
+## 14. Test plan acceptance checklist
+
+- [x] All 45 canonical acceptance scenarios mapped to test layers.
+- [x] Task-type verifier test matrix.
+- [x] Financial/concurrency tests.
+- [x] Localization tests.
+- [x] Security tests.
+- [x] Operational tests.
+- [x] CI commands and staging e2e plan.
+- [x] Separate test DB/Redis and privacy rules.
+- [x] Definition of done.
+- [ ] Test implementation (later phases, not started).

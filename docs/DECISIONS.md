@@ -1,0 +1,542 @@
+# PR Point — Decisions and Open Items (Phase 0)
+
+**Status:** Draft for owner review — Phase 0 artifact  
+**Date:** 19 November 2026  
+**Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)
+
+> This file records engineering decisions and safe defaults for owner decisions that are not fully specified. Changing a decision requires an explicit update here; do not silently diverge in code.
+
+---
+
+## 1. Accepted engineering decisions
+
+### ADR-001 — Python 3.14.10
+
+**Decision:** Target Python **3.14.10** (latest 3.14 patch verified on 19 Nov 2026).  
+**Why:** The canonical spec requires Python 3.14.x. 3.14.10 is the current patch and is supported by every pinned dependency. Python 3.15 exists but is outside the approved baseline.  
+**Consequences:** Do not use 3.15-only syntax/features. Re-evaluate after owner approval.  
+**Verification:** Import/live tests ran on `python:3.14.10-slim`.
+
+### ADR-002 — aiogram 3.32.0 / Bot API 10.4
+
+**Decision:** Pin aiogram **3.32.0**, which declares `__api_version__ = "10.4"`.  
+**Why:** Current stable aiogram at verification time; official docs advertise Bot API 10.4.  
+**Consequences:** Use only Bot API 10.4 methods that exist. Do not use aiogram 2.x patterns.  
+**Fallback:** If a regression is found, pin the previous stable 3.x and re-run the capability tests; record the change.
+
+### ADR-003 — PostgreSQL 18.7
+
+**Decision:** Use PostgreSQL **18.7** (current stable minor at verification).  
+**Why:** Current supported major, tested with asyncpg 0.32.0.  
+**Consequences:** Production image pinned to `postgres:18.7` digest. Migrations tested on 18.7.
+
+### ADR-004 — SQLAlchemy 2.1.9 async + asyncpg 0.32.0 + Alembic 1.20.1
+
+**Decision:** Pin these exact versions.  
+**Why:** SQLAlchemy 2.1.9 is current, asyncpg 0.32.0 supports Python 3.14, Alembic 1.20.1 supports SQLAlchemy 2.x.  
+**Consequences:** Use SQLAlchemy 2.x async style; no `create_all()` in production. Test migrations on a clean DB in Phase 2.
+
+### ADR-005 — Redis 8.10.3 server, redis-py 7.4.1 client
+
+**Decision:** Server image `redis:8.10.3`; Python client `redis==7.4.1`.  
+**Why:** aiogram's `redis` extra constrains `redis[hiredis]<8,>=6.2.0`. 7.4.1 is the newest 7.x client and was tested with aiogram `RedisStorage` against Redis 8.10.3.  
+**Consequences:** Do not install `aiogram[redis]` (it would constrain Redis client <8 and may pull hiredis). Install aiogram core + redis 7.4.1.  
+**Verification:** Live aiogram `RedisStorage` set/get state and data passed.  
+**Alternative:** If a needed Redis 8 client feature appears, evaluate `redis==8.1.0` with an explicit compatibility test and record it.
+
+### ADR-006 — pydantic 2.14.3 + pydantic-settings 2.16.3
+
+**Decision:** Pin these versions.  
+**Why:** aiogram 3.32.0 requires `pydantic>=2.7,<2.15`; 2.14.3 is the latest compatible. pydantic-settings 2.16.3 requires pydantic ≥2.7.  
+**Consequences:** Do not upgrade pydantic past 2.14.x until aiogram raises its upper bound.
+
+### ADR-007 — FastAPI 0.165.0 + uvicorn 0.54.0 (later phase)
+
+**Decision:** Pin for the Web App/integration phase.  
+**Why:** Current stable; supports Python 3.14; compatible with pydantic 2.14.3.  
+**Consequences:** FastAPI 0.165.0 introduces `opentelemetry-api` as a dependency; accept it. Do not add a web dashboard in v1.
+
+### ADR-008 — Babel 2.18.0
+
+**Decision:** Pin Babel 2.18.0 for gettext extraction/compilation and locale formatting.  
+**Why:** Current stable; aiogram I18n integrates with Babel; supports Python 3.14.
+
+### ADR-009 — Test/quality tooling
+
+**Decision:** pytest 9.2.0, pytest-asyncio 1.5.0, httpx 0.28.1, Ruff 0.17.5; mypy 2.4.1 optional.  
+**Why:** Current stable, Python 3.14 compatible.  
+**Consequences:** Use `pytest-asyncio` strict mode; use an injectable clock. Do not add Hypothesis unless a concrete property-test need justifies the dependency.
+
+### ADR-010 — uv 0.13.9
+
+**Decision:** Pin uv 0.13.9 for local/CI dependency management and `uv.lock`.  
+**Why:** Current stable at verification.  
+**Consequences:** CI uses `uv sync --frozen`; no pip-only installs in production.
+
+### ADR-011 — Container image digests
+
+**Decision:** Pin production images by digest, not floating tags:
+
+| Image | Digest verified 19 Nov 2026 |
+|---|---|
+| `python:3.14.10-slim` | `sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f` |
+| `postgres:18.7` | `sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc` |
+| `redis:8.10.3` | `sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53` |
+
+**Why:** Reproducible builds; avoids silent tag drift.  
+**Consequences:** Re-verify digests in Phase 1; update deliberately with a test run.
+
+### ADR-012 — Long polling first, webhook later
+
+**Decision:** Start with long polling on one bot instance; move to webhook only when HTTPS/throughput needs justify it.  
+**Why:** Simpler local/dev and single-VPS operation; exactly one poller avoids lost updates.  
+**Consequences:** Never run multiple polling receivers for one token. If webhook replicas are added, deduplicate `update_id` and make handlers idempotent.
+
+### ADR-013 — BIGINT identity primary keys
+
+**Decision:** Use `BIGINT GENERATED ALWAYS AS IDENTITY` for internal entity IDs; use opaque random codes for bearer-style public links.  
+**Why:** Efficient joins/indexes; Telegram IDs are 64-bit; no sequential bearer secrets.  
+**Consequences:** Do not expose numeric IDs as cheque/referral bearer secrets. Referral codes are opaque.
+
+### ADR-014 — Escrow account per attempt
+
+**Decision:** Create one `attempt_escrow` wallet account per attempt, not one shared task-level pool.  
+**Why:** Makes reservation/settlement/release auditable and simple; avoids a second reservation subledger.  
+**Consequences:** Higher account count; acceptable for v1. Index by owner. Close zero-balance accounts, never delete.
+
+### ADR-015 — Materialized balance + immutable ledger + deferred trigger
+
+**Decision:** Keep `wallet_accounts.balance` for locking/fast checks, with immutable `ledger_entries` as truth; enforce transaction sum zero with a deferred constraint trigger; reconcile nightly.  
+**Why:** Row-level CHECK cannot enforce a cross-row sum; materialized balance simplifies locking.  
+**Consequences:** Every balance update must be paired with entries in one transaction. Reconciliation drift is an incident.
+
+### ADR-016 — Semantic message IDs
+
+**Decision:** Use stable semantic keys as gettext `msgid` (e.g. `menu.earn`), with English and Russian translations in catalogs.  
+**Why:** Changing copy does not break keys; language-neutral IDs; no hardcoded UI text.  
+**Consequences:** Translators need context comments; Babel extraction uses literal keys. See `docs/LOCALIZATION.md`.
+
+### ADR-017 — Locale cache in Redis, PostgreSQL truth
+
+**Decision:** Cache `users.locale` in Redis; on miss read PostgreSQL; manual change updates DB then cache.  
+**Why:** Avoid a DB read on every update; Redis loss is harmless.  
+**Consequences:** Redis is not the source of truth. Cache failure must not fail the user action.
+
+### ADR-018 — UTC display default
+
+**Decision:** Store UTC; display UTC by default and label it. A user-selected timezone is a later feature.  
+**Why:** Telegram does not provide a trustworthy timezone.  
+**Consequences:** Some users may see an unfamiliar timezone; document it. Revisit after launch.
+
+### ADR-019 — Screenshot retention 90 days
+
+**Decision:** Purge screenshot file IDs/captions 90 days after final decision, unless an open dispute/support ticket requires retention. Keep financial metadata.  
+**Why:** Balances privacy with dispute needs.  
+**Consequences:** Must be disclosed in the privacy policy; purge job and audit. Owner may change.
+
+### ADR-020 — Review escalation, no auto-approve
+
+**Decision:** 24-hour review target; reminder at 24h; escalate to moderator/admin; never auto-approve solely because time elapsed.  
+**Why:** Owner must not hold performer funds indefinitely, and time passing is not evidence.  
+**Consequences:** Moderator queue and SLA required. Admin may approve/reject/close with reason.
+
+### ADR-021 — Cheque expiry 30 days (global config in v1)
+
+**Decision:** Default 30 days; global configurable; creator cannot choose per cheque in v1.  
+**Why:** Safe default; avoids an extra wizard step; owner can expose choice later.  
+**Consequences:** UI must state expiry clearly. Owner may request per-cheque choice.
+
+### ADR-022 — Country list and cooldown
+
+**Decision:** Support all ISO 3166-1 alpha-2 codes; default country-change cooldown 30 days.  
+**Why:** Avoids an arbitrary incomplete list; cooldown reduces targeting abuse.  
+**Consequences:** Country is user-declared, not verified. Owner may restrict the list.
+
+### ADR-023 — Provisional levels
+
+**Decision:** Five levels at 0/10/50/200/1,000 completed tasks, display-only in v1; no financial benefits.  
+**Why:** Data-driven schema; avoids promising benefits before owner decides.  
+**Consequences:** Names/thresholds/benefits are owner-configurable; localized by message key.
+
+### ADR-024 — Equal referral rates by default
+
+**Decision:** Standard and Premium referral rates both 10%, stored separately; carry buckets per rate.  
+**Why:** Spec default; schema ready for different future rates.  
+**Consequences:** Do not silently change rates; snapshot `rate_bps` on rewards.
+
+### ADR-025 — Gross-cost pricing, no creator surcharge
+
+**Decision:** The entered per-completion amount is gross advertiser cost; performer gets gross minus fee. No additional creator surcharge in v1.  
+**Why:** Canonical baseline; simpler preview.  
+**Consequences:** If the owner wants a surcharge, it requires a new pricing model and UI.
+
+### ADR-026 — Retention limited to channel/group/reaction
+
+**Decision:** Offer retention for `subscribe_channel`, `subscribe_group`, and `reaction`; default off; 1–30 days.  
+**Why:** These are the types with a plausible re-check API. View/bot_action/Web App/boost retention is not reliably checkable.  
+**Consequences:** If a condition cannot be checked, declare manual or do not offer it.
+
+### ADR-027 — Stars refund is a reserved saga
+
+**Decision:** Automatic refund only after the refundable Points are reserved in `refund_escrow` and committed; the Telegram call happens outside the transaction. Confirm → compensate; definitive reject → release; unknown outcome → `reconciling` and `getStarTransactions`. Insufficient/partially spent balances go to `support_review`. Never create a negative user balance.  
+**Why:** Financial integrity, fraud resistance, and avoidance of a race between spending and an external refund.  
+**Consequences:** More states (`refund_pending`, `reconciling`), a reconciliation worker, and no blind retries; some refunds require manual support.
+
+### ADR-028 — Bot-first admin panel
+
+**Decision:** v1 admin control plane is a protected Telegram panel; architecture leaves room for a web admin later.  
+**Why:** Canonical baseline; faster to ship; fewer attack surfaces.  
+**Consequences:** Admin UX is constrained by Telegram; large tables/statistics may need a later web view.
+
+### ADR-029 — Our Projects directory is data-driven and empty
+
+**Decision:** Data-driven settings/links; no hardcoded partner bots; empty by default.  
+**Why:** Avoid code changes per link; owner controls content.
+
+### ADR-030 — No third-party bot-token input in ОП
+
+**Decision:** Do not implement a generic "paste your bot token" field until the owner defines protocol, scopes, authentication, revocation, and security model.  
+**Why:** A token field is a credential-theft and abuse risk with no defined integration.  
+**Consequences:** ОП uses only PR Point bot admin rights and `getChatMember` in v1.
+
+### ADR-031 — Outbox retention
+
+**Decision:** Purge `sent` after 90 days, `dead` after 180 days; never purge unsent financial notifications without an audit decision.  
+**Why:** Operational hygiene with auditability.
+
+### ADR-032 — Anonymization, not hard delete
+
+**Decision:** Anonymize users when privacy requires it; retain pseudonymous financial/audit records. Block anonymization until balances/active records/disputes are resolved.  
+**Why:** Accounting/fraud/legal retention; avoids broken FKs.  
+**Consequences:** Legal review required; exact fields to retain/hash must be approved.
+
+### ADR-033 — Default rate limits
+
+**Decision:** Use the limits in `docs/SECURITY.md` (callbacks 60/min, cheque claims 5/min + 20/hour, campaign creation 5/hour, etc.), configurable.  
+**Why:** Concrete starting point; prevents trivial abuse.  
+**Consequences:** Tune after launch metrics; Redis outage fails closed for sensitive actions.
+
+### ADR-034 — Web App freshness and replay
+
+**Decision:** `auth_date` max age 5 minutes; nonce single-use TTL 15 minutes; replay table keyed by nonce.  
+**Why:** Limits stolen/replayed `initData`.  
+**Consequences:** Clock skew must be handled; user may need to reopen the Mini App if stale.
+
+### ADR-035 — Explicit referral accounts; no negative treasury
+
+**Decision:** Replace `platform_treasury` with `platform_fee_revenue`, `marketing_budget`, `referral_payable`, `referral_expense`, and `platform_adjustment`. A referral is paid from `marketing_budget` when funded; otherwise it is accrued as a non-spendable `referral_payable` against `referral_expense`, and settled later with a separate balanced transaction. No account except audited clearing accounts may go negative.  
+**Why:** A generic negative treasury hides an unfunded obligation and effectively finances rewards from nothing. Explicit accounts make the liability, the funding decision, and the expense visible and reconcilable. The 10% referral policy is unchanged.  
+**Consequences:** Admin metrics and alerts for `marketing_budget` and `referral_payable`; funding is an explicit audited operation; referrals may be delayed but are never silently skipped.
+
+### ADR-036 — Fee policy snapshot includes rounding version
+
+**Decision:** Snapshot `fee_rate_bps`, performer share, waiver policy, and a `rounding_version` in `fee_policy_snapshot`; snapshot effective rate/waiver on each completion.  
+**Why:** Future changes must not rewrite history; audits can reproduce calculations.
+
+### ADR-037 — No generic idempotency table
+
+**Decision:** Use domain unique constraints plus `ledger_transactions.idempotency_key`; do not add a generic key-value idempotency table in v1.  
+**Why:** Each operation has a natural unique key; fewer moving parts.  
+**Consequences:** Every new financial operation must define its key and unique constraint.
+
+### ADR-038 — Update dedupe is best effort; domain idempotency is primary
+
+**Decision:** Use `processed_updates(source, update_id)` for short-term duplicate delivery only, purge after 30 days, and rely on domain idempotency for money.  
+**Why:** Telegram may reset `update_id` after a long gap; a crash between dedupe insert and business commit can lose work if dedupe is treated as authoritative.  
+**Consequences:** Handlers must be idempotent even if the update guard is bypassed. No ledger row, claim, settlement, or refund references `update_id`.
+
+### ADR-039 — Scheduler inside worker with advisory lock
+
+**Decision:** Run periodic scheduling inside `worker` in v1, guarded by a PostgreSQL advisory lock so only one scheduler is active.  
+**Why:** Simpler deployment; avoids a fourth process.  
+**Consequences:** If worker scales horizontally, the lock prevents duplicate schedules; jobs still idempotent.
+
+### ADR-040 — One manual task per campaign; auto campaigns many
+
+**Decision:** Enforce one manual task per campaign via partial unique index; auto campaigns may create one task per post.  
+**Why:** Matches the product model and prevents accidental duplicate manual tasks.
+
+### ADR-041 — Capacity derived from budget
+
+**Decision:** `max_completions = floor(budget_total / gross_cost_per_completion)`; budget increases recalculate capacity. Escrow is the hard limit.  
+**Why:** Avoids mismatched budget/capacity; remainder refunded.
+
+### ADR-042 — Accounts are closed, never deleted
+
+**Decision:** Set `wallet_accounts.status='closed'` only after zero balance and no pending entries; never delete accounts with ledger entries.  
+**Why:** Auditability and FK integrity.
+
+### ADR-043 — Audit retention at least 1 year
+
+**Decision:** Retain admin audit logs at least 1 year; longer for financial actions.  
+**Why:** Investigation and accountability.  
+**Consequences:** Privacy policy and storage planning.
+
+### ADR-044 — Least-privilege database roles
+
+**Decision:** Separate migration, app, and read-only analytics roles; app is not superuser.  
+**Why:** Limits blast radius and accidental DDL.
+
+### ADR-045 — Injectable clock
+
+**Decision:** All time-dependent business logic uses a `Clock` port; tests advance time.  
+**Why:** Deterministic timer/expiry/waiver tests without sleeps.
+
+### ADR-046 — No Hypothesis in the initial stack
+
+**Decision:** Use deterministic randomized tests with fixed seeds; add Hypothesis only if a concrete property-test need is approved.  
+**Why:** Keep the dependency surface small; property tests can be added later.
+
+### ADR-047 — API authentication
+
+**Decision:** Web App uses Telegram `initData`; integrations use scoped hashed keys plus timestamp/nonce/signature; admin API (future) uses a separate authenticated mechanism.  
+**Why:** Different trust models; no shared static token across surfaces.
+
+### ADR-048 — Country-change cooldown 30 days
+
+**Decision:** Default 30 days; configurable.  
+**Why:** Reduces targeting abuse.  
+**Consequences:** User copy must explain the cooldown; owner may change.
+
+### ADR-049 — Cheque code encryption
+
+**Decision:** Store keyed lookup hash + AES-GCM ciphertext; decrypt only for the creator's own cheque screen.  
+**Why:** Allows re-display of the link without storing plaintext; protects bearer codes.  
+**Consequences:** Key versioning/rotation; no logging.
+
+### ADR-050 — Fee floors to zero at small gross amounts
+
+**Decision:** Use `floor(G * fee_bps / 10000)`; at G<10 with 10% fee, fee is zero and performer receives full G.  
+**Why:** Canonical rule; guarantees positive payout.  
+**Consequences:** Platform may earn no fee on tiny tasks; document.
+
+### ADR-051 — Campaign `draining` before completion
+
+**Decision:** Add an explicit `draining` status. No new attempts are accepted, but outstanding attempts settle/release; `completed` is allowed only when no reservation remains.  
+**Why:** A campaign can hit its target while valid attempts are still running; marking it `completed` then would contradict the escrow and completion records.  
+**Consequences:** One extra status, a `draining_started_at` field, and a completion guard checked inside the transaction and by reconciliation. Automatic `draining → active` recovery is allowed only when the trigger was not a human pause/cancel.
+
+### ADR-052 — Reserve budget on explicit Start only
+
+**Decision:** Opening a task card reserves nothing. An explicit Start/Continue creates the attempt and reserves the gross cost in one transaction, with a campaign row lock and a fee-policy snapshot.  
+**Why:** Prevent accidental reservations, overselling the last slot, and retroactive price changes.  
+**Consequences:** Every verifier uses the same reserve/settle/release contract; viewing and starting are separate UX states.
+
+### ADR-053 — Operation rows for funding/refund keys
+
+**Decision:** `campaign_funding_operations`, `campaign_refund_operations`, `star_refund_operations`, and `admin_operations` hold server-generated UUIDs used in idempotency keys. Sequence numbers remain display-only.  
+**Why:** A retry must reuse its original key, while a genuinely new funding/refund must get a new one. A counter alone cannot distinguish the two, and a timestamp is not stable.  
+**Consequences:** One extra insert before confirmation; the key survives UI retries and worker restarts.
+
+### ADR-054 — Ledger validates transaction shape at commit
+
+**Decision:** `draft → posted`, deferred triggers on both `ledger_transactions` and `ledger_entries`, minimum two non-zero entries, zero sum, one currency, immutable posted rows.  
+**Why:** An entry-level trigger cannot detect a transaction with no entries; application checks can be bypassed.  
+**Consequences:** Posting code must insert entries before setting `posted`; negative tests are mandatory in Phase 2.
+
+### ADR-055 — Attempt/completion cardinality is 0..1
+
+**Decision:** `task_completions.attempt_id` is `NOT NULL UNIQUE`; an attempt may end without a completion. Reversal is a status plus a compensating transaction.  
+**Why:** Forcing a completion row for a failed/expired attempt would corrupt counts and audit.  
+**Consequences:** Reporting must count attempts and completions separately.
+
+### ADR-056 — Retention range 1–30 days in v1
+
+**Decision:** One canonical range (1–30 days) in the UI, domain validation, database check, diagrams, tests, and docs.  
+**Why:** Remove the previous 1–365 inconsistency; longer periods need an explicit policy decision about evidence, refunds, and abuse.  
+**Consequences:** A future increase requires an owner decision and a migration, not a silent UI change.
+
+### ADR-057 — Private invite links encrypted and masked
+
+**Decision:** Store AES-GCM ciphertext plus a keyed fingerprint; reveal only to the owner/admin with an audit; mask in UI; never log; provide replacement/revocation.  
+**Why:** Invite links are bearer secrets; a log or support export leak grants channel access.  
+**Consequences:** A dedicated key with rotation; an admin reveal action; an incident procedure for leaks.
+
+---
+
+## 2. Open owner decisions and safe defaults
+
+The canonical spec lists open items. These are not Phase 0 blockers. The agent proposes a safe default and records the consequence.
+
+### OD-01 — Final main-menu layout and copy
+
+**Safe default:** Use the eight action IDs in the spec, arranged in a 2-column ReplyKeyboard; labels exactly as the spec's RU/EN table.  
+**Consequence:** Usability may need tuning after screen-size testing.  
+**Owner action:** Approve final labels/layout before Phase 3.
+
+### OD-02 — Supported country list and change cooldown
+
+**Safe default:** All ISO 3166-1 alpha-2 countries; 30-day cooldown.  
+**Consequence:** Broad targeting; some countries may have no demand.  
+**Owner action:** Provide a restricted list/cooldown if desired.
+
+### OD-03 — Standard vs Premium referral rates
+
+**Safe default:** Both 10%, separate config and carry buckets.  
+**Consequence:** No Premium incentive difference initially.  
+**Owner action:** Set different rates later without schema change.
+
+### OD-04 — Level names, thresholds, benefits
+
+**Safe default:** starter/bronze/silver/gold/platinum at 0/10/50/200/1,000 completions; display-only.  
+**Consequence:** No financial/limit benefits until defined.  
+**Owner action:** Approve names/thresholds/benefits.
+
+### OD-05 — Cheque expiry and creator choice
+
+**Safe default:** 30 days, global config, no per-cheque choice in v1.  
+**Consequence:** Less flexibility.  
+**Owner action:** Approve or request per-cheque choice.
+
+### OD-06 — Retention periods/conditions per task type
+
+**Safe default:** Channel/group/reaction only; 1–30 days; default off.  
+**Consequence:** Limited retention product.  
+**Owner action:** Define supported conditions/durations.
+
+### OD-07 — Creator-facing surcharge
+
+**Safe default:** Gross cost only; no extra surcharge.  
+**Consequence:** Platform revenue is the 10% fee only.  
+**Owner action:** Approve or define a surcharge model.
+
+### OD-08 — (Numbering gap in canonical spec)
+
+The canonical list skips item 8. No action; recorded for traceability.
+
+### OD-09 — Third-party API-token field in ОП
+
+**Safe default:** Do not implement.  
+**Consequence:** No third-party bot integration in ОП v1.  
+**Owner action:** Define protocol/security model before implementation.
+
+### OD-10 — Admin web dashboard / public Web App
+
+**Safe default:** Bot-first; no web dashboard in v1.  
+**Consequence:** Admin UX constrained; public Web App only where task types need it.  
+**Owner action:** Approve later scope.
+
+### OD-11 — Screenshot retention
+
+**Safe default:** 90 days after final decision; purge file IDs/captions; retain financial metadata.  
+**Consequence:** Evidence unavailable after 90 days except audit metadata.  
+**Owner action:** Approve or set a different period.
+
+### OD-12 — Pending-review escalation behavior
+
+**Safe default:** 24h reminder; escalate to moderator; no auto-approve; admin decides.  
+**Consequence:** Requires moderator capacity.  
+**Owner action:** Approve SLA/escalation policy.
+
+### OD-13 — Our Projects / Useful Links directory
+
+**Safe default:** Empty, data-driven config; no hardcoded partners.  
+**Consequence:** Page may be empty at launch.  
+**Owner action:** Supply links/projects.
+
+### OD-14 — Stars package pricing
+
+**Safe default:** Admin-configurable packages; 1 Star = 10 Points; no bonus tiers initially.  
+**Consequence:** Simple pricing; owner can add bonuses later.  
+**Owner action:** Approve package list/prices.
+
+### OD-15 — Marketing budget funding policy
+
+**Safe default:** Referrals are paid from a funded `marketing_budget`; when it is short, they accrue in non-spendable `referral_payable` and are settled after an audited allocation. Alert on payable age/amount.  
+**Consequence:** Referrers may see "pending" rewards; the platform must define how much of each fee is allocated to marketing.  
+**Owner action:** Set the allocation percentage/process and the alert threshold.
+
+### OD-16 — Legal/privacy review
+
+**Safe default:** Publish Terms, Privacy Policy, retention/deletion rules, `/paysupport`, support route before launch.  
+**Consequence:** Legal review is a launch blocker.  
+**Owner action:** Provide/approve legal text and jurisdiction.
+
+### OD-17 — User timezone display
+
+**Safe default:** UTC with label.  
+**Consequence:** Users may prefer local time.  
+**Owner action:** Approve or add a timezone setting later.
+
+### OD-18 — Content moderation policy
+
+**Safe default:** Report reasons, manual review, pause on serious reports; no automated content classifier in v1.  
+**Consequence:** Manual moderation load.  
+**Owner action:** Approve rules/forbidden content list.
+
+### OD-19 — Backup retention
+
+**Safe default:** 14 daily, 8 weekly, 12 monthly; encrypted; tested restore before launch.  
+**Consequence:** Storage cost.  
+**Owner action:** Approve or adjust.
+
+### OD-20 — Refund policy details
+
+**Safe default:** Automatic Stars refund only with sufficient available Points; otherwise support review; unused waiver revoked; no negative balances.  
+**Consequence:** Some refunds require manual handling.  
+**Owner action:** Approve customer-facing policy.
+
+---
+
+## 3. Risks and mitigations
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| Python 3.14.10 is not the newest Python (3.15 exists) | Medium | Low | Approved baseline; bugfix updates until 2027-10, security fixes until 2030-10; revisit later |
+| aiogram 3.32.0 is very recent | Medium | Medium | Pin; smoke tests; fallback to previous 3.x if regression |
+| Redis client 7.4.1 older than server 8.10.3 | Low | Low | Tested FSM operations; basic commands; upgrade only with test |
+| SQLAlchemy 2.1.x is newer than 2.0 baseline | Medium | Medium | Pin; migration/transaction tests in Phase 2 |
+| FastAPI 0.165.0 adds OpenTelemetry dependency | Low | Low | Accept; no telemetry backend required in v1 |
+| Telegram reaction updates unavailable for some channels | Medium | Medium | Declare manual mode before funding |
+| `getUserChatBoosts` permissions vary | Medium | Medium | Manual fallback; capability check |
+| Channel post deletion not delivered | High | Medium | Periodic target validation; close/pause policy |
+| Screenshot fraud | High | Medium | Review, dedupe signals, rate limits, no overclaim |
+| Unfunded referral payables | Medium | Medium | Funded marketing budget; explicit payable; monitor/alert; ADR-035 |
+| Payment refunds after Points spent | Medium | Medium | Support review; no negative balance |
+| Redis loss during FSM flows | Medium | Low | Financial state in PostgreSQL; safe message |
+| DB outage | Low | High | Fail closed; backups; restore drill |
+| Bot token compromise | Low | High | Rotation, least privilege, monitoring |
+| Legal/privacy non-compliance | Medium | High | Legal review before launch |
+| Capacity unknown | Medium | Medium | Load test before launch; no promises |
+| Windows dev environment lacks uv/git | High | Low | Install in Phase 1; Docker present |
+| Docker image digest drift/platform differences | Low | Medium | Re-verify in Phase 1; pin by digest |
+| Missing translations at launch | Medium | Medium | CI completeness checks; RU/EN review |
+| Owner decisions unresolved | Medium | Medium | Safe defaults; do not block architecture |
+
+---
+
+## 4. Repository inspection record
+
+At Phase 0 start, the workspace contained:
+
+```text
+PR_Point_AI_Agent_Master_Prompt_v1.1_EN.md
+PR_Point_README_RU.md
+PR_Point_Technical_Specification_v1.1_EN.md
+```
+
+No `pyproject.toml`, `src/`, `tests/`, `alembic/`, `locales/`, `.git`, or application code was present. The implementation therefore starts from an empty code baseline. Existing documents were read and are not modified.
+
+Environment observed on 19 Nov 2026:
+
+- Windows, PowerShell.
+- Docker 29.9.3 available.
+- Python 3.15.0 installed system-wide (not the target runtime).
+- `uv` not installed.
+- `git` not on PATH.
+- No repository initialized.
+
+Phase 1 must install/use uv and Git, and run the app on Python 3.14.10 (Docker or uv-managed Python), not the system 3.15.
+
+---
+
+## 5. Decision review checklist
+
+- [x] Exact dependency versions verified by actual install/import/live tests.
+- [x] Telegram limitations reflected in architecture and UI copy rules.
+- [x] Financial invariants, marketing funding, and referral payable documented.
+- [x] Localization message-ID strategy documented.
+- [x] Open owner decisions have safe defaults and consequences.
+- [x] Risks have mitigations.
+- [x] Repository inspection recorded.
+- [ ] Owner approval of Phase 0.
