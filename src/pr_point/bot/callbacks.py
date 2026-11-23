@@ -6,6 +6,7 @@ looked up at render time and are never used as callback identifiers.
 
 from __future__ import annotations
 
+import re
 import time
 
 from aiogram.filters.callback_data import CallbackData
@@ -17,10 +18,20 @@ STALE_CALLBACK_SECONDS = 900
 _FUTURE_SKEW_SECONDS = 60
 
 SCREENS: frozenset[str] = frozenset(
-    {"account", "language", "menu", "earn", "earn_channel", "earn_group", "country"}
+    {
+        "account",
+        "language",
+        "menu",
+        "earn",
+        "earn_channel",
+        "earn_group",
+        "earn_view_post",
+        "country",
+    }
 )
-EARN_CATEGORIES: frozenset[str] = frozenset({"channel", "group"})
+EARN_CATEGORIES: frozenset[str] = frozenset({"channel", "group", "view_post"})
 TASK_ACTIONS: frozenset[str] = frozenset({"view", "start", "check", "hide", "report", "back"})
+_VIEW_TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 class NavCallback(CallbackData, prefix="nav"):
@@ -67,6 +78,14 @@ class CountrySelectCallback(CallbackData, prefix="cs"):
 
 
 class ReportSkipCallback(CallbackData, prefix="rs"):
+    owner: int
+    issued: int
+
+
+class ViewConfirmCallback(CallbackData, prefix="vc"):
+    attempt_id: int
+    token: str
+    page: int
     owner: int
     issued: int
 
@@ -177,6 +196,25 @@ def report_skip_callback(telegram_id: int, *, issued: int | None = None) -> Repo
     )
 
 
+def view_confirm_callback(
+    attempt_id: int,
+    token: str,
+    telegram_id: int,
+    *,
+    page: int = 1,
+    issued: int | None = None,
+) -> ViewConfirmCallback:
+    if attempt_id <= 0 or not _VIEW_TOKEN_RE.match(token):
+        raise ValueError("invalid view confirmation callback")
+    return ViewConfirmCallback(
+        attempt_id=attempt_id,
+        token=token,
+        page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
 def _fresh(issued: int, now: int) -> bool:
     age = now - issued
     return -_FUTURE_SKEW_SECONDS <= age <= STALE_CALLBACK_SECONDS
@@ -246,3 +284,14 @@ def is_valid_report_skip(
     callback: ReportSkipCallback, actor_telegram_id: int, now: int | None = None
 ) -> bool:
     return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+
+
+def is_valid_view_confirm(
+    callback: ViewConfirmCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return (
+        callback.attempt_id > 0
+        and callback.page >= 1
+        and bool(_VIEW_TOKEN_RE.match(callback.token))
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )

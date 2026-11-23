@@ -84,15 +84,19 @@ def test_rate_limits_are_configurable() -> None:
         _env_file=None,
         rate_limit_start_per_minute=3,
         rate_limit_verify_per_minute=4,
+        rate_limit_confirm_per_minute=8,
         rate_limit_report_per_hour=5,
         rate_limit_hide_per_minute=6,
         rate_limit_callback_per_minute=7,
+        view_post_confirm_delay_seconds=12,
     )
     assert custom.rate_limit_start_per_minute == 3
     assert custom.rate_limit_verify_per_minute == 4
+    assert custom.rate_limit_confirm_per_minute == 8
     assert custom.rate_limit_report_per_hour == 5
     assert custom.rate_limit_hide_per_minute == 6
     assert custom.rate_limit_callback_per_minute == 7
+    assert custom.view_post_confirm_delay_seconds == 12
 
 
 @requires_redis
@@ -108,6 +112,23 @@ async def test_real_redis_enforces_window() -> None:
         assert first.allowed and second.allowed
         assert not third.allowed
         assert third.retry_after == 30
+    finally:
+        keys = [key async for key in client.client.scan_iter(match=f"pr_point:rl:{scope}:*")]
+        if keys:
+            await client.client.delete(*keys)
+        await client.close()
+
+
+@requires_redis
+async def test_real_redis_enforces_confirm_scope() -> None:
+    settings = Settings(_env_file=None, redis_url=REDIS_URL)
+    client = RedisClient(settings)
+    scope = f"confirm-test:{uuid.uuid4().hex}"
+    try:
+        limiter = RateLimiter(client.client)
+        assert (await limiter.check(scope=scope, subject=5, limit=1, window_seconds=30)).allowed
+        blocked = await limiter.check(scope=scope, subject=5, limit=1, window_seconds=30)
+        assert not blocked.allowed and not blocked.unavailable
     finally:
         keys = [key async for key in client.client.scan_iter(match=f"pr_point:rl:{scope}:*")]
         if keys:

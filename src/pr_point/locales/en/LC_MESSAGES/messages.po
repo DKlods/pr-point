@@ -147,7 +147,7 @@ msgid "earn.title"
 msgstr "💰 Earn"
 
 msgid "earn.home.summary"
-msgstr "Available tasks: channels — {channel}, groups — {group}."
+msgstr "Available tasks: channels — {channel}, groups — {group}, posts — {view_post}."
 
 msgid "earn.home.country_missing"
 msgstr "No country selected. Choose one to see matching tasks."
@@ -160,6 +160,9 @@ msgstr "📣 Channels ({count})"
 
 msgid "earn.button.groups"
 msgstr "👥 Groups ({count})"
+
+msgid "earn.button.view_posts"
+msgstr "🖼 View posts ({count})"
 
 msgid "earn.button.country"
 msgstr "🌍 Country"
@@ -185,6 +188,9 @@ msgstr "Check subscription"
 msgid "earn.button.check.group"
 msgstr "Check membership"
 
+msgid "earn.button.confirm_view"
+msgstr "I Viewed It"
+
 msgid "earn.button.hide"
 msgstr "Hide"
 
@@ -197,11 +203,17 @@ msgstr "Channel"
 msgid "earn.category.group"
 msgstr "Group"
 
+msgid "earn.category.view_post"
+msgstr "Post view"
+
 msgid "earn.list.title.channel"
 msgstr "📣 Channel tasks"
 
 msgid "earn.list.title.group"
 msgstr "👥 Group tasks"
+
+msgid "earn.list.title.view_post"
+msgstr "🖼 View-post tasks"
 
 msgid "earn.list.page"
 msgstr "Page {page} of {pages} · tasks: {total}"
@@ -211,6 +223,9 @@ msgstr "No matching channel tasks yet."
 
 msgid "earn.list.empty.group"
 msgstr "No matching group tasks yet."
+
+msgid "earn.list.empty.view_post"
+msgstr "No matching view-post tasks yet."
 
 msgid "earn.list.item"
 msgstr "{number}. {title} — {reward} Points"
@@ -236,8 +251,35 @@ msgstr "Verification: channel subscription is confirmed by Telegram."
 msgid "earn.card.verification.group"
 msgstr "Verification: group membership is confirmed by Telegram."
 
+msgid "earn.card.verification.view_post"
+msgstr "Verification: timed confirmation after a minimum delay. This is not proof that you read the post."
+
 msgid "earn.card.retention"
 msgstr "Keep the subscription: {days} days."
+
+msgid "earn.card.retention.view_post"
+msgstr "Advertiser-requested retention: {days} days. Retention is shown for information only and is not enforced by the bot."
+
+msgid "earn.card.post_link"
+msgstr "Post: {url}"
+
+msgid "earn.card.view.delay"
+msgstr "Minimum wait after starting: {seconds} seconds."
+
+msgid "earn.card.view.disclaimer"
+msgstr "Telegram does not provide a reading receipt. The reward is paid for a timed confirmation, not for verified reading."
+
+msgid "earn.card.view.remaining"
+msgstr "You can confirm in about {seconds} seconds."
+
+msgid "earn.card.view.ready"
+msgstr "The confirmation delay has passed. Press “I Viewed It”."
+
+msgid "earn.card.active_attempt.view_post"
+msgstr "This view task is already started. Finish it with “I Viewed It” before the attempt expires."
+
+msgid "earn.card.start_hint.view_post"
+msgstr "Press “Start task” to open the post and start the confirmation timer."
 
 msgid "earn.card.no_retention"
 msgstr "No retention period is required."
@@ -262,6 +304,9 @@ msgstr "Press “Start task” only when you are ready to do it now."
 
 msgid "earn.start.created"
 msgstr "Task started. You have {minutes} minutes to complete it."
+
+msgid "earn.start.created_view"
+msgstr "Task started. Open the post, wait at least {seconds} seconds, then press “I Viewed It”. Attempt expires in {minutes} minutes."
 
 msgid "earn.start.already_active"
 msgstr "This task is already started. Complete it and press check."
@@ -296,6 +341,12 @@ msgstr "No subscription to “{target}” found. Subscribe and check again."
 msgid "earn.verify.not_member.group"
 msgstr "No membership in “{target}” found. Join and check again."
 
+msgid "earn.view.not_ready"
+msgstr "Please wait {seconds} more seconds before confirming. The attempt is preserved."
+
+msgid "earn.view.use_confirm_button"
+msgstr "Use the “I Viewed It” button to finish this task."
+
 msgid "earn.error.task_not_found"
 msgstr "Task not found."
 
@@ -325,6 +376,18 @@ msgstr "Attempt not found."
 
 msgid "earn.error.attempt_not_active"
 msgstr "This attempt is already closed."
+
+msgid "earn.error.attempt_not_owned"
+msgstr "This attempt belongs to another user."
+
+msgid "earn.error.hide_blocked_active"
+msgstr "This task has an active attempt. Finish it or wait for it to expire before hiding the task."
+
+msgid "earn.error.view_not_ready"
+msgstr "It is too early to confirm this task."
+
+msgid "earn.error.view_invalid_token"
+msgstr "This confirmation button is invalid. Open the task again."
 
 msgid "earn.error.unavailable"
 msgstr "This action is temporarily unavailable. Please try again later."

@@ -112,18 +112,19 @@ def test_public_urls_only_and_invite_links_are_hidden() -> None:
 
 
 def test_earn_screens_are_localized_and_show_real_counts() -> None:
-    ru = render_earn_home("ru", 3, 2, "RU")
-    en = render_earn_home("en", 3, 2, "RU")
-    assert "каналы — 3, группы — 2" in ru
-    assert "channels — 3, groups — 2" in en
+    ru = render_earn_home("ru", 3, 2, "RU", 4)
+    en = render_earn_home("en", 3, 2, "RU", 4)
+    assert "каналы — 3, группы — 2, посты — 4" in ru
+    assert "channels — 3, groups — 2, posts — 4" in en
     assert "Россия" in ru and "Russia" in en
     assert "не выбрана" in render_earn_home("ru", 0, 0, None)
     assert "No country selected" in render_earn_home("en", 0, 0, None)
 
-    markup = earn_home_keyboard("en", 7001, 3, 2)
+    markup = earn_home_keyboard("en", 7001, 3, 2, 4)
     labels = [button.text for row in markup.inline_keyboard for button in row]
     assert "📣 Channels (3)" in labels
     assert "👥 Groups (2)" in labels
+    assert "🖼 View posts (4)" in labels
 
 
 def test_page_rendering_uses_pages_not_total_and_category_empty_states() -> None:

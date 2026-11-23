@@ -11,6 +11,7 @@ from pr_point.bot.callbacks import (
     ReportReasonCallback,
     ReportSkipCallback,
     TaskActionCallback,
+    ViewConfirmCallback,
 )
 
 
@@ -25,6 +26,7 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     earn_router.my_chat_member.register(earn.handle_my_chat_member)
     earn_router.callback_query.register(earn.handle_earn_page, EarnPageCallback.filter())
     earn_router.callback_query.register(earn.handle_task_action, TaskActionCallback.filter())
+    earn_router.callback_query.register(earn.handle_view_confirm, ViewConfirmCallback.filter())
     earn_router.callback_query.register(earn.handle_country_select, CountrySelectCallback.filter())
     earn_router.callback_query.register(earn.handle_report_reason, ReportReasonCallback.filter())
     earn_router.callback_query.register(earn.handle_report_skip, ReportSkipCallback.filter())

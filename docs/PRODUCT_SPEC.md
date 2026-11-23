@@ -208,8 +208,10 @@ Requirement IDs are used by `docs/TEST_PLAN.md`.
 **View post**
 
 - Create a persistent attempt with `started_at`, `confirm_after`, `expires_at`, nonce, and reservation.
-- Default delay is 10 seconds, configurable.
-- Never use `asyncio.sleep()` in a handler as the timer.
+- Default delay is 10 seconds, configurable per deployment and optionally pinned per task.
+- Never use `asyncio.sleep()` in a handler as the timer; server time in PostgreSQL is authoritative.
+- Confirmation requires a fresh, owner-bound callback, the attempt nonce, an active reservation, and `now() >= confirm_after`.
+- An early press preserves the attempt and shows the remaining time; expiry releases the reservation exactly once.
 - Advertiser UI says "timed confirmation", never "verified view".
 
 **Reaction**
@@ -245,6 +247,8 @@ Requirement IDs are used by `docs/TEST_PLAN.md`.
 - Re-check via API where supported; otherwise declare manual verification.
 - On failure, release the reserve to the campaign (or owner if the campaign is closed). Never create a negative user balance or claw back spent Points.
 
+Phase 5 does not implement the multi-day retention hold. A `view_post` card may display an advertiser-requested retention period, but it is labelled as information only and is not enforced; settlement proceeds after the timed confirmation.
+
 ### 5.3 Phase 4 delivered behaviour (subscription tasks)
 
 Phase 4 implements `subscribe_channel` and `subscribe_group` end to end; every other task type remains unavailable and is not shown as a fake catalogue item.
@@ -262,6 +266,23 @@ Phase 4 implements `subscribe_channel` and `subscribe_group` end to end; every o
 - **Hide/report** — Hide is idempotent and changes no money/state. Report stores a localized reason with an optional bounded comment, is linked to task/reporter, rejects rapid duplicates, and confirms submission. No full moderation dashboard is added.
 - **Rate limits** — Redis fixed windows guard Start, Check/verification, report, hide, and callback traffic. Values are environment-configurable. PostgreSQL remains authoritative and Redis loss fails closed for these entry points.
 - **Private targets** — invite links are secrets. Phase 4 neither generates invite links nor exposes their full URLs in buttons or logs.
+
+### 5.4 Phase 5 delivered behaviour (timed view posts)
+
+Phase 5 implements `view_post` end to end for public Telegram posts; every other later task type remains unavailable and is never shown as a fake catalogue item.
+
+- **Catalogue** — Earn gains a separate **View posts** entry with a real eligible count, stable newest-first pagination, and a category-specific empty state. Channels and Groups are unchanged. Only tasks whose campaign target is a public `t.me/<username>/<message_id>` post, with `TIMED_CONFIRMATION` on both campaign and task, can appear. Malformed, invite, `/c/`, fragment-bearing, credential-bearing, non-Telegram, or non-timed targets are excluded and rejected by Start.
+- **Card** — title, public post link, instructions, net performer reward, verification description, minimum delay, retention information, Premium/country targeting, status, and the type-specific action. The card explicitly states that Telegram has no reading receipt and that this is a timed confirmation, not verified reading. Opening a card never reserves funds.
+- **Explicit Start** — validates task/campaign status, capacity, campaign escrow, owner, prior completion, active attempt, Premium, declared country, publication target, public post URL, and timed-confirmation mode; then creates the attempt and the gross reservation in one transaction. A repeated or concurrent Start returns the existing attempt without a second reserve.
+- **Server-side timer** — the attempt persists `started_at`, `confirm_after = started_at + delay`, `expires_at`, a unique nonce, and the delay snapshot in `verifier_payload`. The default delay is 10 seconds (`view_post_confirm_delay_seconds`); a task may pin a different non-zero delay. No handler sleeps and no client timestamp is trusted.
+- **Confirmation** — the dedicated `I Viewed It` callback carries a short nonce-derived token, owner, issue time, and page. The service validates callback freshness/ownership, attempt ownership, nonce, active status, expiry, reservation, task type, and the server-side `confirm_after` gate. Settlement re-checks the same gate defensively and runs through the Phase 4 atomic settlement path, including waiver-at-settlement, the 10% referral reward, idempotency keys, and balanced integer ledger entries.
+- **Early press** — returns the remaining whole seconds, preserves the attempt and reservation, and never credits or closes anything.
+- **Expiry** — `I Viewed It`, Check, and the existing worker route expiry through the shared exactly-once release path. Repeated or reprocessed expiry is harmless; an expired confirmation returns a localized expired result.
+- **Hide** — blocked while an active attempt exists (`hide_blocked_active`) so a funded reservation cannot be stranded. Hiding after the attempt closes remains idempotent and moves no money.
+- **Next** — no silent auto-start exists. A user must open a card and press Start explicitly.
+- **Rate limits** — Start and confirmation use configurable Redis fixed windows and fail closed, like the other Earn entry points.
+- **Retention** — advertiser-requested retention is displayed honestly as information and is **not** enforced or held in Phase 5. No multi-day hold, no false claim of verification.
+- **Secrets** — only public post URLs are rendered; invite links, `/c/` links, nonces, and tokens are never logged or exposed as page content.
 
 ---
 

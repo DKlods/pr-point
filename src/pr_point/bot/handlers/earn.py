@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from datetime import UTC, datetime
 
@@ -23,17 +24,20 @@ from pr_point.application.verification import (
     VerificationStatus,
     verifier_for,
 )
+from pr_point.application.view_post import ViewNotReadyError, ViewPostService
 from pr_point.bot.callbacks import (
     CountrySelectCallback,
     EarnPageCallback,
     ReportReasonCallback,
     ReportSkipCallback,
     TaskActionCallback,
+    ViewConfirmCallback,
     is_valid_country,
     is_valid_earn_page,
     is_valid_report_reason,
     is_valid_report_skip,
     is_valid_task_action,
+    is_valid_view_confirm,
 )
 from pr_point.bot.handlers.common import reject_callback
 from pr_point.bot.menu import build_main_menu
@@ -135,13 +139,19 @@ def _error_text(exc: EarnError | SettlementError, locale: str) -> str:
 
 
 async def _load_home(
-    session_factory: async_sessionmaker[AsyncSession], user_id: int
-) -> tuple[int, int, str | None]:
+    session_factory: async_sessionmaker[AsyncSession],
+    user_id: int,
+    settings: Settings | None = None,
+) -> tuple[int, int, int, str | None]:
+    config = _settings(settings)
     async with session_factory() as session:
-        counts = await EarnService(session).counts(user_id)
+        counts = await EarnService(
+            session,
+            view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
+        ).counts(user_id)
         user = await session.get(User, user_id)
         country = user.country_code if user is not None else None
-    return counts.channel, counts.group, country
+    return counts.channel, counts.group, counts.view_post, country
 
 
 async def send_earn_home(
@@ -149,11 +159,12 @@ async def send_earn_home(
     user,
     session_factory: async_sessionmaker[AsyncSession],
     locale: str,
+    settings: Settings | None = None,
 ) -> None:
-    channel, group, country = await _load_home(session_factory, user.id)
+    channel, group, view_post, country = await _load_home(session_factory, user.id, settings)
     await message.answer(
-        render_earn_home(locale, channel, group, country),
-        reply_markup=earn_home_keyboard(locale, user.telegram_id, channel, group),
+        render_earn_home(locale, channel, group, country, view_post),
+        reply_markup=earn_home_keyboard(locale, user.telegram_id, channel, group, view_post),
     )
 
 
@@ -162,13 +173,22 @@ async def edit_earn_home(
     user,
     session_factory: async_sessionmaker[AsyncSession],
     locale: str,
+    settings: Settings | None = None,
 ) -> None:
-    channel, group, country = await _load_home(session_factory, user.id)
+    channel, group, view_post, country = await _load_home(session_factory, user.id, settings)
     if callback.message is None:
         return
     await callback.message.edit_text(
-        render_earn_home(locale, channel, group, country),
-        reply_markup=earn_home_keyboard(locale, callback.from_user.id, channel, group),
+        render_earn_home(locale, channel, group, country, view_post),
+        reply_markup=earn_home_keyboard(locale, callback.from_user.id, channel, group, view_post),
+    )
+
+
+def _earn_service(session: AsyncSession, settings: Settings | None = None) -> EarnService:
+    config = _settings(settings)
+    return EarnService(
+        session,
+        view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
     )
 
 
@@ -179,9 +199,10 @@ async def _render_page(
     locale: str,
     category: str,
     page: int,
+    settings: Settings | None = None,
 ) -> None:
     async with session_factory() as session:
-        result = await EarnService(session).list_page(user.id, category, page=page)
+        result = await _earn_service(session, settings).list_page(user.id, category, page=page)
     if callback.message is None:
         return
     await callback.message.edit_text(
@@ -197,9 +218,10 @@ async def _show_card(
     locale: str,
     task_id: int,
     page: int,
+    settings: Settings | None = None,
 ) -> None:
     async with session_factory() as session:
-        card = await EarnService(session).get_card(user.id, task_id)
+        card = await _earn_service(session, settings).get_card(user.id, task_id)
     if callback.message is None:
         return
     await callback.message.edit_text(
@@ -287,6 +309,7 @@ async def handle_earn_page(
         locale,
         callback_data.category,
         callback_data.page,
+        config,
     )
     await callback.answer()
 
@@ -312,13 +335,11 @@ async def _start_attempt(
         locale=locale,
     ):
         return
-    client = _gateway(gateway, bot)
-    if client is None:
-        await callback.answer(translate("earn.verify.temporary", locale=locale), show_alert=True)
-        return
     async with session_factory() as session:
         try:
-            context = await EarnService(session).preflight(user.id, callback_data.task_id)
+            context = await _earn_service(session, settings).preflight(
+                user.id, callback_data.task_id
+            )
         except AlreadyActiveError:
             await _show_card(
                 callback,
@@ -327,6 +348,7 @@ async def _start_attempt(
                 locale,
                 callback_data.task_id,
                 callback_data.page,
+                settings,
             )
             await callback.answer(
                 translate("earn.start.already_active", locale=locale), show_alert=True
@@ -336,57 +358,76 @@ async def _start_attempt(
             await callback.answer(_error_text(exc, locale), show_alert=True)
             return
 
-    verifier = verifier_for(context.task_type, client)
-    _, target_outcome = await verifier.resolve_target(context.chat_id, context.category)
-    if target_outcome.temporary:
-        await callback.answer(_temporary_text(target_outcome, locale), show_alert=True)
-        return
-    if not target_outcome.passed:
-        if target_outcome.access_problem:
-            await _answer_access_problem(callback, session_factory, context, target_outcome, locale)
-        else:
+    preflight_member_status = None
+    if context.category != "view_post":
+        client = _gateway(gateway, bot)
+        if client is None:
+            await callback.answer(
+                translate("earn.verify.temporary", locale=locale), show_alert=True
+            )
+            return
+        if context.chat_id is None:
             await callback.answer(
                 translate("earn.error.unavailable", locale=locale), show_alert=True
             )
-        return
-    access = await verifier.verify_bot_access(context.chat_id)
-    if access.temporary:
-        await callback.answer(_temporary_text(access, locale), show_alert=True)
-        return
-    if not access.passed:
-        if access.access_problem:
-            await _answer_access_problem(callback, session_factory, context, access, locale)
-        else:
+            return
+        verifier = verifier_for(context.task_type, client)
+        _, target_outcome = await verifier.resolve_target(context.chat_id, context.category)
+        if target_outcome.temporary:
+            await callback.answer(_temporary_text(target_outcome, locale), show_alert=True)
+            return
+        if not target_outcome.passed:
+            if target_outcome.access_problem:
+                await _answer_access_problem(
+                    callback, session_factory, context, target_outcome, locale
+                )
+            else:
+                await callback.answer(
+                    translate("earn.error.unavailable", locale=locale), show_alert=True
+                )
+            return
+        access = await verifier.verify_bot_access(context.chat_id)
+        if access.temporary:
+            await callback.answer(_temporary_text(access, locale), show_alert=True)
+            return
+        if not access.passed:
+            if access.access_problem:
+                await _answer_access_problem(callback, session_factory, context, access, locale)
+            else:
+                await callback.answer(
+                    translate("earn.error.unavailable", locale=locale), show_alert=True
+                )
+            return
+        membership = await verifier.verify_membership(context.chat_id, user.telegram_id)
+        if membership.passed:
+            await callback.answer(
+                translate("earn.error.already_subscribed", locale=locale), show_alert=True
+            )
+            return
+        if membership.access_problem:
+            await _answer_access_problem(callback, session_factory, context, membership, locale)
+            return
+        if membership.temporary:
+            await callback.answer(_temporary_text(membership, locale), show_alert=True)
+            return
+        if membership.status in {
+            VerificationStatus.INVALID_REQUEST,
+            VerificationStatus.PERMANENT_FAILURE,
+        }:
             await callback.answer(
                 translate("earn.error.unavailable", locale=locale), show_alert=True
             )
-        return
-    membership = await verifier.verify_membership(context.chat_id, user.telegram_id)
-    if membership.passed:
-        await callback.answer(
-            translate("earn.error.already_subscribed", locale=locale), show_alert=True
-        )
-        return
-    if membership.access_problem:
-        await _answer_access_problem(callback, session_factory, context, membership, locale)
-        return
-    if membership.temporary:
-        await callback.answer(_temporary_text(membership, locale), show_alert=True)
-        return
-    if membership.status in {
-        VerificationStatus.INVALID_REQUEST,
-        VerificationStatus.PERMANENT_FAILURE,
-    }:
-        await callback.answer(translate("earn.error.unavailable", locale=locale), show_alert=True)
-        return
+            return
+        preflight_member_status = membership.member_status
 
     try:
         async with UnitOfWork(session_factory) as uow:
-            result = await EarnService(uow.session).create_attempt(
+            result = await _earn_service(uow.session, settings).create_attempt(
                 user.id,
                 callback_data.task_id,
                 ttl_minutes=settings.task_attempt_ttl_minutes,
-                preflight_member_status=membership.member_status,
+                preflight_member_status=preflight_member_status,
+                view_delay_seconds=context.view_delay_seconds,
             )
     except EarnError as exc:
         await callback.answer(_error_text(exc, locale), show_alert=True)
@@ -398,9 +439,17 @@ async def _start_attempt(
         locale,
         callback_data.task_id,
         callback_data.page,
+        settings,
     )
     if result.already_active:
         text = translate("earn.start.already_active", locale=locale)
+    elif context.category == "view_post":
+        text = translate(
+            "earn.start.created_view",
+            locale=locale,
+            seconds=max(0, context.view_delay_seconds or 0),
+            minutes=settings.task_attempt_ttl_minutes,
+        )
     else:
         text = translate(
             "earn.start.created",
@@ -433,7 +482,7 @@ async def _check_attempt(
         return
     async with session_factory() as session:
         try:
-            context = await EarnService(session).load_attempt_context(
+            context = await _earn_service(session, settings).load_attempt_context(
                 user.id, callback_data.task_id
             )
         except EarnError as exc:
@@ -460,9 +509,30 @@ async def _check_attempt(
             locale,
             callback_data.task_id,
             callback_data.page,
+            settings,
         )
         return
 
+    if context.category == "view_post":
+        # The dedicated confirmation button is the only way to finish a
+        # view-post attempt. The check action never settles it implicitly.
+        await callback.answer(
+            translate("earn.view.use_confirm_button", locale=locale), show_alert=True
+        )
+        await _show_card(
+            callback,
+            user,
+            session_factory,
+            locale,
+            callback_data.task_id,
+            callback_data.page,
+            settings,
+        )
+        return
+
+    if context.chat_id is None:
+        await callback.answer(translate("earn.error.unavailable", locale=locale), show_alert=True)
+        return
     client = _gateway(gateway, bot)
     if client is None:
         await callback.answer(translate("earn.verify.temporary", locale=locale), show_alert=True)
@@ -521,6 +591,7 @@ async def _check_attempt(
             locale,
             callback_data.task_id,
             callback_data.page,
+            settings,
         )
         return
 
@@ -555,6 +626,7 @@ async def _check_attempt(
             locale,
             callback_data.task_id,
             callback_data.page,
+            settings,
         )
         return
 
@@ -567,6 +639,88 @@ async def _check_attempt(
             target=context.title,
         )
     await callback.answer(text, show_alert=True)
+
+
+async def handle_view_confirm(
+    callback: CallbackQuery,
+    callback_data: ViewConfirmCallback,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+    rate_limiter=None,
+    settings: Settings | None = None,
+) -> None:
+    """Finish a timed view-post attempt exactly once."""
+    if (
+        user is None
+        or session_factory is None
+        or callback.message is None
+        or not is_valid_view_confirm(callback_data, callback.from_user.id)
+    ):
+        await reject_callback(callback, locale)
+        return
+    config = _settings(settings)
+    if not await _guard_callback(
+        callback,
+        rate_limiter,
+        scope="confirm",
+        subject=callback.from_user.id,
+        limit=config.rate_limit_confirm_per_minute,
+        window=60,
+        locale=locale,
+    ):
+        return
+
+    task_id: int | None = None
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            result = await ViewPostService(uow.session).confirm(
+                user_id=user.id,
+                attempt_id=callback_data.attempt_id,
+                token=callback_data.token,
+            )
+    except ViewNotReadyError as exc:
+        task_id = exc.task_id
+        await callback.answer(
+            translate(
+                "earn.view.not_ready",
+                locale=locale,
+                seconds=exc.remaining_seconds,
+            ),
+            show_alert=True,
+        )
+    except (EarnError, SettlementError) as exc:
+        await callback.answer(_error_text(exc, locale), show_alert=True)
+    else:
+        task_id = result.task_id
+        settlement = result.settlement
+        if settlement.duplicate:
+            text = translate("earn.verify.already_settled", locale=locale)
+        elif settlement.expired:
+            text = translate("earn.verify.expired", locale=locale)
+        elif settlement.released:
+            text = translate("earn.verify.invalid", locale=locale)
+        else:
+            text = translate(
+                "earn.verify.success",
+                locale=locale,
+                reward=settlement.reward_points,
+            )
+        await callback.answer(text, show_alert=True)
+
+    if task_id is not None:
+        # The alert above already explained the result; a vanished task only
+        # prevents the card refresh.
+        with contextlib.suppress(EarnError):
+            await _show_card(
+                callback,
+                user,
+                session_factory,
+                locale,
+                task_id,
+                callback_data.page,
+                config,
+            )
 
 
 async def handle_task_action(
@@ -609,6 +763,7 @@ async def handle_task_action(
             locale,
             callback_data.task_id,
             callback_data.page,
+            config,
         )
         await callback.answer()
     elif action == "start":
@@ -660,6 +815,7 @@ async def handle_task_action(
             locale,
             callback_data.category,
             callback_data.page,
+            config,
         )
     elif action == "report":
         await callback.message.edit_text(
@@ -681,6 +837,7 @@ async def handle_task_action(
             locale,
             callback_data.category,
             callback_data.page,
+            config,
         )
         await callback.answer()
 

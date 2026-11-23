@@ -15,6 +15,7 @@ from pr_point.domain.enums import (
     CampaignStatus,
     LedgerOperationType,
     TaskStatus,
+    TaskType,
     WaiverStatus,
     WalletAccountType,
     WalletOwnerType,
@@ -121,6 +122,16 @@ class SettlementService:
             attempt.closed_at = attempt.closed_at or current
             await self.session.flush()
             return self._outcome(existing, duplicate=True)
+
+        # Timed-confirmation tasks share this settlement path. The server-side
+        # gate is enforced here as well as in the view-post service so no other
+        # caller can settle before ``confirm_after``.
+        if (
+            task.task_type is TaskType.VIEW_POST
+            and attempt.confirm_after is not None
+            and attempt.confirm_after > current
+        ):
+            raise SettlementError("view_not_ready")
 
         if (
             task.status in UNAVAILABLE_TASK_STATUSES

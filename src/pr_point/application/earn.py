@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -20,11 +22,13 @@ from pr_point.domain.enums import (
     TaskStatus,
     TaskType,
     UserStatus,
+    VerifierMode,
     WalletAccountStatus,
     WalletAccountType,
     WalletOwnerType,
 )
 from pr_point.domain.ledger import EntrySpec, attempt_reserve_key
+from pr_point.domain.policies import DEFAULT_VIEW_CONFIRM_DELAY_SECONDS
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.campaign import Campaign, CampaignCountry, Task
 from pr_point.infrastructure.db.models.identity import User
@@ -45,13 +49,24 @@ ACTIVE_ATTEMPT_STATUSES = (
 CATEGORY_TASK_TYPES = {
     "channel": TaskType.SUBSCRIBE_CHANNEL,
     "group": TaskType.SUBSCRIBE_GROUP,
+    "view_post": TaskType.VIEW_POST,
 }
 CATEGORY_TARGET_TYPES = {
     "channel": CampaignTargetType.CHANNEL,
     "group": CampaignTargetType.GROUP,
+    "view_post": CampaignTargetType.POST,
 }
 REPORT_REASONS = ("spam", "misleading", "prohibited", "broken_target", "other")
 EARN_PAGE_SIZE = 5
+
+# Public Telegram post links only. Private invite and /c/ links are secrets and
+# are never rendered, logged, or used as view-post targets.
+_POST_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
+_POST_PATH_RE = re.compile(r"^/([A-Za-z0-9_]{4,})/([1-9][0-9]*)/?$")
+_POST_URL_SQL_PATTERN = (
+    r"^https?://(?:www\.)?(?:t\.me|telegram\.me)/[A-Za-z0-9_]{4,}/[1-9][0-9]*/?"
+    r"(?:\?[A-Za-z0-9_=&%.-]*)?$"
+)
 
 # Small, explicit selector. Country matching uses only this stored field; the
 # product never infers location from Telegram or IP data.
@@ -122,6 +137,19 @@ class AttemptNotActiveError(EarnError):
     code = "attempt_not_active"
 
 
+class AttemptNotOwnedError(EarnError):
+    code = "attempt_not_owned"
+
+
+class HideBlockedError(EarnError):
+    code = "hide_blocked_active"
+
+    def __init__(self, attempt_id: int, expires_at: datetime) -> None:
+        super().__init__(f"attempt {attempt_id} is still active")
+        self.attempt_id = attempt_id
+        self.expires_at = expires_at
+
+
 class AlreadyActiveError(EarnError):
     code = "already_active"
 
@@ -149,6 +177,10 @@ class EarnTaskCard:
     campaign_status: str
     existing_attempt_id: int | None
     can_start: bool
+    view_delay_seconds: int | None = None
+    confirm_after: datetime | None = None
+    attempt_token: str | None = None
+    attempt_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +208,7 @@ class EarnPage:
 class EarnCounts:
     channel: int
     group: int
+    view_post: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,11 +217,13 @@ class StartContext:
     campaign_id: int
     task_type: str
     category: str
-    chat_id: int
+    chat_id: int | None
     title: str
     target_url: str | None
     gross_points: int
     fee_rate_bps: int
+    target_message_id: int | None = None
+    view_delay_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,11 +241,13 @@ class AttemptContext:
     campaign_id: int
     task_type: str
     category: str
-    chat_id: int
+    chat_id: int | None
     title: str
     target_url: str | None
     expires_at: datetime
     status: str
+    confirm_after: datetime | None = None
+    view_delay_seconds: int | None = None
 
 
 def safe_target_url(value: str | None) -> str | None:
@@ -237,11 +274,60 @@ def safe_target_url(value: str | None) -> str | None:
     return value
 
 
+def safe_post_url(value: str | None) -> str | None:
+    """Return a public Telegram post URL, or ``None`` for anything else.
+
+    Accepted form: ``https://t.me/<public_username>/<message_id>`` (optionally
+    with a harmless query such as ``?single``). Invite links, ``/c/`` links,
+    fragments, and non-Telegram hosts are rejected so they cannot leak.
+    """
+    if not value or any(char.isspace() for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in {"http", "https"} or host not in _POST_HOSTS:
+        return None
+    if parts.username or parts.password or parts.fragment:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port not in (None, 80, 443):
+        return None
+    if "invite" in (parts.query or "").lower():
+        return None
+    match = _POST_PATH_RE.match(parts.path)
+    if match is None:
+        return None
+    return value
+
+
+def post_message_id(value: str | None) -> int | None:
+    """Extract the numeric message ID from a validated public post URL."""
+    safe = safe_post_url(value)
+    if safe is None:
+        return None
+    match = _POST_PATH_RE.match(urlsplit(safe).path)
+    return int(match.group(2)) if match is not None else None
+
+
+def view_attempt_token(nonce: uuid.UUID | str) -> str:
+    """Short, non-secret token binding a confirmation button to an attempt."""
+    raw = nonce.hex if isinstance(nonce, uuid.UUID) else str(nonce).replace("-", "")
+    return raw[:12]
+
+
 def category_for(task_type: TaskType) -> str:
     if task_type is TaskType.SUBSCRIBE_CHANNEL:
         return "channel"
     if task_type is TaskType.SUBSCRIBE_GROUP:
         return "group"
+    if task_type is TaskType.VIEW_POST:
+        return "view_post"
     raise TaskNotAvailableError(f"unsupported task type: {task_type}")
 
 
@@ -257,15 +343,32 @@ def reward_for(gross: int, fee_rate_bps: int) -> int:
 
 
 class EarnService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        view_confirm_delay_seconds: int = DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+    ) -> None:
         self.session = session
         self.ledger = WalletLedgerService(session)
+        self.view_confirm_delay_seconds = view_confirm_delay_seconds
 
     async def _get_user(self, user_id: int) -> User:
         user = await self.session.get(User, user_id)
         if user is None:
             raise UserNotEligibleError("user does not exist")
         return user
+
+    def _view_delay_seconds(self, task: Task) -> int:
+        """Resolve a view-post delay without scattering defaults.
+
+        A task may pin its own delay in ``verifier_config``. Otherwise the
+        deployment setting configured on the service applies.
+        """
+        configured = (task.verifier_config or {}).get("confirm_delay_seconds")
+        if configured is None:
+            return self.view_confirm_delay_seconds
+        return max(0, int(configured))
 
     def _eligible_conditions(self, user: User, category: str) -> list[object]:
         task_type = CATEGORY_TASK_TYPES[category]
@@ -306,7 +409,7 @@ class EarnService:
             if user.country_code
             else false()
         )
-        return [
+        conditions = [
             Task.task_type == task_type,
             Task.status == TaskStatus.ACTIVE,
             Campaign.target_type == target_type,
@@ -315,10 +418,24 @@ class EarnService:
             true() if user.is_premium else Campaign.premium_only.is_(False),
             Campaign.expires_at.is_(None) | (Campaign.expires_at > now),
             Task.completed_count + active_attempt_count < Task.max_completions,
-            func.coalesce(Task.target_chat_id, Campaign.target_chat_id).is_not(None),
             escrow_balance >= Campaign.gross_cost_per_completion,
             or_(~has_countries, country_matches),
         ]
+        if category == "view_post":
+            # A timed-confirmation target must be a public post link. Malformed
+            # or private targets are not shown as functional tasks.
+            conditions.extend(
+                [
+                    func.lower(Campaign.target_url).op("~")(_POST_URL_SQL_PATTERN),
+                    Campaign.verification_mode == VerifierMode.TIMED_CONFIRMATION,
+                    Task.verifier_mode == VerifierMode.TIMED_CONFIRMATION,
+                ]
+            )
+        else:
+            conditions.append(
+                func.coalesce(Task.target_chat_id, Campaign.target_chat_id).is_not(None)
+            )
+        return conditions
 
     async def _base_query(self, user: User, category: str):
         conditions = self._eligible_conditions(user, category)
@@ -421,7 +538,12 @@ class EarnService:
     async def counts(self, user_id: int) -> EarnCounts:
         channel = await self.list_page(user_id, "channel", page=1, page_size=1)
         group = await self.list_page(user_id, "group", page=1, page_size=1)
-        return EarnCounts(channel=channel.total, group=group.total)
+        view_post = await self.list_page(user_id, "view_post", page=1, page_size=1)
+        return EarnCounts(
+            channel=channel.total,
+            group=group.total,
+            view_post=view_post.total,
+        )
 
     def _card(
         self,
@@ -432,11 +554,30 @@ class EarnService:
     ) -> EarnTaskCard:
         category = category_for(task.task_type)
         reward = reward_for(campaign.gross_cost_per_completion, campaign.fee_rate_bps)
+        is_view_post = category == "view_post"
+        target_url = (
+            safe_post_url(campaign.target_url)
+            if is_view_post
+            else safe_target_url(campaign.target_url)
+        )
+        target_ready = not is_view_post or (
+            target_url is not None
+            and campaign.verification_mode is VerifierMode.TIMED_CONFIRMATION
+            and task.verifier_mode is VerifierMode.TIMED_CONFIRMATION
+        )
         can_start = (
             task.status is TaskStatus.ACTIVE
             and campaign.status is CampaignStatus.ACTIVE
             and attempt is None
+            and target_ready
         )
+        view_delay = None
+        if is_view_post:
+            view_delay = self._view_delay_seconds(task)
+            if attempt is not None:
+                snapshot = (attempt.verifier_payload or {}).get("required_delay_seconds")
+                if snapshot is not None:
+                    view_delay = int(snapshot)
         return EarnTaskCard(
             task_id=task.id,
             campaign_id=campaign.id,
@@ -449,11 +590,15 @@ class EarnService:
             retention_days=task.retention_days or campaign.retention_days,
             premium_only=campaign.premium_only,
             countries=tuple(countries),
-            target_url=safe_target_url(campaign.target_url),
+            target_url=target_url,
             task_status=task.status.value,
             campaign_status=campaign.status.value,
             existing_attempt_id=attempt.id if attempt is not None else None,
             can_start=can_start,
+            view_delay_seconds=view_delay,
+            confirm_after=attempt.confirm_after if attempt is not None else None,
+            attempt_token=view_attempt_token(attempt.nonce) if attempt is not None else None,
+            attempt_expires_at=attempt.expires_at if attempt is not None else None,
         )
 
     async def get_card(self, user_id: int, task_id: int) -> EarnTaskCard:
@@ -468,7 +613,11 @@ class EarnService:
         if row is None:
             raise TaskNotFoundError()
         task, campaign = row
-        if task.task_type not in {TaskType.SUBSCRIBE_CHANNEL, TaskType.SUBSCRIBE_GROUP}:
+        if task.task_type not in {
+            TaskType.SUBSCRIBE_CHANNEL,
+            TaskType.SUBSCRIBE_GROUP,
+            TaskType.VIEW_POST,
+        }:
             raise TaskNotAvailableError()
         attempt = await self.load_active_attempt(user.id, task.id)
         countries = list(
@@ -491,7 +640,7 @@ class EarnService:
         now: datetime,
         *,
         check_capacity: bool,
-    ) -> int:
+    ) -> int | None:
         if user.status is not UserStatus.ACTIVE:
             raise UserNotEligibleError("user cannot start new attempts")
         if task.status is not TaskStatus.ACTIVE or campaign.status is not CampaignStatus.ACTIVE:
@@ -539,10 +688,22 @@ class EarnService:
         if country_codes and user.country_code not in country_codes:
             raise UserNotEligibleError("country does not match")
         chat_id = campaign.target_chat_id or task.target_chat_id
-        if chat_id is None:
-            raise TaskNotAvailableError("target chat is missing")
         if campaign.target_type is not CATEGORY_TARGET_TYPES[category]:
             raise TaskNotAvailableError("target type mismatch")
+        if category == "view_post":
+            if safe_post_url(campaign.target_url) is None:
+                raise TaskNotAvailableError("post url is invalid")
+            if campaign.verification_mode is not VerifierMode.TIMED_CONFIRMATION:
+                raise TaskNotAvailableError("post task is not timed confirmation")
+            if task.verifier_mode is not VerifierMode.TIMED_CONFIRMATION:
+                raise TaskNotAvailableError("post task is not timed confirmation")
+            expected = post_message_id(campaign.target_url)
+            declared = campaign.target_message_id or task.target_message_id
+            if declared is not None and expected is not None and declared != expected:
+                raise TaskNotAvailableError("post url and message id disagree")
+            return chat_id
+        if chat_id is None:
+            raise TaskNotAvailableError("target chat is missing")
         return chat_id
 
     async def preflight(self, user_id: int, task_id: int) -> StartContext:
@@ -566,6 +727,9 @@ class EarnService:
         chat_id = await self._validate_common(
             user, task, campaign, category, now, check_capacity=True
         )
+        message_id = campaign.target_message_id or task.target_message_id
+        if category == "view_post" and message_id is None:
+            message_id = post_message_id(campaign.target_url)
         return StartContext(
             task_id=task.id,
             campaign_id=campaign.id,
@@ -573,9 +737,17 @@ class EarnService:
             category=category,
             chat_id=chat_id,
             title=_target_label(task, campaign),
-            target_url=safe_target_url(campaign.target_url),
+            target_url=(
+                safe_post_url(campaign.target_url)
+                if category == "view_post"
+                else safe_target_url(campaign.target_url)
+            ),
             gross_points=campaign.gross_cost_per_completion,
             fee_rate_bps=campaign.fee_rate_bps,
+            target_message_id=message_id,
+            view_delay_seconds=(
+                self._view_delay_seconds(task) if category == "view_post" else None
+            ),
         )
 
     async def _has_completion(self, user_id: int, task_id: int) -> bool:
@@ -623,20 +795,31 @@ class EarnService:
         attempt, task, campaign = row
         if attempt.status not in ACTIVE_ATTEMPT_STATUSES:
             raise AttemptNotActiveError(f"attempt is {attempt.status.value}")
+        category = category_for(task.task_type)
         chat_id = campaign.target_chat_id or task.target_chat_id
-        if chat_id is None:
+        if chat_id is None and category != "view_post":
             raise TaskNotAvailableError("target chat is missing")
+        view_delay = None
+        if category == "view_post":
+            snapshot = (attempt.verifier_payload or {}).get("required_delay_seconds")
+            view_delay = int(snapshot) if snapshot is not None else None
         return AttemptContext(
             attempt_id=attempt.id,
             task_id=task.id,
             campaign_id=campaign.id,
             task_type=task.task_type.value,
-            category=category_for(task.task_type),
+            category=category,
             chat_id=chat_id,
             title=_target_label(task, campaign),
-            target_url=safe_target_url(campaign.target_url),
+            target_url=(
+                safe_post_url(campaign.target_url)
+                if category == "view_post"
+                else safe_target_url(campaign.target_url)
+            ),
             expires_at=attempt.expires_at,
             status=attempt.status.value,
+            confirm_after=attempt.confirm_after,
+            view_delay_seconds=view_delay,
         )
 
     async def _create_attempt_escrow(self) -> WalletAccount:
@@ -665,9 +848,15 @@ class EarnService:
         *,
         ttl_minutes: int = 60,
         preflight_member_status: str | None = None,
+        view_delay_seconds: int | None = None,
         now: datetime | None = None,
     ) -> StartResult:
-        """Create the attempt and reserve gross budget in one transaction."""
+        """Create the attempt and reserve gross budget in one transaction.
+
+        For ``view_post`` the confirmation gate is persisted as
+        ``confirm_after``; it is calculated on the server from the attempt
+        start time, never from a client timestamp.
+        """
         current = now or datetime.now(UTC)
         user = await self._get_user(user_id)
         row = (
@@ -693,6 +882,30 @@ class EarnService:
         chat_id = await self._validate_common(
             user, task, campaign, category, current, check_capacity=True
         )
+        confirm_after = None
+        payload: dict[str, object] = {
+            "verifier": task.task_type.value,
+            "target_chat_id": chat_id,
+            "preflight_member_status": preflight_member_status,
+        }
+        if category == "view_post":
+            delay = (
+                self._view_delay_seconds(task) if view_delay_seconds is None else view_delay_seconds
+            )
+            if delay < 0:
+                raise TaskNotAvailableError("view confirmation delay is invalid")
+            confirm_after = current + timedelta(seconds=delay)
+            payload.update(
+                {
+                    "method": "timed_confirmation",
+                    "required_delay_seconds": delay,
+                    "target_message_id": (
+                        campaign.target_message_id
+                        or task.target_message_id
+                        or post_message_id(campaign.target_url)
+                    ),
+                }
+            )
 
         escrow = await self._create_attempt_escrow()
         attempt = TaskAttempt(
@@ -709,12 +922,9 @@ class EarnService:
             },
             escrow_account_id=escrow.id,
             started_at=current,
+            confirm_after=confirm_after,
             expires_at=current + timedelta(minutes=ttl_minutes),
-            verifier_payload={
-                "verifier": task.task_type.value,
-                "target_chat_id": chat_id,
-                "preflight_member_status": preflight_member_status,
-            },
+            verifier_payload=payload,
         )
         self.session.add(attempt)
         await self.session.flush()
@@ -763,6 +973,21 @@ class EarnService:
         ).scalar_one_or_none()
         if task_exists is None:
             raise TaskNotFoundError()
+        active = (
+            await self.session.execute(
+                select(TaskAttempt.id, TaskAttempt.expires_at)
+                .where(
+                    TaskAttempt.task_id == task_id,
+                    TaskAttempt.user_id == user_id,
+                    TaskAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+                )
+                .limit(1)
+            )
+        ).one_or_none()
+        if active is not None:
+            # Hiding the only route to an active attempt would strand a funded
+            # reservation; the user may hide it after the attempt closes.
+            raise HideBlockedError(int(active[0]), active[1])
         result = await self.session.execute(
             pg_insert(UserHiddenTask)
             .values(user_id=user_id, task_id=task_id, hidden_at=datetime.now(UTC))

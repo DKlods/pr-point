@@ -192,7 +192,11 @@ Each verifier must cover success, failure, permission error, duplicate, expiry, 
 - Duplicate confirm -> idempotent.
 - No `asyncio.sleep` in handler (code review/static check).
 - UI says timed confirmation, not verified reading.
-- Retention variant holds settlement.
+- Card view never reserves; a repeated/concurrent Start reserves once.
+- Malformed, invite, `/c/`, credential-bearing, non-Telegram, and non-timed-confirmation targets are excluded and rejected.
+- Stale, foreign, or tampered confirmation callbacks are rejected.
+- Hide while an active attempt exists is refused.
+- View-post retention is displayed but not held or enforced in Phase 5.
 
 ### 5.4 `reaction`
 
@@ -529,3 +533,45 @@ Mocked Telegram responses are **not** counted as live verification.
 13. Hide a task and confirm it disappears without money/status changes; submit a report and confirm one linked row and a confirmation message.
 14. Switch RU/EN during an active attempt and confirm the attempt still settles with unchanged amounts.
 15. Exercise report/hide/Start/callback spam and confirm configured Redis rate limits respond with a retry message.
+
+---
+
+## 16. Phase 5 executed test record and staging checklist
+
+### 16.1 Executed on 23 November 2026
+
+Environment: Windows/PowerShell; Python 3.15 working venv; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The approved Docker runtime remains Python 3.14.10; the host venv is a test workaround, not a deployment change.
+
+| Layer | Tests | Result |
+|---|---|---|
+| Unit — public post URL/token/timer state/callback freshness | `tests/test_view_post.py` | passed |
+| Unit — RU/EN Earn home/card and locale parity | `tests/test_earn_ui.py`, locale catalog checks | passed |
+| Mocked-Telegram handler flow (Start, early confirm, settle, duplicate, hide guard, rate limit) | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — listing/counts, start + reservation, repeated Start | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — early confirmation preserves attempt, settlement exactly once | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — defensive `confirm_after` guard in shared settlement | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — expiry via confirmation and via the existing worker, repeated expiry harmless | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — concurrent confirmations settle exactly once | `tests/test_view_post.py` | passed |
+| Real Redis — fixed-window enforcement, including a confirmation scope | `tests/test_rate_limit.py` | passed |
+| Full suite | `pytest -q` | **223 passed** |
+| Ruff | `ruff check src tests` | passed |
+| Alembic | `alembic check` | no new upgrade operations |
+| Live Telegram | real bot token + controlled public channel post | **not executed — no credentials/test chat available** |
+
+Mocked Telegram responses are **not** counted as live verification.
+
+### 16.2 Manual staging checklist for view posts (not executed)
+
+1. Create a controlled test bot and a public test channel with at least one post; ensure the post link has the public `t.me/<username>/<id>` form.
+2. Seed one funded active `view_post` campaign with timed confirmation and a non-zero delay; never seed production data.
+3. Start the worker with a real `BOT_TOKEN` and open Earn. Confirm a separate View posts count and empty/non-empty state in RU and EN.
+4. Open a view-post card. Confirm it shows the public post link, minimum delay, reward, instructions, retention information, targeting, and the honest timed-confirmation disclaimer; confirm no attempt or reservation exists yet.
+5. Press Start and confirm exactly one attempt with `confirm_after = started_at + delay` and one gross reservation. Press Start again and confirm no second attempt/reservation.
+6. Press `I Viewed It` immediately; confirm the remaining-time alert and that the attempt/reservation still exist.
+7. Wait until the delay passes, press `I Viewed It`, and confirm one completion, the exact integer split, and the fee/referral entries.
+8. Press the same button again or reuse the old message; confirm a duplicate result with no second completion or ledger transaction.
+9. Let another attempt expire; confirm the worker releases it exactly once and that a later confirmation reports the localized expired result.
+10. Try to hide a task with an active attempt; confirm the refusal. After settlement/expiry, hide it and confirm no money or task status changes.
+11. Attempt malformed/invite/`/c/`/credential-bearing/non-Telegram targets; confirm they never appear and Start rejects them.
+12. Switch RU/EN during an active attempt; confirm the attempt still settles once with unchanged amounts.
+13. Exercise Start/confirm rapidly; confirm the configured Redis limits fail closed with a retry message.

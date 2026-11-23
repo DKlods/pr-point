@@ -430,6 +430,24 @@
 **Why:** Invite links are secrets; leaking one grants chat access. Generating links inside task delivery would also create an unbounded, unrevocable credential flow before the owner/admin controls exist.  
 **Consequences:** A private target without a public username shows no Open button in this phase and is effectively not usable as an Earn target until a later approved private-link flow exists.
 
+### ADR-071 — `view_post` is a persisted timed confirmation, not a reading receipt
+
+**Decision:** Store `confirm_after` on the attempt and treat `started_at` + server time as the only timer source. The dedicated confirmation callback carries a short nonce-derived token, owner, issue time, and page; the service validates freshness, ownership, nonce, active status, expiry, reservation, and `now() >= confirm_after`. Settlement re-checks the gate and reuses the Phase 4 exactly-once settlement path. No handler sleeps and no client timestamp is trusted. An early press preserves the attempt and shows the remaining whole seconds; expiry uses the existing exactly-once release path.
+**Why:** Telegram has no trustworthy read signal. A persisted server timer plus explicit confirmation is honest, restart-safe, and cannot be gamed by a client clock or a duplicated callback. Reusing settlement avoids a second money system.
+**Consequences:** The user-facing and advertiser-facing copy must always say "timed confirmation", never "verified view". Callback payloads add a `vc` prefix and remain under Telegram's 64-byte limit. The attempt stays in `started`; there is no client-driven `waiting` transition.
+
+### ADR-072 — View-post retention is displayed but not enforced in Phase 5
+
+**Decision:** Show an advertiser-requested retention period on a `view_post` card, explicitly labelled as information only, and settle after the timed confirmation. Do not create `retention_until`, do not hold the reservation, and do not claim that the bot checks retention.
+**Why:** Retention re-checking is not reliable for views, and implementing an unverified hold would either strand funds or make a false promise. The technical specification requires honest disclosure of unsupported conditions.
+**Consequences:** The multi-day retention hold remains a later capability for task types with a verifiable re-check. Cards must not imply enforcement.
+
+### ADR-073 — Hide is blocked while an active attempt exists
+
+**Decision:** `hide_task` refuses to hide a task for a user who has an active attempt and raises `hide_blocked_active`. After the attempt settles, fails, or expires, hide remains idempotent and changes no money.
+**Why:** The task card is the only route to the confirmation action. Hiding it during a funded attempt would strand the reservation and leave the user without a visible way to finish or observe expiry.
+**Consequences:** A user cannot dismiss a task mid-attempt; the localized message explains the active attempt. The existing list already keeps active attempts visible, so this guard is consistent with that rule.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

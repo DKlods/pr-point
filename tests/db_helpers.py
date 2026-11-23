@@ -233,15 +233,27 @@ async def make_campaign_task(
     premium_only: bool = False,
     retention_days: int | None = None,
     title: str | None = "Test channel",
-    target_url: str | None = "https://t.me/test_channel",
+    target_url: str | None = None,
+    message_id: int = 123,
+    verifier_config: dict[str, object] | None = None,
     fund: bool = True,
 ) -> tuple[Campaign, Task]:
     """Create a funded active campaign and its single manual task."""
+    is_view_post = task_type is TaskType.VIEW_POST
+    if target_url is None:
+        target_url = (
+            f"https://t.me/test_channel/{message_id}"
+            if is_view_post
+            else "https://t.me/test_channel"
+        )
     target_type = (
         CampaignTargetType.GROUP
         if task_type is TaskType.SUBSCRIBE_GROUP
+        else CampaignTargetType.POST
+        if is_view_post
         else CampaignTargetType.CHANNEL
     )
+    verification_mode = VerifierMode.TIMED_CONFIRMATION if is_view_post else VerifierMode.AUTOMATIC
     budget = gross * max_completions
     campaign = Campaign(
         owner_id=owner.id,
@@ -249,8 +261,9 @@ async def make_campaign_task(
         task_type=task_type,
         target_type=target_type,
         target_chat_id=chat_id,
+        target_message_id=message_id if is_view_post else None,
         target_url=target_url,
-        verification_mode=VerifierMode.AUTOMATIC,
+        verification_mode=verification_mode,
         budget_total=budget,
         gross_cost_per_completion=gross,
         max_completions=max_completions,
@@ -272,7 +285,9 @@ async def make_campaign_task(
         source_kind=TaskSourceKind.MANUAL,
         task_type=task_type,
         target_chat_id=chat_id,
-        verifier_mode=VerifierMode.AUTOMATIC,
+        target_message_id=message_id if is_view_post else None,
+        verifier_mode=verification_mode,
+        verifier_config=dict(verifier_config or {}),
         instructions="Follow the target.",
         content_locale="ru",
         max_completions=max_completions,

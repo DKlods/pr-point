@@ -147,7 +147,7 @@ msgid "earn.title"
 msgstr "💰 Заработать"
 
 msgid "earn.home.summary"
-msgstr "Доступно заданий: каналы — {channel}, группы — {group}."
+msgstr "Доступно заданий: каналы — {channel}, группы — {group}, посты — {view_post}."
 
 msgid "earn.home.country_missing"
 msgstr "Страна не выбрана. Укажите её, чтобы видеть подходящие задания."
@@ -160,6 +160,9 @@ msgstr "📣 Каналы ({count})"
 
 msgid "earn.button.groups"
 msgstr "👥 Группы ({count})"
+
+msgid "earn.button.view_posts"
+msgstr "🖼 Просмотры постов ({count})"
 
 msgid "earn.button.country"
 msgstr "🌍 Страна"
@@ -185,6 +188,9 @@ msgstr "Проверить подписку"
 msgid "earn.button.check.group"
 msgstr "Проверить участие"
 
+msgid "earn.button.confirm_view"
+msgstr "Я просмотрел(а)"
+
 msgid "earn.button.hide"
 msgstr "Скрыть"
 
@@ -197,11 +203,17 @@ msgstr "Канал"
 msgid "earn.category.group"
 msgstr "Группа"
 
+msgid "earn.category.view_post"
+msgstr "Просмотр поста"
+
 msgid "earn.list.title.channel"
 msgstr "📣 Задания по каналам"
 
 msgid "earn.list.title.group"
 msgstr "👥 Задания по группам"
+
+msgid "earn.list.title.view_post"
+msgstr "🖼 Задания на просмотр постов"
 
 msgid "earn.list.page"
 msgstr "Страница {page} из {pages} · заданий: {total}"
@@ -211,6 +223,9 @@ msgstr "Подходящих заданий по каналам пока нет.
 
 msgid "earn.list.empty.group"
 msgstr "Подходящих заданий по группам пока нет."
+
+msgid "earn.list.empty.view_post"
+msgstr "Подходящих заданий на просмотр постов пока нет."
 
 msgid "earn.list.item"
 msgstr "{number}. {title} — {reward} баллов"
@@ -236,8 +251,35 @@ msgstr "Проверка: подписка на канал подтвержда�
 msgid "earn.card.verification.group"
 msgstr "Проверка: участие в группе подтверждается Telegram."
 
+msgid "earn.card.verification.view_post"
+msgstr "Проверка: подтверждение по таймеру после минимальной задержки. Это не подтверждение фактического прочтения."
+
 msgid "earn.card.retention"
 msgstr "Сохранить подписку: {days} дн."
+
+msgid "earn.card.retention.view_post"
+msgstr "Заявленный рекламодателем срок удержания: {days} дн. Срок показан для сведения и не проверяется ботом."
+
+msgid "earn.card.post_link"
+msgstr "Пост: {url}"
+
+msgid "earn.card.view.delay"
+msgstr "Минимальная задержка после начала: {seconds} с."
+
+msgid "earn.card.view.disclaimer"
+msgstr "Telegram не подтверждает прочтение. Награда начисляется за подтверждение по таймеру, а не за проверенное прочтение."
+
+msgid "earn.card.view.remaining"
+msgstr "Подтвердить можно примерно через {seconds} с."
+
+msgid "earn.card.view.ready"
+msgstr "Задержка прошла. Нажмите «Я просмотрел(а)»."
+
+msgid "earn.card.active_attempt.view_post"
+msgstr "Задание на просмотр уже начато. Завершите его кнопкой «Я просмотрел(а)» до истечения попытки."
+
+msgid "earn.card.start_hint.view_post"
+msgstr "Нажмите «Начать задание», чтобы открыть пост и запустить таймер подтверждения."
 
 msgid "earn.card.no_retention"
 msgstr "Сохранять подписку не требуется."
@@ -262,6 +304,9 @@ msgstr "Нажмите «Начать задание» только когда �
 
 msgid "earn.start.created"
 msgstr "Задание начато. На выполнение отведено {minutes} мин."
+
+msgid "earn.start.created_view"
+msgstr "Задание начато. Откройте пост, подождите не менее {seconds} с и нажмите «Я просмотрел(а)». Попытка истечёт через {minutes} мин."
 
 msgid "earn.start.already_active"
 msgstr "Это задание уже начато. Завершите его и нажмите проверку."
@@ -296,6 +341,12 @@ msgstr "Подписка на «{target}» не найдена. Подпишит
 msgid "earn.verify.not_member.group"
 msgstr "Участие в «{target}» не найдено. Вступите и проверьте снова."
 
+msgid "earn.view.not_ready"
+msgstr "Подождите ещё {seconds} с перед подтверждением. Попытка сохранена."
+
+msgid "earn.view.use_confirm_button"
+msgstr "Для завершения задания используйте кнопку «Я просмотрел(а)»."
+
 msgid "earn.error.task_not_found"
 msgstr "Задание не найдено."
 
@@ -325,6 +376,18 @@ msgstr "Попытка не найдена."
 
 msgid "earn.error.attempt_not_active"
 msgstr "Попытка уже завершена."
+
+msgid "earn.error.attempt_not_owned"
+msgstr "Эта попытка принадлежит другому пользователю."
+
+msgid "earn.error.hide_blocked_active"
+msgstr "У задания есть активная попытка. Завершите её или дождитесь истечения, прежде чем скрывать задание."
+
+msgid "earn.error.view_not_ready"
+msgstr "Подтверждать ещё рано."
+
+msgid "earn.error.view_invalid_token"
+msgstr "Кнопка подтверждения недействительна. Откройте задание заново."
 
 msgid "earn.error.unavailable"
 msgstr "Действие временно недоступно. Попробуйте позже."

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from datetime import UTC, datetime
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from pr_point.application.earn import (
@@ -20,6 +23,7 @@ from pr_point.bot.callbacks import (
     report_reason_callback,
     report_skip_callback,
     task_action_callback,
+    view_confirm_callback,
 )
 from pr_point.core.i18n import translate
 from pr_point.core.locales import SUPPORTED_LOCALES
@@ -171,10 +175,22 @@ def _status_label(status: str, locale: str) -> str:
     return status if text == key else text
 
 
-def render_earn_home(locale: str, channel: int, group: int, country: str | None) -> str:
+def render_earn_home(
+    locale: str,
+    channel: int,
+    group: int,
+    country: str | None,
+    view_post: int = 0,
+) -> str:
     lines = [
         translate("earn.title", locale=locale),
-        translate("earn.home.summary", locale=locale, channel=channel, group=group),
+        translate(
+            "earn.home.summary",
+            locale=locale,
+            channel=channel,
+            group=group,
+            view_post=view_post,
+        ),
     ]
     if country is None:
         lines.append(translate("earn.home.country_missing", locale=locale))
@@ -190,7 +206,11 @@ def render_earn_home(locale: str, channel: int, group: int, country: str | None)
 
 
 def earn_home_keyboard(
-    locale: str, telegram_id: int, channel: int, group: int
+    locale: str,
+    telegram_id: int,
+    channel: int,
+    group: int,
+    view_post: int = 0,
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -203,6 +223,12 @@ def earn_home_keyboard(
                     text=translate("earn.button.groups", locale=locale, count=group),
                     callback_data=earn_page_callback("group", 1, telegram_id).pack(),
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.view_posts", locale=locale, count=view_post),
+                    callback_data=earn_page_callback("view_post", 1, telegram_id).pack(),
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -305,16 +331,17 @@ def earn_page_keyboard(page: EarnPage, locale: str, telegram_id: int) -> InlineK
 
 
 def render_task_card(card: EarnTaskCard, locale: str) -> str:
+    is_view_post = card.category == "view_post"
     countries = (
         ", ".join(country_name(code, locale) for code in card.countries)
         if card.countries
         else translate("earn.card.targeting.all", locale=locale)
     )
-    retention = (
-        translate("earn.card.retention", locale=locale, days=card.retention_days)
-        if card.retention_days
-        else translate("earn.card.no_retention", locale=locale)
-    )
+    if card.retention_days:
+        retention_key = "earn.card.retention.view_post" if is_view_post else "earn.card.retention"
+        retention = translate(retention_key, locale=locale, days=card.retention_days)
+    else:
+        retention = translate("earn.card.no_retention", locale=locale)
     lines = [
         translate("earn.card.title", locale=locale, title=card.title),
         translate(
@@ -335,12 +362,36 @@ def render_task_card(card: EarnTaskCard, locale: str) -> str:
             "earn.card.status", locale=locale, status=_status_label(card.task_status, locale)
         ),
     ]
+    if is_view_post:
+        if card.target_url is not None:
+            lines.append(translate("earn.card.post_link", locale=locale, url=card.target_url))
+        if card.view_delay_seconds is not None:
+            lines.append(
+                translate(
+                    "earn.card.view.delay",
+                    locale=locale,
+                    seconds=card.view_delay_seconds,
+                )
+            )
+        lines.append(translate("earn.card.view.disclaimer", locale=locale))
+        if card.existing_attempt_id is not None and card.confirm_after is not None:
+            remaining = math.ceil((card.confirm_after - datetime.now(UTC)).total_seconds())
+            if remaining > 0:
+                lines.append(
+                    translate("earn.card.view.remaining", locale=locale, seconds=remaining)
+                )
+            else:
+                lines.append(translate("earn.card.view.ready", locale=locale))
     if card.premium_only:
         lines.append(translate("earn.card.targeting.premium", locale=locale))
     if card.existing_attempt_id is not None:
-        lines.append(translate("earn.card.active_attempt", locale=locale))
+        active_key = (
+            "earn.card.active_attempt.view_post" if is_view_post else "earn.card.active_attempt"
+        )
+        lines.append(translate(active_key, locale=locale))
     elif card.can_start:
-        lines.append(translate("earn.card.start_hint", locale=locale))
+        hint_key = "earn.card.start_hint.view_post" if is_view_post else "earn.card.start_hint"
+        lines.append(translate(hint_key, locale=locale))
     return "\n".join(lines)
 
 
@@ -359,16 +410,37 @@ def task_keyboard(
             ]
         )
     if card.existing_attempt_id is not None:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=translate(f"earn.button.check.{card.category}", locale=locale),
-                    callback_data=task_action_callback(
-                        "check", card.task_id, card.category, page, telegram_id, issued=issued
-                    ).pack(),
-                )
-            ]
-        )
+        if card.category == "view_post" and card.attempt_token is not None:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=translate("earn.button.confirm_view", locale=locale),
+                        callback_data=view_confirm_callback(
+                            card.existing_attempt_id,
+                            card.attempt_token,
+                            telegram_id,
+                            page=page,
+                            issued=issued,
+                        ).pack(),
+                    )
+                ]
+            )
+        elif card.category != "view_post":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=translate(f"earn.button.check.{card.category}", locale=locale),
+                        callback_data=task_action_callback(
+                            "check",
+                            card.task_id,
+                            card.category,
+                            page,
+                            telegram_id,
+                            issued=issued,
+                        ).pack(),
+                    )
+                ]
+            )
     elif card.can_start:
         rows.append(
             [

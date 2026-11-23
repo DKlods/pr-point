@@ -14,6 +14,8 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from pr_point.domain.policies import DEFAULT_VIEW_CONFIRM_DELAY_SECONDS
+
 SUPPORTED_LOCALES: tuple[str, ...] = ("ru", "en")
 DEFAULT_LOCALE = "ru"
 
@@ -82,10 +84,14 @@ class Settings(BaseSettings):
     # Phase 4 Earn policy. Values are injected from the environment and are
     # snapshotted onto attempts where they affect money or timing.
     task_attempt_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+    view_post_confirm_delay_seconds: int = Field(
+        default=DEFAULT_VIEW_CONFIRM_DELAY_SECONDS, ge=0, le=300
+    )
     report_comment_max_length: int = Field(default=500, ge=0, le=2000)
     report_duplicate_window_minutes: int = Field(default=60, ge=0, le=1440)
     rate_limit_start_per_minute: int = Field(default=5, ge=1, le=600)
     rate_limit_verify_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_confirm_per_minute: int = Field(default=10, ge=1, le=600)
     rate_limit_report_per_hour: int = Field(default=5, ge=1, le=600)
     rate_limit_hide_per_minute: int = Field(default=10, ge=1, le=600)
     rate_limit_callback_per_minute: int = Field(default=60, ge=1, le=6000)

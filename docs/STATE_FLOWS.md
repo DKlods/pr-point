@@ -233,6 +233,10 @@ Important:
 - Release is exactly once under `task_attempt_release:{attempt_id}`; settlement is exactly once under `task_attempt_settlement:{attempt_id}`. A repeat returns the stored result.
 - Released reservations go to campaign escrow while the campaign is `active`/`draining`, otherwise owner available.
 - A manual screenshot submission and a retention obligation both keep the reservation until resolved; neither is auto-approved by a timer.
+- For `view_post`, the attempt stays in `started`; there is no separate `waiting` transition. The server-side gate is the persisted `confirm_after`, computed from `started_at`. The attempt becomes settleable only when `now() >= confirm_after` and the signed, owner-bound confirmation callback matches the attempt nonce.
+- A `view_post` confirmation before `confirm_after` changes nothing: the attempt and reservation remain, and the handler displays the remaining seconds. Confirmation after `expires_at` follows the same exactly-once release path as any other expired attempt.
+- Hiding a task while the user has an active attempt is refused (`hide_blocked_active`); the task may be hidden after the attempt settles, fails, or expires. This prevents an active reservation from losing its only user-facing route.
+- `view_post` retention is display-only in Phase 5. The attempt does not enter `pending_retention` for this task type, and settlement occurs after the timed confirmation.
 
 ---
 

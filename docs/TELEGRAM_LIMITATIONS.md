@@ -340,3 +340,31 @@ No real bot token or controlled test chat was available. Live Telegram membershi
 ### 8.5 Private invite links
 
 Bot API cannot discover a private chat without an invite link or prior context. Phase 4 does not call `createChatInviteLink` and does not expose stored invite links in buttons or logs. Targets whose URL is a `/+…` or `/joinchat/…` link are shown without an Open button.
+
+---
+
+## 9. Phase 5 implementation record
+
+### 9.1 No reading signal
+
+The Bot API still exposes no trustworthy "this user read this post" event. A `message` update is delivered to the bot, not a read receipt for another channel's post; `getChatMember` says nothing about reading; and message-view counters are aggregate and anonymous. Phase 5 therefore implements a **timed confirmation**:
+
+- the card and confirmation copy say explicitly that Telegram provides no reading receipt;
+- the reward is paid for pressing `I Viewed It` after the server-side delay, not for proof of reading;
+- no advertiser-facing or user-facing label claims "verified view".
+
+### 9.2 Persisted timer
+
+`confirm_after`, `started_at`, and `expires_at` live in PostgreSQL. A handler never sleeps, and no client-supplied timestamp is accepted. Redis is not used as the timer source of truth.
+
+### 9.3 Callback payload
+
+The confirmation callback (`vc`) carries the attempt ID, a 12-hex token derived from the attempt nonce, the expected Telegram owner, an issue timestamp, and the page. The packed callback remains under Telegram's 64-byte limit. Freshness uses the existing 900-second callback window; ownership and the token are checked before any service call. The nonce and token are never logged or rendered as page text.
+
+### 9.4 Public post targets only
+
+Only `http(s)://t.me/<public_username>/<message_id>`-shaped links are accepted. Invite links (`/+…`, `/joinchat/…`), `/c/…` links, fragments, embedded credentials, non-standard ports, and non-Telegram hosts are rejected before listing and before Start. Such targets are never exposed as buttons, page text, or logs.
+
+### 9.5 Live verification status
+
+No real bot token or controlled test chat was available. Live Telegram view-post interaction was **not executed**. All view-post flow tests use mocked Telegram handlers and the real PostgreSQL/Redis test services; they are reported separately from live results. The manual staging checklist is in `docs/TEST_PLAN.md` §16.2.
