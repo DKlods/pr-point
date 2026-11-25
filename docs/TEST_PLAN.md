@@ -538,9 +538,9 @@ Mocked Telegram responses are **not** counted as live verification.
 
 ## 16. Phase 5 executed test record and staging checklist
 
-### 16.1 Executed Phase 5 record (initial 23 November 2026; correction pass 24–25 November 2026)
+### 16.1 Executed Phase 5 record (initial 23 November 2026; correction pass and freshness follow-up 24–25 November 2026)
 
-Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The initial run used a Python 3.15 host workaround; the correction pass re-ran on the required Python 3.14.10. Local application-control policy blocks the unsigned SQLAlchemy C-extension DLLs, so the suite ran with SQLAlchemy's supported pure-Python fallback; native `asyncpg`, `pydantic-core`, and `greenlet` extensions loaded normally. This is a host test-environment workaround, not a deployment change.
+Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The initial run used a Python 3.15 host workaround; the correction pass and the freshness follow-up re-ran on the required Python 3.14.10. Local application-control policy blocks the unsigned SQLAlchemy C-extension DLLs, so the suite ran with SQLAlchemy's supported pure-Python fallback; native `asyncpg`, `pydantic-core`, and `greenlet` extensions loaded normally. This is a host test-environment workaround, not a deployment change.
 
 | Layer | Tests | Result |
 |---|---|---|
@@ -553,12 +553,14 @@ Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:1
 | Real PostgreSQL — defensive `confirm_after` guard in shared settlement | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — NULL gate fails closed with no completion, reward, fee, referral, or ledger row | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — modified, malformed, wrong-attempt, wrong-user, wrong-issued, and missing-secret tokens rejected | `tests/test_view_post.py` | passed |
+| Unit — application freshness boundaries (900 s age, 60 s future skew) | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — application-layer freshness: stale and future callbacks rejected with no completion or ledger transaction; exact boundaries accepted | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — delay bounds, TTL fit, immutable persisted delay, default 10 | `tests/test_view_post.py`, `tests/test_config.py` | passed |
 | Real PostgreSQL — expiry via confirmation and via the existing worker, repeated expiry harmless | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — concurrent confirmations settle exactly once | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — shared settlement/release/expiry with injected fixed clock | `tests/test_earn_postgres.py` | passed |
 | Real Redis — fixed-window enforcement, including a confirmation scope | `tests/test_rate_limit.py` | passed |
-| Full suite | `pytest -q` | **232 passed** (initial Phase 5 run: 223) |
+| Full suite | `pytest -q` | **234 passed** (correction pass: 232; initial Phase 5 run: 223) |
 | Ruff | `ruff check src tests`, `ruff format --check src tests` | passed |
 | Babel | `pybabel compile` | catalogs compiled |
 | Alembic | `alembic check` | no new upgrade operations |
@@ -567,6 +569,8 @@ Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:1
 Mocked Telegram responses are **not** counted as live verification.
 
 The correction pass specifically verified: a `VIEW_POST` attempt with `confirm_after IS NULL` cannot settle or confirm and leaves the attempt and reservation intact; a missing `VIEW_CONFIRM_SECRET` rejects Start and confirmation; a modified token, altered attempt id, foreign user, changed issue time, malformed token, missing secret, and stale callback are rejected; the packed payload stays within 64 bytes even with large ids; delay values 0, 301, non-integer, and boolean are rejected before any attempt or reservation; and the persisted delay snapshot survives a later task-config change while a 300-second delay is rejected when it cannot fit inside the attempt TTL.
+
+The freshness follow-up moved the freshness boundary into `ViewPostService.confirm()`: after authenticating the HMAC, the service compares `issued` with PostgreSQL `clock_timestamp()` and accepts only a 900-second maximum age with 60 seconds of permitted future skew. The tests verify that a stale or excessively future-dated callback with a valid HMAC raises `view_callback_stale`, creates no completion, posts no `attempt_settle` transaction, leaves the attempt `STARTED`, and leaves attempt escrow untouched. Exact boundary values (900 seconds old and 60 seconds ahead) are accepted; the settled-attempt boundary case returns a duplicate result with no second completion or ledger transaction. The confirmation keyboard now takes its issue time from the same database clock, while the handler check remains an early rejection only.
 
 ### 16.2 Manual staging checklist for view posts (not executed)
 
@@ -583,5 +587,5 @@ The correction pass specifically verified: a `VIEW_POST` attempt with `confirm_a
 11. Attempt malformed/invite/`/c/`/credential-bearing/non-Telegram targets; confirm they never appear and Start rejects them.
 12. Switch RU/EN during an active attempt; confirm the attempt still settles once with unchanged amounts.
 13. Exercise Start/confirm rapidly; confirm the configured Redis limits fail closed with a retry message.
-14. Edit a copied callback token or attempt id, use another Telegram account, and replay an old message after 15 minutes; confirm each is rejected without a completion or ledger transaction.
+14. Edit a copied callback token or attempt id, use another Telegram account, and replay an old message after 15 minutes; confirm each is rejected without a completion or ledger transaction. The stale replay must be rejected by the application service's database-clock freshness check, not only by the handler's early check.
 15. Remove `VIEW_CONFIRM_SECRET`; confirm view-post Start is refused and an existing confirmation fails closed.

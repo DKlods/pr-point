@@ -12,3 +12,9 @@ from __future__ import annotations
 DEFAULT_VIEW_CONFIRM_DELAY_SECONDS = 10
 MIN_VIEW_CONFIRM_DELAY_SECONDS = 1
 MAX_VIEW_CONFIRM_DELAY_SECONDS = 300
+
+# Every inline callback carries an issue time. The bot uses these bounds for a
+# cheap early rejection, and the application service re-checks them against the
+# authoritative database clock before any financial or lifecycle mutation.
+STALE_CALLBACK_SECONDS = 900
+MAX_CALLBACK_FUTURE_SKEW_SECONDS = 60

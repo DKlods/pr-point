@@ -433,13 +433,13 @@ tests/test_notifications.py                 localized outbox rendering and failu
 ```text
 src/pr_point/domain/policies.py              view delay bounds: 1–300 s, default 10
 src/pr_point/application/earn.py             view_post category, public post URL validation, card, start, hide guard
-src/pr_point/application/view_post.py        HMAC ownership/gate validation and confirmation settlement
+src/pr_point/application/view_post.py        HMAC ownership/gate/freshness validation and confirmation settlement
 src/pr_point/application/settlement.py       defensive confirm_after guard in the shared settlement path
 src/pr_point/application/clock.py            Clock port and PostgreSQL clock_timestamp() implementation
 src/pr_point/core/security.py                HMAC-SHA256 view-confirmation token
-src/pr_point/bot/callbacks.py                ownerless vc callback with 16-hex HMAC token validation
+src/pr_point/bot/callbacks.py                ownerless vc callback with 16-hex HMAC token and early freshness check
 src/pr_point/bot/screens.py                  View posts home/card, delay/remaining/disclaimer, confirm button
-src/pr_point/bot/handlers/earn.py            view-post Start branch, confirmation handler, rate limits
+src/pr_point/bot/handlers/earn.py            view-post Start/confirm wiring, DB-clock button issue time, rate limits
 src/pr_point/core/config.py                  VIEW_CONFIRM_SECRET, delay bounds, production validation
 tests/test_view_post.py                      unit, mocked-Telegram, real PostgreSQL, concurrency, expiry
 ```
@@ -451,7 +451,7 @@ tests/test_view_post.py                      unit, mocked-Telegram, real Postgre
 - Cards show the title, public post link, instructions, net reward, honest timed-confirmation verification text, minimum delay, retention information, Premium/country targeting, status, and the type-specific action. Opening a card reserves nothing and creates no attempt.
 - **Start** validates task/campaign status, capacity, campaign escrow, owner, prior completion, active attempt, Premium, declared country, publication target, public URL shape, and timed-confirmation mode. It then creates the attempt and gross reservation in one transaction with locks. Repeated or concurrent Start returns the existing attempt and reserves once.
 - The attempt persists `started_at`, `confirm_after`, `expires_at`, the unique nonce, and a `required_delay_seconds` snapshot. The default is 10 seconds, configurable by `VIEW_POST_CONFIRM_DELAY_SECONDS`; deployment and task delays must be integers in the 1–300 second range and fit inside the attempt TTL. Invalid values are rejected before an attempt or reservation is created. No handler sleeps and no client timestamp is accepted.
-- The `I Viewed It` callback uses a dedicated `vc` prefix with the attempt id, a 16-hex HMAC token, page, and issue time. The token is HMAC-SHA256 over `view_confirm:v1:<attempt_id>:<user_id>:<nonce>:<issued>` with `VIEW_CONFIRM_SECRET`, compared using `hmac.compare_digest()`. The service derives ownership from the authenticated update and checks freshness, attempt ownership, token, status, expiry, reservation, task type, and `clock_timestamp() >= confirm_after` before settlement. A missing `confirm_after` raises `view_gate_missing` and fails closed; a missing secret rejects Start and confirmation.
+- The `I Viewed It` callback uses a dedicated `vc` prefix with the attempt id, a 16-hex HMAC token, page, and issue time. The button's issue time is read from PostgreSQL. The token is HMAC-SHA256 over `view_confirm:v1:<attempt_id>:<user_id>:<nonce>:<issued>` with `VIEW_CONFIRM_SECRET`, compared using `hmac.compare_digest()`. The service derives ownership from the authenticated update and checks attempt ownership, token, callback freshness against the database clock (900-second maximum age, 60-second future skew), status, expiry, reservation, task type, and `clock_timestamp() >= confirm_after` before settlement. The handler-level freshness check is only an early rejection. A stale, excessively future-dated, modified, or expired callback raises `view_callback_stale` before any settlement or release branch. A missing `confirm_after` raises `view_gate_missing` and fails closed; a missing secret rejects Start and confirmation.
 - Early confirmation returns the remaining whole seconds and preserves the attempt and reservation. Confirmation after expiry releases exactly once and returns a localized expired result. Duplicate or reprocessed expiry is harmless.
 - Valid confirmation runs through the Phase 4 settlement service, which re-checks `confirm_after` defensively and preserves waiver-at-settlement, the 10% referral reward, idempotency keys, integer math, and balanced immutable ledger entries. No second money system was added.
 - Hide is refused while an active attempt exists (`hide_blocked_active`) so a funded reservation cannot be stranded. There is no silent Next auto-start.
@@ -517,6 +517,38 @@ The local Windows application-control policy blocks the unsigned SQLAlchemy C-ex
 - Token authentication: valid, modified, malformed, wrong attempt, wrong user, changed issue time, missing secret, stale callback, and 64-byte payload bound.
 - Delay policy: default 10, boundaries 1 and 300, rejection of 0, 301, strings, booleans, and a delay that does not fit the TTL; immutable snapshot survives task-config edits.
 - Shared settlement, expiry, release, concurrency, waiver, referral, and balanced-ledger regressions on real PostgreSQL.
+
+**Still out of scope:** retention hold, live Telegram verification, and all Phase 6+ work.
+
+### 3.8 Callback-freshness follow-up (25 November 2026)
+
+**Starting HEAD:** `d8477a6` (`fix: harden timed view-post confirmation`). One focused follow-up commit; no history was rewritten.
+
+**Focus:** callback freshness is now an application-layer invariant, not a handler-only check.
+
+- `ViewPostService.confirm()` compares the callback `issued` value with the authoritative PostgreSQL `clock_timestamp()` after authenticating the HMAC. It accepts only `-60 <= now - issued <= 900` seconds and raises `view_callback_stale` otherwise. The check runs before status handling, so stale or overly future callbacks cannot produce a settlement, release, duplicate, or expired result.
+- The confirmation keyboard now receives its `issued` value from the same `DatabaseClock` when the card is rendered, so generation and validation share one time source. `bot/callbacks.py` keeps its cheap `time.time()` check as an optional early rejection.
+- The shared window constants moved to `domain/policies.py` (`STALE_CALLBACK_SECONDS = 900`, `MAX_CALLBACK_FUTURE_SKEW_SECONDS = 60`) so the bot and application layers cannot drift.
+- Added `earn.error.view_callback_stale` in RU/EN and recompiled both catalogs.
+- No change to financial architecture, HMAC binding, fee/referral rules, timer policy, or the attempt lifecycle.
+
+**Verification (executed 25 November 2026, Python 3.14.10, PostgreSQL 18.7, Redis 8.10.3)**
+
+| Check | Result |
+|---|---|
+| `uv lock --check`, `uv sync --frozen --all-extras` | passed |
+| `pybabel compile` | passed |
+| `ruff check` and `ruff format --check` | passed |
+| `alembic check` | no new upgrade operations |
+| Targeted view/config/Earn suites | 77 passed |
+| Full `pytest -q` | **234 passed** |
+| Live Telegram view-post interaction | **not executed — no bot token/controlled public post available** |
+
+**New regression coverage**
+
+- Unit boundaries: age exactly 900 s and future skew exactly 60 s are accepted; 901 s and 61 s are rejected.
+- Application service on real PostgreSQL: stale and excessively future-dated callbacks with valid HMACs are rejected with no completion and no `attempt_settle` ledger transaction; the attempt stays `STARTED` and its escrow stays intact.
+- Boundary acceptance: an exactly 900-second-old callback settles once; an exactly 60-second-future callback on the settled attempt returns a duplicate result with no second completion or transaction.
 
 **Still out of scope:** retention hold, live Telegram verification, and all Phase 6+ work.
 
@@ -846,7 +878,7 @@ Do not add later-phase workflows before their recorded phases.
 - [x] Explicit Start validates task/campaign, capacity, escrow, owner, prior completion, active attempt, targeting, and publication target.
 - [x] Attempt creation and gross reservation are one atomic transaction; repeated/concurrent Start does not duplicate.
 - [x] Server timestamps and nonce are persisted; PostgreSQL `clock_timestamp()` is authoritative; no client timestamp, production `now=` override, or blocking sleep controls the timer.
-- [x] `I Viewed It` validates HMAC token, ownership from the authenticated update, callback freshness, expiry, eligibility, reservation, and elapsed delay.
+- [x] `I Viewed It` validates the HMAC token, ownership from the authenticated update, and callback freshness against the database clock in the service, before expiry, eligibility, reservation, and delay checks.
 - [x] A missing `confirm_after` fails closed with `view_gate_missing` and moves no money; a missing `VIEW_CONFIRM_SECRET` blocks view-post Start and confirmation.
 - [x] Delay values are integers in the 1–300 second range, default 10, and are rejected before an attempt or reservation when invalid or too long for the TTL.
 - [x] Early press preserves the attempt/reservation and shows remaining time; valid press settles exactly once.

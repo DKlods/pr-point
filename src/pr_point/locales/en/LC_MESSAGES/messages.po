@@ -392,6 +392,9 @@ msgstr "This confirmation button is invalid. Open the task again."
 msgid "earn.error.view_gate_missing"
 msgstr "This task has no valid confirmation timer. It cannot be completed; please contact support."
 
+msgid "earn.error.view_callback_stale"
+msgstr "This confirmation button has expired. Open the task again."
+
 msgid "earn.error.unavailable"
 msgstr "This action is temporarily unavailable. Please try again later."
 

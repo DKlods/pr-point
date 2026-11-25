@@ -16,7 +16,7 @@ from __future__ import annotations
 import hmac
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +37,10 @@ from pr_point.application.settlement import (
 )
 from pr_point.core.security import view_confirm_token
 from pr_point.domain.enums import AttemptStatus, TaskType
+from pr_point.domain.policies import (
+    MAX_CALLBACK_FUTURE_SKEW_SECONDS,
+    STALE_CALLBACK_SECONDS,
+)
 from pr_point.infrastructure.db.models.campaign import Task
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt
 
@@ -55,10 +59,28 @@ class ViewTokenError(EarnError):
     code = "view_invalid_token"
 
 
+class ViewCallbackStaleError(EarnError):
+    """The callback issue time is outside the accepted freshness window."""
+
+    code = "view_callback_stale"
+
+
 class ViewGateError(EarnError):
     """A view-post attempt is missing its persisted confirmation gate."""
 
     code = "view_gate_missing"
+
+
+def callback_is_fresh(*, issued: int, now: datetime) -> bool:
+    """Check the issue time against the authoritative server clock.
+
+    The same 900-second maximum age and 60-second future skew used by the bot
+    layer apply here, but ``now`` must come from PostgreSQL in production so a
+    client or host clock cannot widen the window.
+    """
+    moment = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    age = int(moment.timestamp()) - issued
+    return -MAX_CALLBACK_FUTURE_SKEW_SECONDS <= age <= STALE_CALLBACK_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +171,11 @@ class ViewPostService:
         )
         if not hmac.compare_digest(expected, token):
             raise ViewTokenError("confirmation token does not match the attempt")
+        if not callback_is_fresh(issued=issued, now=current):
+            # The DB clock, not the host clock, bounds the callback lifetime.
+            # This runs before status handling so a stale button cannot even
+            # produce a duplicate or expired result.
+            raise ViewCallbackStaleError("confirmation callback is outside its freshness window")
 
         task = (
             await self.session.execute(select(Task).where(Task.id == attempt.task_id))

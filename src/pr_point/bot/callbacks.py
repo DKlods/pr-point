@@ -14,9 +14,12 @@ from aiogram.filters.callback_data import CallbackData
 from pr_point.application.earn import COUNTRY_CHOICES, REPORT_REASONS
 from pr_point.core.locales import SUPPORTED_LOCALES
 from pr_point.core.security import VIEW_CONFIRM_TOKEN_LENGTH
+from pr_point.domain.policies import (
+    MAX_CALLBACK_FUTURE_SKEW_SECONDS,
+    STALE_CALLBACK_SECONDS,
+)
 
-STALE_CALLBACK_SECONDS = 900
-_FUTURE_SKEW_SECONDS = 60
+_FUTURE_SKEW_SECONDS = MAX_CALLBACK_FUTURE_SKEW_SECONDS
 
 SCREENS: frozenset[str] = frozenset(
     {

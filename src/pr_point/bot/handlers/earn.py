@@ -225,6 +225,10 @@ async def _show_card(
 ) -> None:
     async with session_factory() as session:
         card = await _earn_service(session, settings).get_card(user.id, task_id)
+        # Issue callbacks from the same authoritative clock that later
+        # validates them, so host-clock drift cannot shorten or widen the
+        # freshness window.
+        issued = int((await DatabaseClock().now(session)).timestamp())
     if callback.message is None:
         return
     await callback.message.edit_text(
@@ -235,6 +239,7 @@ async def _show_card(
             callback.from_user.id,
             page=page,
             view_confirm_secret=_settings(settings).view_confirm_secret_value,
+            issued=issued,
         ),
     )
 

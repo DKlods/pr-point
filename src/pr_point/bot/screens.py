@@ -405,8 +405,11 @@ def task_keyboard(
     *,
     page: int,
     view_confirm_secret: str | None = None,
+    issued: int | None = None,
 ) -> InlineKeyboardMarkup:
-    issued = issued_now()
+    # Callers that already hold a database session pass the authoritative
+    # clock here so generation and validation share one time source.
+    issued = issued_now() if issued is None else issued
     rows: list[list[InlineKeyboardButton]] = []
     if card.target_url is not None:
         rows.append(

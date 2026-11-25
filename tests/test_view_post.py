@@ -27,13 +27,16 @@ from pr_point.application.earn import (
 )
 from pr_point.application.settlement import SettlementError, SettlementService
 from pr_point.application.view_post import (
+    ViewCallbackStaleError,
     ViewGateError,
     ViewNotReadyError,
     ViewPostService,
     ViewTokenError,
+    callback_is_fresh,
     confirmation_state,
 )
 from pr_point.bot.callbacks import (
+    MAX_CALLBACK_FUTURE_SKEW_SECONDS,
     STALE_CALLBACK_SECONDS,
     ViewConfirmCallback,
     is_valid_view_confirm,
@@ -61,7 +64,9 @@ from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.rate_limit import DisabledRateLimiter, RateLimitResult
 
 TEST_SECRET = "test-view-confirm-secret-0123456789abcdef"
-TEST_ISSUED = 1_800_000_000
+# Freshness is now enforced inside the service, so the shared token issue time
+# must be close to the test run rather than an arbitrary fixed epoch.
+TEST_ISSUED = int(datetime.now(UTC).timestamp())
 
 
 def test_public_post_urls_only() -> None:
@@ -157,6 +162,16 @@ def test_view_callback_is_fresh_and_short() -> None:
         view_confirm_callback(42, "zz" * 8, page=1)
 
 
+def test_callback_freshness_boundaries() -> None:
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    epoch = int(now.timestamp())
+    assert callback_is_fresh(issued=epoch, now=now)
+    assert callback_is_fresh(issued=epoch - STALE_CALLBACK_SECONDS, now=now)
+    assert callback_is_fresh(issued=epoch + MAX_CALLBACK_FUTURE_SKEW_SECONDS, now=now)
+    assert not callback_is_fresh(issued=epoch - STALE_CALLBACK_SECONDS - 1, now=now)
+    assert not callback_is_fresh(issued=epoch + MAX_CALLBACK_FUTURE_SKEW_SECONDS + 1, now=now)
+
+
 def test_view_callback_respects_telegram_payload_limit_for_large_ids() -> None:
     token = "a" * 16
     callback = view_confirm_callback(
@@ -224,6 +239,18 @@ async def _attempt_token(session_factory, attempt_id: int, *, issued: int = TEST
 async def _count(session_factory, model) -> int:
     async with session_factory() as session:
         return (await session.execute(select(func.count()).select_from(model))).scalar_one()
+
+
+async def _ledger_count(session_factory, operation_type: str) -> int:
+    async with session_factory() as session:
+        return (
+            await session.execute(
+                select(func.count())
+                .select_from(text("ledger_transactions"))
+                .where(text("operation_type = :operation_type")),
+                {"operation_type": operation_type},
+            )
+        ).scalar_one()
 
 
 async def _balance(session_factory, *, owner_type, owner_id, account_type) -> int:
@@ -681,6 +708,79 @@ async def test_view_confirmation_rejects_wrong_user_and_malformed_token(
         )
         == 100
     )
+
+
+async def test_view_confirmation_enforces_application_freshness_window(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20245)
+        worker = await make_user(session, 20246)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.VIEW_POST,
+            gross=100,
+            max_completions=3,
+        )
+        task_id = task.id
+        worker_id = worker.id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    started = await _start_view(session_factory, worker_id, task_id, delay=1, clock=FixedClock(t0))
+    ready = t0 + timedelta(seconds=2)
+    ready_epoch = int(ready.timestamp())
+
+    async def confirm_at(issued: int):
+        token = await _attempt_token(session_factory, started.attempt_id, issued=issued)
+        return await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=started.attempt_id,
+            token=token,
+            clock=FixedClock(ready),
+            issued=issued,
+        )
+
+    # Too old: rejected by the service even though the HMAC is valid.
+    with pytest.raises(ViewCallbackStaleError):
+        await confirm_at(ready_epoch - STALE_CALLBACK_SECONDS - 1)
+    assert await _count(session_factory, TaskCompletion) == 0
+    assert await _ledger_count(session_factory, "attempt_settle") == 0
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.ATTEMPT,
+            owner_id=started.attempt_id,
+            account_type=WalletAccountType.ATTEMPT_ESCROW,
+        )
+        == 100
+    )
+
+    # Too far in the future: rejected before any status or money change.
+    with pytest.raises(ViewCallbackStaleError):
+        await confirm_at(ready_epoch + MAX_CALLBACK_FUTURE_SKEW_SECONDS + 1)
+    assert await _count(session_factory, TaskCompletion) == 0
+    assert await _ledger_count(session_factory, "attempt_settle") == 0
+
+    async with session_factory() as session:
+        stored = await session.get(TaskAttempt, started.attempt_id)
+        assert stored is not None and stored.status is AttemptStatus.STARTED
+
+    # Exactly 900 seconds old is still accepted and settles exactly once.
+    oldest = await confirm_at(ready_epoch - STALE_CALLBACK_SECONDS)
+    assert not oldest.settlement.duplicate
+    assert oldest.settlement.reward_points == 90
+    assert await _count(session_factory, TaskCompletion) == 1
+    assert await _ledger_count(session_factory, "attempt_settle") == 1
+
+    # Exactly 60 seconds ahead is accepted; the settled attempt returns a
+    # duplicate result without posting a second transaction.
+    newest = await confirm_at(ready_epoch + MAX_CALLBACK_FUTURE_SKEW_SECONDS)
+    assert newest.settlement.duplicate
+    assert await _count(session_factory, TaskCompletion) == 1
+    assert await _ledger_count(session_factory, "attempt_settle") == 1
 
 
 async def test_view_start_fails_closed_without_configured_secret(clean_db, session_factory) -> None:
