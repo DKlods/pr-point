@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 5 complete — awaiting owner review
-**Last updated:** 23 November 2026
+**Current phase:** Phase 5 complete with correction pass — awaiting owner review
+**Last updated:** 25 November 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers, signed confirmation callbacks, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Later task types, the campaign creation UI, and the multi-day retention hold remain unimplemented and are labelled or disclosed accordingly. Phase 6 has not started.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Later task types, the campaign creation UI, and the multi-day retention hold remain unimplemented and are labelled or disclosed accordingly. Phase 6 has not started.
 
 ---
 
@@ -18,7 +18,7 @@
 | **Phase 2** | Database, migrations, wallet ledger, idempotency, reconciliation/concurrency tests | **Complete — review corrections applied** |
 | **Phase 3** | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | **Complete — review pending** |
 | **Phase 4** | Channel/group subscription Earn workflows, `getChatMember`, attempts/escrow, settlement/release, permission-loss pause, hide/report, rate limits | **Complete — review pending** |
-| **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — review pending** |
+| **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
 | Phase 6 | Reaction, bot action, Web App, Boost verifiers and capability checks | Not started |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | Not started |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Not started |
@@ -431,14 +431,16 @@ tests/test_notifications.py                 localized outbox rendering and failu
 **Scope delivered — timed public-post views only**
 
 ```text
-src/pr_point/domain/policies.py              DEFAULT_VIEW_CONFIRM_DELAY_SECONDS = 10
+src/pr_point/domain/policies.py              view delay bounds: 1–300 s, default 10
 src/pr_point/application/earn.py             view_post category, public post URL validation, card, start, hide guard
-src/pr_point/application/view_post.py        ownership/nonce/gate validation and confirmation settlement
+src/pr_point/application/view_post.py        HMAC ownership/gate validation and confirmation settlement
 src/pr_point/application/settlement.py       defensive confirm_after guard in the shared settlement path
-src/pr_point/bot/callbacks.py                signed vc confirmation callback with nonce-derived token
+src/pr_point/application/clock.py            Clock port and PostgreSQL clock_timestamp() implementation
+src/pr_point/core/security.py                HMAC-SHA256 view-confirmation token
+src/pr_point/bot/callbacks.py                ownerless vc callback with 16-hex HMAC token validation
 src/pr_point/bot/screens.py                  View posts home/card, delay/remaining/disclaimer, confirm button
 src/pr_point/bot/handlers/earn.py            view-post Start branch, confirmation handler, rate limits
-src/pr_point/core/config.py                  configurable delay and confirmation rate limit
+src/pr_point/core/config.py                  VIEW_CONFIRM_SECRET, delay bounds, production validation
 tests/test_view_post.py                      unit, mocked-Telegram, real PostgreSQL, concurrency, expiry
 ```
 
@@ -448,8 +450,8 @@ tests/test_view_post.py                      unit, mocked-Telegram, real Postgre
 - Only public `t.me/<username>/<message_id>` post targets with timed confirmation on both campaign and task are listed. Invite, `/c/`, fragment-bearing, credential-bearing, non-standard-port, non-Telegram, malformed, and non-timed targets are excluded and rejected by Start.
 - Cards show the title, public post link, instructions, net reward, honest timed-confirmation verification text, minimum delay, retention information, Premium/country targeting, status, and the type-specific action. Opening a card reserves nothing and creates no attempt.
 - **Start** validates task/campaign status, capacity, campaign escrow, owner, prior completion, active attempt, Premium, declared country, publication target, public URL shape, and timed-confirmation mode. It then creates the attempt and gross reservation in one transaction with locks. Repeated or concurrent Start returns the existing attempt and reserves once.
-- The attempt persists `started_at`, `confirm_after`, `expires_at`, the unique nonce, and a `required_delay_seconds` snapshot. The default is 10 seconds, configurable by `VIEW_POST_CONFIRM_DELAY_SECONDS`; a task may pin a different delay in `verifier_config`. No handler sleeps and no client timestamp is accepted.
-- The `I Viewed It` callback uses a dedicated signed `vc` prefix with a 12-hex nonce-derived token, owner, issue time, and page. Freshness uses the existing 900-second window. Ownership, freshness, nonce, attempt status, expiry, reservation, task type, and `now() >= confirm_after` are checked before settlement.
+- The attempt persists `started_at`, `confirm_after`, `expires_at`, the unique nonce, and a `required_delay_seconds` snapshot. The default is 10 seconds, configurable by `VIEW_POST_CONFIRM_DELAY_SECONDS`; deployment and task delays must be integers in the 1–300 second range and fit inside the attempt TTL. Invalid values are rejected before an attempt or reservation is created. No handler sleeps and no client timestamp is accepted.
+- The `I Viewed It` callback uses a dedicated `vc` prefix with the attempt id, a 16-hex HMAC token, page, and issue time. The token is HMAC-SHA256 over `view_confirm:v1:<attempt_id>:<user_id>:<nonce>:<issued>` with `VIEW_CONFIRM_SECRET`, compared using `hmac.compare_digest()`. The service derives ownership from the authenticated update and checks freshness, attempt ownership, token, status, expiry, reservation, task type, and `clock_timestamp() >= confirm_after` before settlement. A missing `confirm_after` raises `view_gate_missing` and fails closed; a missing secret rejects Start and confirmation.
 - Early confirmation returns the remaining whole seconds and preserves the attempt and reservation. Confirmation after expiry releases exactly once and returns a localized expired result. Duplicate or reprocessed expiry is harmless.
 - Valid confirmation runs through the Phase 4 settlement service, which re-checks `confirm_after` defensively and preserves waiver-at-settlement, the 10% referral reward, idempotency keys, integer math, and balanced immutable ledger entries. No second money system was added.
 - Hide is refused while an active attempt exists (`hide_blocked_active`) so a funded reservation cannot be stranded. There is no silent Next auto-start.
@@ -479,6 +481,44 @@ tests/test_view_post.py                      unit, mocked-Telegram, real Postgre
 - No campaign creation/wizard or advertiser UI exists; view-post campaigns are read from existing records.
 - No reaction, bot-action, Web App, Boost, cheque, Stars, referral-dashboard, admin, or public-statistics work was added.
 - The actual Git HEAD at Phase 5 start was `e4589d8` (Phase 4), not the `fb37c97` referenced in the prompt; history was preserved rather than rewritten.
+
+### 3.7 Phase 5 correction pass (24–25 November 2026)
+
+**Starting HEAD:** `48758f5` (`feat: implement timed view-post tasks`). One focused correction commit follows; no history was rewritten.
+
+**Corrections applied**
+
+- **Fail-closed gate.** A `VIEW_POST` attempt with `confirm_after IS NULL` now raises `view_gate_missing` in both `SettlementService.settle_attempt` and `ViewPostService.confirm` before any status, completion, reward, fee, referral, ledger, or release mutation. The attempt and its reservation remain intact; a separate valid release is still required.
+- **Authoritative database time.** Added `application/clock.py` with a `Clock` port and `DatabaseClock` using `SELECT clock_timestamp()`. Attempt creation, `confirm_after`, `expires_at`, confirmation, settlement, expiry, release, card remaining time, listing expiry, and hide timestamps use it. Service methods no longer accept production `now=` overrides; tests inject `FixedClock`.
+- **Real HMAC authentication.** Added `core/security.py`. The `vc` callback now contains attempt id, 16-hex HMAC token, page, and issue time. The token binds attempt, authenticated user, stored nonce, and issue time with a server-side `VIEW_CONFIRM_SECRET`, and is checked with `hmac.compare_digest()`. Ownership is derived from the authenticated update. The packed payload stays under Telegram's 64-byte limit even with large ids.
+- **Delay policy.** Constants are minimum 1, maximum 300, default 10 seconds. Settings, task `verifier_config`, Start, and card resolution use the same integer range; booleans and other non-integers are rejected. A delay that cannot fit inside the attempt TTL is rejected before an attempt or reservation exists. The persisted `required_delay_seconds` snapshot is immutable for the attempt.
+- **Secret handling.** `VIEW_CONFIRM_SECRET` must be at least 32 characters and is required in production. Missing values fail closed for view-post Start and confirmation; the secret is redacted from summaries and never rendered.
+- **Copy and locales.** Added `earn.error.view_gate_missing` in RU/EN and recompiled both catalogs.
+
+**Verification (executed 25 November 2026, Python 3.14.10)**
+
+| Check | Result |
+|---|---|
+| Python runtime | 3.14.10 |
+| PostgreSQL / Redis | 18.7 / 8.10.3 |
+| `uv lock --check` | passed |
+| `uv sync --frozen --all-extras` | passed |
+| `pybabel compile` | passed |
+| `ruff check` and `ruff format --check` | passed |
+| `alembic check` | no new upgrade operations |
+| Full `pytest -q` | **232 passed** |
+| Live Telegram view-post interaction | **not executed — no bot token/controlled public post available** |
+
+The local Windows application-control policy blocks the unsigned SQLAlchemy C-extension DLLs; the run used SQLAlchemy's supported pure-Python fallback while native `asyncpg`, `pydantic-core`, and `greenlet` extensions loaded normally. This does not change production behaviour.
+
+**Correction-pass regression coverage**
+
+- NULL gate: settlement and confirmation fail closed; no completion, fee, reward, referral, or ledger row; attempt stays `STARTED`; attempt and campaign escrow unchanged.
+- Token authentication: valid, modified, malformed, wrong attempt, wrong user, changed issue time, missing secret, stale callback, and 64-byte payload bound.
+- Delay policy: default 10, boundaries 1 and 300, rejection of 0, 301, strings, booleans, and a delay that does not fit the TTL; immutable snapshot survives task-config edits.
+- Shared settlement, expiry, release, concurrency, waiver, referral, and balanced-ledger regressions on real PostgreSQL.
+
+**Still out of scope:** retention hold, live Telegram verification, and all Phase 6+ work.
 
 ---
 
@@ -805,8 +845,10 @@ Do not add later-phase workflows before their recorded phases.
 - [x] Cards show title, post link, instructions, reward, verification description, minimum delay, retention information, targeting, status, and action; card view reserves nothing.
 - [x] Explicit Start validates task/campaign, capacity, escrow, owner, prior completion, active attempt, targeting, and publication target.
 - [x] Attempt creation and gross reservation are one atomic transaction; repeated/concurrent Start does not duplicate.
-- [x] Server timestamps and nonce are persisted; no client timestamp or blocking sleep controls the timer.
-- [x] `I Viewed It` validates ownership, nonce, callback freshness, expiry, eligibility, reservation, and elapsed delay.
+- [x] Server timestamps and nonce are persisted; PostgreSQL `clock_timestamp()` is authoritative; no client timestamp, production `now=` override, or blocking sleep controls the timer.
+- [x] `I Viewed It` validates HMAC token, ownership from the authenticated update, callback freshness, expiry, eligibility, reservation, and elapsed delay.
+- [x] A missing `confirm_after` fails closed with `view_gate_missing` and moves no money; a missing `VIEW_CONFIRM_SECRET` blocks view-post Start and confirmation.
+- [x] Delay values are integers in the 1–300 second range, default 10, and are rejected before an attempt or reservation when invalid or too long for the TTL.
 - [x] Early press preserves the attempt/reservation and shows remaining time; valid press settles exactly once.
 - [x] Expired confirmation and worker expiry release exactly once and are harmless when repeated.
 - [x] Shared settlement re-checks the timer and preserves waiver/fee/referral/idempotency and balanced integer entries.
@@ -814,7 +856,7 @@ Do not add later-phase workflows before their recorded phases.
 - [x] Hide is blocked during an active attempt so no reservation is stranded; no silent Next auto-start exists.
 - [x] Start and confirmation use configurable fail-closed Redis limits.
 - [x] RU/EN catalogs have identical IDs and placeholders; confirmation copy says timed confirmation, not verified reading.
-- [x] Invite links/tokens/nonces are never exposed in page text or logs.
+- [x] Invite links/tokens/nonces/HMAC secrets are never exposed in page text or logs.
 - [x] Unit, mocked-Telegram, real-PostgreSQL, concurrency, Redis, and full-regression tests pass and are labelled by layer.
 - [x] Live Telegram verification is reported as not executed; a staging checklist is provided.
 - [x] No reaction/bot-action/Web App/Boost tasks, campaign wizard, advertiser dashboard, Stars, cheques, referral dashboard, admin panel, public statistics, or unrelated redesign was added.

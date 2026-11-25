@@ -389,6 +389,9 @@ msgstr "Подтверждать ещё рано."
 msgid "earn.error.view_invalid_token"
 msgstr "Кнопка подтверждения недействительна. Откройте задание заново."
 
+msgid "earn.error.view_gate_missing"
+msgstr "У задания нет корректного таймера подтверждения. Завершить его нельзя; обратитесь в поддержку."
+
 msgid "earn.error.unavailable"
 msgstr "Действие временно недоступно. Попробуйте позже."
 

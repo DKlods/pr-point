@@ -111,6 +111,11 @@ Secrets are read as `SecretStr`, redacted in logs, and never committed.
 `BOT_TOKEN` is required only by the bot process. Missing or malformed tokens
 produce a clear, non-secret error and a non-zero exit.
 
+`VIEW_CONFIRM_SECRET` (at least 32 characters) signs timed view-post
+confirmation callbacks and is required when `ENVIRONMENT=production`. Without
+it, view-post tasks cannot start and confirmation fails closed. Timed
+confirmation is not proof that a post was read.
+
 ## Quality gates
 
 ```bash

@@ -35,6 +35,16 @@ from pr_point.infrastructure.db.models.task_execution import (
 )
 
 
+class FixedClock:
+    """Deterministic test clock. Production never imports this helper."""
+
+    def __init__(self, moment: datetime) -> None:
+        self.moment = moment
+
+    async def now(self, session: AsyncSession) -> datetime:
+        return self.moment
+
+
 async def make_user(
     session: AsyncSession,
     telegram_id: int,

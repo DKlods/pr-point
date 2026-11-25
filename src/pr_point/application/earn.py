@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import math
 import re
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -12,6 +12,7 @@ from sqlalchemy import and_, false, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.domain.enums import (
     AttemptStatus,
     CampaignStatus,
@@ -28,7 +29,11 @@ from pr_point.domain.enums import (
     WalletOwnerType,
 )
 from pr_point.domain.ledger import EntrySpec, attempt_reserve_key
-from pr_point.domain.policies import DEFAULT_VIEW_CONFIRM_DELAY_SECONDS
+from pr_point.domain.policies import (
+    DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+    MAX_VIEW_CONFIRM_DELAY_SECONDS,
+    MIN_VIEW_CONFIRM_DELAY_SECONDS,
+)
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.campaign import Campaign, CampaignCountry, Task
 from pr_point.infrastructure.db.models.identity import User
@@ -179,7 +184,9 @@ class EarnTaskCard:
     can_start: bool
     view_delay_seconds: int | None = None
     confirm_after: datetime | None = None
-    attempt_token: str | None = None
+    view_remaining_seconds: int | None = None
+    attempt_nonce: str | None = None
+    attempt_user_id: int | None = None
     attempt_expires_at: datetime | None = None
 
 
@@ -315,12 +322,6 @@ def post_message_id(value: str | None) -> int | None:
     return int(match.group(2)) if match is not None else None
 
 
-def view_attempt_token(nonce: uuid.UUID | str) -> str:
-    """Short, non-secret token binding a confirmation button to an attempt."""
-    raw = nonce.hex if isinstance(nonce, uuid.UUID) else str(nonce).replace("-", "")
-    return raw[:12]
-
-
 def category_for(task_type: TaskType) -> str:
     if task_type is TaskType.SUBSCRIBE_CHANNEL:
         return "channel"
@@ -348,10 +349,20 @@ class EarnService:
         session: AsyncSession,
         *,
         view_confirm_delay_seconds: int = DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+        view_confirm_secret: str | None = None,
+        clock: Clock | None = None,
     ) -> None:
+        if not (
+            MIN_VIEW_CONFIRM_DELAY_SECONDS
+            <= view_confirm_delay_seconds
+            <= MAX_VIEW_CONFIRM_DELAY_SECONDS
+        ):
+            raise ValueError("view confirmation delay is outside the accepted range")
         self.session = session
         self.ledger = WalletLedgerService(session)
         self.view_confirm_delay_seconds = view_confirm_delay_seconds
+        self.view_confirm_secret = view_confirm_secret
+        self.clock = clock or DatabaseClock()
 
     async def _get_user(self, user_id: int) -> User:
         user = await self.session.get(User, user_id)
@@ -360,20 +371,27 @@ class EarnService:
         return user
 
     def _view_delay_seconds(self, task: Task) -> int:
-        """Resolve a view-post delay without scattering defaults.
+        """Resolve and validate a view-post delay.
 
         A task may pin its own delay in ``verifier_config``. Otherwise the
-        deployment setting configured on the service applies.
+        deployment setting configured on the service applies. Invalid values
+        are rejected before any attempt or reservation is created; they are
+        never silently converted to zero.
         """
         configured = (task.verifier_config or {}).get("confirm_delay_seconds")
         if configured is None:
-            return self.view_confirm_delay_seconds
-        return max(0, int(configured))
+            delay = self.view_confirm_delay_seconds
+        elif isinstance(configured, bool) or not isinstance(configured, int):
+            raise TaskNotAvailableError("view confirmation delay is invalid")
+        else:
+            delay = configured
+        if not (MIN_VIEW_CONFIRM_DELAY_SECONDS <= delay <= MAX_VIEW_CONFIRM_DELAY_SECONDS):
+            raise TaskNotAvailableError("view confirmation delay is invalid")
+        return delay
 
     def _eligible_conditions(self, user: User, category: str) -> list[object]:
         task_type = CATEGORY_TASK_TYPES[category]
         target_type = CATEGORY_TARGET_TYPES[category]
-        now = datetime.now(UTC)
         active_attempt_count = (
             select(func.count(TaskAttempt.id))
             .where(
@@ -416,7 +434,7 @@ class EarnService:
             Campaign.status == CampaignStatus.ACTIVE,
             Campaign.owner_id != user.id,
             true() if user.is_premium else Campaign.premium_only.is_(False),
-            Campaign.expires_at.is_(None) | (Campaign.expires_at > now),
+            Campaign.expires_at.is_(None) | (Campaign.expires_at > func.clock_timestamp()),
             Task.completed_count + active_attempt_count < Task.max_completions,
             escrow_balance >= Campaign.gross_cost_per_completion,
             or_(~has_countries, country_matches),
@@ -523,8 +541,15 @@ class EarnService:
                 )
             ).scalars():
                 attempts.setdefault(attempt.task_id, attempt)
+        current = await self.clock.now(self.session)
         cards = tuple(
-            self._card(task, campaign, countries.get(campaign.id, []), attempts.get(task.id))
+            self._card(
+                task,
+                campaign,
+                countries.get(campaign.id, []),
+                attempts.get(task.id),
+                current,
+            )
             for task, campaign in rows
         )
         return EarnPage(
@@ -551,6 +576,7 @@ class EarnService:
         campaign: Campaign,
         countries: list[str],
         attempt: TaskAttempt | None,
+        now: datetime,
     ) -> EarnTaskCard:
         category = category_for(task.task_type)
         reward = reward_for(campaign.gross_cost_per_completion, campaign.fee_rate_bps)
@@ -565,19 +591,36 @@ class EarnService:
             and campaign.verification_mode is VerifierMode.TIMED_CONFIRMATION
             and task.verifier_mode is VerifierMode.TIMED_CONFIRMATION
         )
+        view_delay = None
+        view_remaining = None
+        if is_view_post:
+            try:
+                view_delay = self._view_delay_seconds(task)
+            except TaskNotAvailableError:
+                view_delay = None
+            if attempt is not None:
+                snapshot = (attempt.verifier_payload or {}).get("required_delay_seconds")
+                if snapshot is not None:
+                    try:
+                        view_delay = int(snapshot)
+                    except TypeError, ValueError:
+                        view_delay = None
+            if (
+                view_delay is None
+                or not MIN_VIEW_CONFIRM_DELAY_SECONDS
+                <= view_delay
+                <= MAX_VIEW_CONFIRM_DELAY_SECONDS
+                or self.view_confirm_secret is None
+            ):
+                target_ready = False
+            if attempt is not None and attempt.confirm_after is not None:
+                view_remaining = max(0, math.ceil((attempt.confirm_after - now).total_seconds()))
         can_start = (
             task.status is TaskStatus.ACTIVE
             and campaign.status is CampaignStatus.ACTIVE
             and attempt is None
             and target_ready
         )
-        view_delay = None
-        if is_view_post:
-            view_delay = self._view_delay_seconds(task)
-            if attempt is not None:
-                snapshot = (attempt.verifier_payload or {}).get("required_delay_seconds")
-                if snapshot is not None:
-                    view_delay = int(snapshot)
         return EarnTaskCard(
             task_id=task.id,
             campaign_id=campaign.id,
@@ -597,7 +640,9 @@ class EarnService:
             can_start=can_start,
             view_delay_seconds=view_delay,
             confirm_after=attempt.confirm_after if attempt is not None else None,
-            attempt_token=view_attempt_token(attempt.nonce) if attempt is not None else None,
+            view_remaining_seconds=view_remaining,
+            attempt_nonce=str(attempt.nonce) if attempt is not None else None,
+            attempt_user_id=attempt.user_id if attempt is not None else None,
             attempt_expires_at=attempt.expires_at if attempt is not None else None,
         )
 
@@ -629,7 +674,8 @@ class EarnService:
                 )
             ).scalars()
         )
-        return self._card(task, campaign, countries, attempt)
+        current = await self.clock.now(self.session)
+        return self._card(task, campaign, countries, attempt, current)
 
     async def _validate_common(
         self,
@@ -645,6 +691,8 @@ class EarnService:
             raise UserNotEligibleError("user cannot start new attempts")
         if task.status is not TaskStatus.ACTIVE or campaign.status is not CampaignStatus.ACTIVE:
             raise TaskNotAvailableError("task is not active")
+        if category == "view_post" and self.view_confirm_secret is None:
+            raise TaskNotAvailableError("view confirmation is not configured")
         if campaign.owner_id == user.id:
             raise UserNotEligibleError("owner cannot perform own task")
         if campaign.expires_at is not None and campaign.expires_at <= now:
@@ -709,7 +757,7 @@ class EarnService:
     async def preflight(self, user_id: int, task_id: int) -> StartContext:
         """Read-only validation before any membership API call or reservation."""
         user = await self._get_user(user_id)
-        now = datetime.now(UTC)
+        current = await self.clock.now(self.session)
         row = (
             await self.session.execute(
                 select(Task, Campaign)
@@ -725,7 +773,7 @@ class EarnService:
         if existing is not None:
             raise AlreadyActiveError(existing.id, existing.expires_at)
         chat_id = await self._validate_common(
-            user, task, campaign, category, now, check_capacity=True
+            user, task, campaign, category, current, check_capacity=True
         )
         message_id = campaign.target_message_id or task.target_message_id
         if category == "view_post" and message_id is None:
@@ -848,16 +896,14 @@ class EarnService:
         *,
         ttl_minutes: int = 60,
         preflight_member_status: str | None = None,
-        view_delay_seconds: int | None = None,
-        now: datetime | None = None,
     ) -> StartResult:
         """Create the attempt and reserve gross budget in one transaction.
 
         For ``view_post`` the confirmation gate is persisted as
-        ``confirm_after``; it is calculated on the server from the attempt
-        start time, never from a client timestamp.
+        ``confirm_after``; it is calculated from the authoritative PostgreSQL
+        clock after the task and campaign are locked, never from a client
+        timestamp.
         """
-        current = now or datetime.now(UTC)
         user = await self._get_user(user_id)
         row = (
             await self.session.execute(
@@ -879,6 +925,7 @@ class EarnService:
                 expires_at=existing.expires_at,
                 already_active=True,
             )
+        current = await self.clock.now(self.session)
         chat_id = await self._validate_common(
             user, task, campaign, category, current, check_capacity=True
         )
@@ -889,11 +936,11 @@ class EarnService:
             "preflight_member_status": preflight_member_status,
         }
         if category == "view_post":
-            delay = (
-                self._view_delay_seconds(task) if view_delay_seconds is None else view_delay_seconds
-            )
-            if delay < 0:
-                raise TaskNotAvailableError("view confirmation delay is invalid")
+            delay = self._view_delay_seconds(task)
+            if delay >= ttl_minutes * 60:
+                raise TaskNotAvailableError(
+                    "view confirmation delay must end before the attempt expires"
+                )
             confirm_after = current + timedelta(seconds=delay)
             payload.update(
                 {
@@ -990,7 +1037,11 @@ class EarnService:
             raise HideBlockedError(int(active[0]), active[1])
         result = await self.session.execute(
             pg_insert(UserHiddenTask)
-            .values(user_id=user_id, task_id=task_id, hidden_at=datetime.now(UTC))
+            .values(
+                user_id=user_id,
+                task_id=task_id,
+                hidden_at=await self.clock.now(self.session),
+            )
             .on_conflict_do_nothing(index_elements=["user_id", "task_id"])
             .returning(UserHiddenTask.task_id)
         )

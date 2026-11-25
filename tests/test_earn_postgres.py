@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select, text
 
 from db_helpers import (
+    FixedClock,
     fund_from_clearing,
     make_campaign_task,
     make_fee_waiver,
@@ -73,13 +74,12 @@ async def _start(session_factory, user_id: int, task_id: int, *, ttl: int = 30):
         return await EarnService(uow.session).create_attempt(user_id, task_id, ttl_minutes=ttl)
 
 
-async def _settle(session_factory, attempt_id: int, user_id: int, *, now=None):
+async def _settle(session_factory, attempt_id: int, user_id: int, *, clock=None):
     async with UnitOfWork(session_factory) as uow:
-        return await SettlementService(uow.session).settle_attempt(
+        return await SettlementService(uow.session, clock=clock).settle_attempt(
             attempt_id,
             user_id=user_id,
             verifier_result={"result": "pass"},
-            now=now,
         )
 
 
@@ -531,7 +531,7 @@ async def test_release_returns_reservation_exactly_once(clean_db, session_factor
         session_factory,
         expired.attempt_id,
         worker_id,
-        now=expired.expires_at + timedelta(seconds=1),
+        clock=FixedClock(expired.expires_at + timedelta(seconds=1)),
     )
     assert outcome.expired
     assert outcome.released
@@ -881,8 +881,9 @@ async def test_expire_due_attempts_is_repeatable(clean_db, session_factory) -> N
 
     result = await _start(session_factory, worker_id, task_id, ttl=1)
     after_expiry = result.expires_at + timedelta(seconds=1)
-    assert await expire_due_attempts(session_factory, now=after_expiry) == 1
-    assert await expire_due_attempts(session_factory, now=after_expiry) == 0
+    clock = FixedClock(after_expiry)
+    assert await expire_due_attempts(session_factory, clock=clock) == 1
+    assert await expire_due_attempts(session_factory, clock=clock) == 0
     async with session_factory() as session:
         attempt = await session.get(TaskAttempt, result.attempt_id)
         assert attempt is not None and attempt.status is AttemptStatus.EXPIRED

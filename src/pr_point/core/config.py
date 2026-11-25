@@ -14,7 +14,11 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from pr_point.domain.policies import DEFAULT_VIEW_CONFIRM_DELAY_SECONDS
+from pr_point.domain.policies import (
+    DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+    MAX_VIEW_CONFIRM_DELAY_SECONDS,
+    MIN_VIEW_CONFIRM_DELAY_SECONDS,
+)
 
 SUPPORTED_LOCALES: tuple[str, ...] = ("ru", "en")
 DEFAULT_LOCALE = "ru"
@@ -59,6 +63,11 @@ class Settings(BaseSettings):
     environment: Literal["development", "test", "production"] = "development"
     bot_token: SecretStr | None = None
 
+    # Server-side HMAC key for view-post confirmation callbacks. It must not be
+    # committed and is required in production. A missing key fails closed:
+    # view-post attempts cannot start and confirmation callbacks are rejected.
+    view_confirm_secret: SecretStr | None = None
+
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint"
     )
@@ -85,7 +94,9 @@ class Settings(BaseSettings):
     # snapshotted onto attempts where they affect money or timing.
     task_attempt_ttl_minutes: int = Field(default=60, ge=1, le=1440)
     view_post_confirm_delay_seconds: int = Field(
-        default=DEFAULT_VIEW_CONFIRM_DELAY_SECONDS, ge=0, le=300
+        default=DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+        ge=MIN_VIEW_CONFIRM_DELAY_SECONDS,
+        le=MAX_VIEW_CONFIRM_DELAY_SECONDS,
     )
     report_comment_max_length: int = Field(default=500, ge=0, le=2000)
     report_duplicate_window_minutes: int = Field(default=60, ge=0, le=1440)
@@ -124,6 +135,16 @@ class Settings(BaseSettings):
             raise ValueError("SUPPORTED_LOCALES contains unsupported codes: " + ", ".join(unknown))
         return ",".join(dict.fromkeys(codes))
 
+    @field_validator("view_confirm_secret")
+    @classmethod
+    def _validate_view_confirm_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return value
+        secret = value.get_secret_value()
+        if len(secret) < 32:
+            raise ValueError("VIEW_CONFIRM_SECRET must be at least 32 characters")
+        return value
+
     @field_validator("database_url")
     @classmethod
     def _validate_database_url(cls, value: SecretStr) -> SecretStr:
@@ -144,11 +165,20 @@ class Settings(BaseSettings):
     def _validate_locale_consistency(self) -> Settings:
         if self.default_locale not in self.locale_codes:
             raise ValueError("DEFAULT_LOCALE must be listed in SUPPORTED_LOCALES")
+        if self.environment == "production" and self.view_confirm_secret is None:
+            raise ValueError("VIEW_CONFIRM_SECRET is required in production")
         return self
 
     @property
     def locale_codes(self) -> tuple[str, ...]:
         return tuple(self.supported_locales.split(","))
+
+    @property
+    def view_confirm_secret_value(self) -> str | None:
+        """Return the secret for service wiring without exposing it in summaries."""
+        if self.view_confirm_secret is None:
+            return None
+        return self.view_confirm_secret.get_secret_value()
 
     def require_bot_token(self) -> str:
         """Return the bot token or raise a safe, actionable error."""
@@ -172,6 +202,7 @@ class Settings(BaseSettings):
         return {
             "environment": self.environment,
             "bot_token_set": self.bot_token is not None,
+            "view_confirm_secret_set": self.view_confirm_secret is not None,
             "database_dsn": redact_dsn(self.database_url.get_secret_value()),
             "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),
             "log_level": self.log_level,

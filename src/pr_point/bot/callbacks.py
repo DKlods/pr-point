@@ -13,6 +13,7 @@ from aiogram.filters.callback_data import CallbackData
 
 from pr_point.application.earn import COUNTRY_CHOICES, REPORT_REASONS
 from pr_point.core.locales import SUPPORTED_LOCALES
+from pr_point.core.security import VIEW_CONFIRM_TOKEN_LENGTH
 
 STALE_CALLBACK_SECONDS = 900
 _FUTURE_SKEW_SECONDS = 60
@@ -31,7 +32,7 @@ SCREENS: frozenset[str] = frozenset(
 )
 EARN_CATEGORIES: frozenset[str] = frozenset({"channel", "group", "view_post"})
 TASK_ACTIONS: frozenset[str] = frozenset({"view", "start", "check", "hide", "report", "back"})
-_VIEW_TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
+_VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
 
 
 class NavCallback(CallbackData, prefix="nav"):
@@ -86,7 +87,6 @@ class ViewConfirmCallback(CallbackData, prefix="vc"):
     attempt_id: int
     token: str
     page: int
-    owner: int
     issued: int
 
 
@@ -199,7 +199,6 @@ def report_skip_callback(telegram_id: int, *, issued: int | None = None) -> Repo
 def view_confirm_callback(
     attempt_id: int,
     token: str,
-    telegram_id: int,
     *,
     page: int = 1,
     issued: int | None = None,
@@ -210,7 +209,6 @@ def view_confirm_callback(
         attempt_id=attempt_id,
         token=token,
         page=max(1, page),
-        owner=telegram_id,
         issued=issued_now() if issued is None else issued,
     )
 
@@ -286,12 +284,10 @@ def is_valid_report_skip(
     return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
 
 
-def is_valid_view_confirm(
-    callback: ViewConfirmCallback, actor_telegram_id: int, now: int | None = None
-) -> bool:
+def is_valid_view_confirm(callback: ViewConfirmCallback, now: int | None = None) -> bool:
     return (
         callback.attempt_id > 0
         and callback.page >= 1
         and bool(_VIEW_TOKEN_RE.match(callback.token))
-        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+        and _fresh(callback.issued, issued_now() if now is None else now)
     )

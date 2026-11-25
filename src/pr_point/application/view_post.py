@@ -3,8 +3,12 @@
 Telegram does not expose a trustworthy "post was read" signal. This module
 therefore implements a server-timed interaction: the attempt is created before
 the timer starts, the confirmation gate is a persisted ``confirm_after``
-timestamp, and every boundary is re-checked against server time. It is never
-described as proof of reading.
+timestamp, and every boundary is re-checked against the authoritative
+PostgreSQL clock. It is never described as proof of reading.
+
+The confirmation callback carries an HMAC derived from a server-side secret and
+bound to the attempt, owner, nonce, and issue time. The raw nonce is never sent
+to the client.
 """
 
 from __future__ import annotations
@@ -12,11 +16,12 @@ from __future__ import annotations
 import hmac
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import (
     ACTIVE_ATTEMPT_STATUSES,
     AttemptNotActiveError,
@@ -24,13 +29,13 @@ from pr_point.application.earn import (
     AttemptNotOwnedError,
     EarnError,
     TaskNotAvailableError,
-    view_attempt_token,
 )
 from pr_point.application.settlement import (
     ReleaseOutcome,
     SettlementOutcome,
     SettlementService,
 )
+from pr_point.core.security import view_confirm_token
 from pr_point.domain.enums import AttemptStatus, TaskType
 from pr_point.infrastructure.db.models.campaign import Task
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt
@@ -48,6 +53,12 @@ class ViewNotReadyError(EarnError):
 
 class ViewTokenError(EarnError):
     code = "view_invalid_token"
+
+
+class ViewGateError(EarnError):
+    """A view-post attempt is missing its persisted confirmation gate."""
+
+    code = "view_gate_missing"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +80,9 @@ class ViewConfirmationResult:
 def confirmation_state(
     attempt: TaskAttempt,
     *,
-    now: datetime | None = None,
+    now: datetime,
 ) -> ViewConfirmationState:
     """Describe the server-side gate without trusting a client timestamp."""
-    current = now or datetime.now(UTC)
     if attempt.confirm_after is None:
         return ViewConfirmationState(
             ready=False,
@@ -81,7 +91,7 @@ def confirmation_state(
             confirm_after=None,
             expires_at=attempt.expires_at,
         )
-    if attempt.expires_at <= current:
+    if attempt.expires_at <= now:
         return ViewConfirmationState(
             ready=False,
             expired=True,
@@ -89,7 +99,7 @@ def confirmation_state(
             confirm_after=attempt.confirm_after,
             expires_at=attempt.expires_at,
         )
-    remaining = math.ceil((attempt.confirm_after - current).total_seconds())
+    remaining = math.ceil((attempt.confirm_after - now).total_seconds())
     return ViewConfirmationState(
         ready=remaining <= 0,
         expired=False,
@@ -100,8 +110,16 @@ def confirmation_state(
 
 
 class ViewPostService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        confirm_secret: str | None,
+        clock: Clock | None = None,
+    ) -> None:
         self.session = session
+        self.confirm_secret = confirm_secret
+        self.clock = clock or DatabaseClock()
 
     async def confirm(
         self,
@@ -109,16 +127,27 @@ class ViewPostService:
         user_id: int,
         attempt_id: int,
         token: str,
-        now: datetime | None = None,
+        issued: int,
     ) -> ViewConfirmationResult:
-        """Validate ownership, nonce, state, reservation, and the timer."""
-        current = now or datetime.now(UTC)
+        """Validate authentication, ownership, state, reservation, and the timer."""
+        if not self.confirm_secret:
+            # Fail closed: without a signing secret no confirmation can be
+            # authenticated, so no view-post attempt may settle.
+            raise ViewTokenError("view confirmation is not configured")
         attempt = await self._lock_attempt(attempt_id)
+        current = await self.clock.now(self.session)
         if attempt is None:
             raise AttemptNotFoundError("attempt does not exist")
         if attempt.user_id != user_id:
             raise AttemptNotOwnedError("attempt belongs to another user")
-        if not hmac.compare_digest(view_attempt_token(attempt.nonce), token):
+        expected = view_confirm_token(
+            self.confirm_secret,
+            attempt_id=attempt.id,
+            user_id=attempt.user_id,
+            nonce=attempt.nonce,
+            issued=issued,
+        )
+        if not hmac.compare_digest(expected, token):
             raise ViewTokenError("confirmation token does not match the attempt")
 
         task = (
@@ -127,13 +156,12 @@ class ViewPostService:
         if task is None or task.task_type is not TaskType.VIEW_POST:
             raise TaskNotAvailableError("attempt is not a view-post task")
 
-        settlement = SettlementService(self.session)
+        settlement = SettlementService(self.session, clock=self.clock)
         if attempt.status is AttemptStatus.SETTLED:
             outcome = await settlement.settle_attempt(
                 attempt.id,
                 user_id=user_id,
                 verifier_result={"result": "pass", "method": "timed_confirmation"},
-                now=current,
             )
             return ViewConfirmationResult(attempt.id, task.id, outcome)
         if attempt.status is AttemptStatus.EXPIRED:
@@ -158,18 +186,19 @@ class ViewPostService:
         if attempt.status not in ACTIVE_ATTEMPT_STATUSES:
             raise AttemptNotActiveError(f"attempt is {attempt.status.value}")
 
+        if attempt.confirm_after is None:
+            # A VIEW_POST attempt without a persisted gate is corrupt. Fail
+            # closed and leave the reservation for a separate valid release.
+            raise ViewGateError("attempt has no confirmation gate")
         if attempt.expires_at <= current:
             released = await settlement.release_attempt(
                 attempt.id,
                 status=AttemptStatus.EXPIRED,
                 failure_code="expired",
                 user_id=user_id,
-                now=current,
             )
             return ViewConfirmationResult(attempt.id, task.id, _as_outcome(released))
 
-        if attempt.confirm_after is None:
-            raise ViewTokenError("attempt has no confirmation gate")
         if current < attempt.confirm_after:
             raise ViewNotReadyError(
                 max(1, math.ceil((attempt.confirm_after - current).total_seconds())),
@@ -188,7 +217,6 @@ class ViewPostService:
                 "required_delay_seconds": delay,
                 "waited_seconds": max(0, int((current - attempt.started_at).total_seconds())),
             },
-            now=current,
         )
         return ViewConfirmationResult(attempt.id, task.id, outcome)
 

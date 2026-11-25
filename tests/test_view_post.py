@@ -15,17 +15,19 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select, text
 
-from db_helpers import make_campaign_task, make_user
+from db_helpers import FixedClock, make_campaign_task, make_user
 from pr_point.application.earn import (
+    AttemptNotFoundError,
+    AttemptNotOwnedError,
     EarnService,
     HideBlockedError,
     TaskNotAvailableError,
     post_message_id,
     safe_post_url,
-    view_attempt_token,
 )
 from pr_point.application.settlement import SettlementError, SettlementService
 from pr_point.application.view_post import (
+    ViewGateError,
     ViewNotReadyError,
     ViewPostService,
     ViewTokenError,
@@ -40,6 +42,7 @@ from pr_point.bot.callbacks import (
 )
 from pr_point.bot.handlers.earn import handle_task_action, handle_view_confirm
 from pr_point.core.config import Settings
+from pr_point.core.security import view_confirm_token
 from pr_point.domain.enums import (
     AttemptStatus,
     TaskType,
@@ -47,7 +50,7 @@ from pr_point.domain.enums import (
     WalletAccountType,
     WalletOwnerType,
 )
-from pr_point.infrastructure.db.models.campaign import Campaign
+from pr_point.infrastructure.db.models.campaign import Campaign, Task
 from pr_point.infrastructure.db.models.task_execution import (
     TaskAttempt,
     TaskCompletion,
@@ -56,6 +59,9 @@ from pr_point.infrastructure.db.models.task_execution import (
 from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.rate_limit import DisabledRateLimiter, RateLimitResult
+
+TEST_SECRET = "test-view-confirm-secret-0123456789abcdef"
+TEST_ISSUED = 1_800_000_000
 
 
 def test_public_post_urls_only() -> None:
@@ -90,10 +96,26 @@ def test_public_post_urls_only() -> None:
     assert post_message_id("https://t.me/+secret") is None
 
 
-def test_attempt_token_is_short_and_non_revealing() -> None:
-    token = view_attempt_token("8f14e45fceea167a5a36dedd4bea2543")
-    assert token == "8f14e45fceea"
-    assert len(token) == 12
+def test_view_confirm_token_is_hmac_bound_and_short() -> None:
+    nonce = "8f14e45fceea167a5a36dedd4bea2543"
+    token = view_confirm_token(
+        TEST_SECRET, attempt_id=42, user_id=7, nonce=nonce, issued=TEST_ISSUED
+    )
+    assert len(token) == 16
+    assert token == view_confirm_token(
+        TEST_SECRET, attempt_id=42, user_id=7, nonce=nonce, issued=TEST_ISSUED
+    )
+    assert token != view_confirm_token(
+        TEST_SECRET, attempt_id=43, user_id=7, nonce=nonce, issued=TEST_ISSUED
+    )
+    assert token != view_confirm_token(
+        TEST_SECRET, attempt_id=42, user_id=8, nonce=nonce, issued=TEST_ISSUED
+    )
+    assert token != view_confirm_token(
+        TEST_SECRET, attempt_id=42, user_id=7, nonce=nonce, issued=TEST_ISSUED + 1
+    )
+    with pytest.raises(ValueError):
+        view_confirm_token("", attempt_id=42, user_id=7, nonce=nonce, issued=TEST_ISSUED)
 
 
 def test_confirmation_state_uses_server_time_only() -> None:
@@ -114,46 +136,89 @@ def test_confirmation_state_uses_server_time_only() -> None:
     assert expired.expired and not expired.ready
 
 
-def test_view_callback_is_owned_fresh_and_short() -> None:
+def test_view_callback_is_fresh_and_short() -> None:
     now = int(time.time())
-    callback = view_confirm_callback(42, "abcdef123456", 7001, page=2, issued=now)
+    token = view_confirm_token(TEST_SECRET, attempt_id=42, user_id=7, nonce="a" * 32, issued=now)
+    callback = view_confirm_callback(42, token, page=2, issued=now)
     packed = callback.pack()
     assert len(packed) <= 64
-    assert is_valid_view_confirm(callback, 7001, now)
-    assert not is_valid_view_confirm(callback, 7002, now)
+    assert is_valid_view_confirm(callback, now)
     assert not is_valid_view_confirm(
         view_confirm_callback(
             42,
-            "abcdef123456",
-            7001,
+            token,
+            page=2,
             issued=now - STALE_CALLBACK_SECONDS - 1,
         ),
-        7001,
         now,
     )
     assert ViewConfirmCallback.unpack(packed).page == 2
+    with pytest.raises(ValueError):
+        view_confirm_callback(42, "zz" * 8, page=1)
 
 
-async def _start_view(session_factory, user_id: int, task_id: int, **kwargs):
+def test_view_callback_respects_telegram_payload_limit_for_large_ids() -> None:
+    token = "a" * 16
+    callback = view_confirm_callback(
+        2**63 - 1,
+        token,
+        page=999,
+        issued=9_999_999_999,
+    )
+    assert len(callback.pack()) <= 64
+
+
+async def _start_view(
+    session_factory,
+    user_id: int,
+    task_id: int,
+    *,
+    delay: int = 10,
+    ttl_minutes: int = 60,
+    clock=None,
+):
     async with UnitOfWork(session_factory) as uow:
-        return await EarnService(uow.session).create_attempt(user_id, task_id, **kwargs)
+        return await EarnService(
+            uow.session,
+            view_confirm_delay_seconds=delay,
+            view_confirm_secret=TEST_SECRET,
+            clock=clock,
+        ).create_attempt(user_id, task_id, ttl_minutes=ttl_minutes)
 
 
-async def _confirm(session_factory, *, user_id: int, attempt_id: int, token: str, now=None):
+async def _confirm(
+    session_factory,
+    *,
+    user_id: int,
+    attempt_id: int,
+    token: str,
+    clock=None,
+    issued: int = TEST_ISSUED,
+):
     async with UnitOfWork(session_factory) as uow:
-        return await ViewPostService(uow.session).confirm(
+        return await ViewPostService(
+            uow.session,
+            confirm_secret=TEST_SECRET,
+            clock=clock,
+        ).confirm(
             user_id=user_id,
             attempt_id=attempt_id,
             token=token,
-            now=now,
+            issued=issued,
         )
 
 
-async def _attempt_token(session_factory, attempt_id: int) -> str:
+async def _attempt_token(session_factory, attempt_id: int, *, issued: int = TEST_ISSUED) -> str:
     async with session_factory() as session:
         attempt = await session.get(TaskAttempt, attempt_id)
         assert attempt is not None
-        return view_attempt_token(attempt.nonce)
+        return view_confirm_token(
+            TEST_SECRET,
+            attempt_id=attempt.id,
+            user_id=attempt.user_id,
+            nonce=attempt.nonce,
+            issued=issued,
+        )
 
 
 async def _count(session_factory, model) -> int:
@@ -223,7 +288,11 @@ async def test_view_listing_start_and_hide_guard(clean_db, session_factory) -> N
 
     assert private_campaign.id and external_campaign.id
     async with session_factory() as session:
-        service = EarnService(session, view_confirm_delay_seconds=10)
+        service = EarnService(
+            session,
+            view_confirm_delay_seconds=10,
+            view_confirm_secret=TEST_SECRET,
+        )
         page = await service.list_page(worker_id, "view_post")
         counts = await service.counts(worker_id)
     assert counts.view_post == 1
@@ -244,8 +313,8 @@ async def test_view_listing_start_and_hide_guard(clean_db, session_factory) -> N
         session_factory,
         worker_id,
         valid_task_id,
-        view_delay_seconds=7,
-        now=now,
+        delay=7,
+        clock=FixedClock(now),
     )
     assert not started.already_active
     async with session_factory() as session:
@@ -275,7 +344,11 @@ async def test_view_listing_start_and_hide_guard(clean_db, session_factory) -> N
     )
 
     repeated = await _start_view(
-        session_factory, worker_id, valid_task_id, view_delay_seconds=7, now=now
+        session_factory,
+        worker_id,
+        valid_task_id,
+        delay=7,
+        clock=FixedClock(now),
     )
     assert repeated.already_active
     assert repeated.attempt_id == started.attempt_id
@@ -306,7 +379,7 @@ async def test_view_early_confirmation_preserves_attempt_then_settles_once(
         await session.commit()
 
     t0 = datetime.now(UTC)
-    started = await _start_view(session_factory, worker_id, task_id, view_delay_seconds=10, now=t0)
+    started = await _start_view(session_factory, worker_id, task_id, delay=10, clock=FixedClock(t0))
     token = await _attempt_token(session_factory, started.attempt_id)
 
     with pytest.raises(ViewNotReadyError) as early:
@@ -315,7 +388,7 @@ async def test_view_early_confirmation_preserves_attempt_then_settles_once(
             user_id=worker_id,
             attempt_id=started.attempt_id,
             token=token,
-            now=t0 + timedelta(seconds=4),
+            clock=FixedClock(t0 + timedelta(seconds=4)),
         )
     assert early.value.remaining_seconds == 6
     async with session_factory() as session:
@@ -339,8 +412,8 @@ async def test_view_early_confirmation_preserves_attempt_then_settles_once(
             session_factory,
             user_id=worker_id,
             attempt_id=started.attempt_id,
-            token="0" * 12,
-            now=t0 + timedelta(seconds=11),
+            token="0" * 16,
+            clock=FixedClock(t0 + timedelta(seconds=11)),
         )
 
     result = await _confirm(
@@ -348,7 +421,7 @@ async def test_view_early_confirmation_preserves_attempt_then_settles_once(
         user_id=worker_id,
         attempt_id=started.attempt_id,
         token=token,
-        now=t0 + timedelta(seconds=11),
+        clock=FixedClock(t0 + timedelta(seconds=11)),
     )
     assert not result.settlement.duplicate
     assert result.settlement.reward_points == 90
@@ -385,7 +458,7 @@ async def test_view_early_confirmation_preserves_attempt_then_settles_once(
         user_id=worker_id,
         attempt_id=started.attempt_id,
         token=token,
-        now=t0 + timedelta(seconds=12),
+        clock=FixedClock(t0 + timedelta(seconds=12)),
     )
     assert duplicate.settlement.duplicate
     assert await _count(session_factory, TaskCompletion) == 1
@@ -423,17 +496,318 @@ async def test_view_settlement_guard_blocks_early_direct_settlement(
         await session.commit()
 
     t0 = datetime.now(UTC)
-    started = await _start_view(session_factory, worker_id, task_id, view_delay_seconds=10, now=t0)
+    started = await _start_view(session_factory, worker_id, task_id, delay=10, clock=FixedClock(t0))
     async with UnitOfWork(session_factory) as uow:
         with pytest.raises(SettlementError) as exc:
-            await SettlementService(uow.session).settle_attempt(
+            await SettlementService(
+                uow.session, clock=FixedClock(t0 + timedelta(seconds=3))
+            ).settle_attempt(
                 started.attempt_id,
                 user_id=worker_id,
                 verifier_result={"result": "pass"},
-                now=t0 + timedelta(seconds=3),
             )
     assert exc.value.code == "view_not_ready"
     assert await _count(session_factory, TaskCompletion) == 0
+
+
+async def test_view_settlement_fails_closed_when_gate_is_missing(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20211)
+        worker = await make_user(session, 20212)
+        campaign, task = await make_campaign_task(
+            session, owner=owner, task_type=TaskType.VIEW_POST, gross=100
+        )
+        campaign_id = campaign.id
+        task_id = task.id
+        worker_id = worker.id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    started = await _start_view(session_factory, worker_id, task_id, delay=1, clock=FixedClock(t0))
+    token = await _attempt_token(session_factory, started.attempt_id)
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+        assert attempt is not None
+        attempt.confirm_after = None
+        await session.commit()
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(SettlementError) as exc:
+            await SettlementService(
+                uow.session, clock=FixedClock(t0 + timedelta(seconds=2))
+            ).settle_attempt(
+                started.attempt_id,
+                user_id=worker_id,
+                verifier_result={"result": "pass"},
+            )
+    assert exc.value.code == "view_gate_missing"
+
+    with pytest.raises(ViewGateError):
+        await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=started.attempt_id,
+            token=token,
+            clock=FixedClock(t0 + timedelta(seconds=2)),
+        )
+
+    assert await _count(session_factory, TaskCompletion) == 0
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+        assert attempt is not None and attempt.status is AttemptStatus.STARTED
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.ATTEMPT,
+            owner_id=started.attempt_id,
+            account_type=WalletAccountType.ATTEMPT_ESCROW,
+        )
+        == 100
+    )
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.CAMPAIGN,
+            owner_id=campaign_id,
+            account_type=WalletAccountType.CAMPAIGN_ESCROW,
+        )
+        == 200
+    )
+
+
+async def test_view_confirmation_rejects_modified_signature_and_wrong_attempt(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20221)
+        worker = await make_user(session, 20222)
+        _, task = await make_campaign_task(
+            session, owner=owner, task_type=TaskType.VIEW_POST, gross=100
+        )
+        task_id = task.id
+        worker_id = worker.id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    first = await _start_view(session_factory, worker_id, task_id, delay=1, clock=FixedClock(t0))
+    token = await _attempt_token(session_factory, first.attempt_id)
+    modified = token[:-1] + ("0" if token[-1] != "0" else "1")
+
+    with pytest.raises(ViewTokenError):
+        await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=first.attempt_id,
+            token=modified,
+            clock=FixedClock(t0 + timedelta(seconds=2)),
+        )
+    assert await _count(session_factory, TaskCompletion) == 0
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(ViewTokenError):
+            await ViewPostService(uow.session, confirm_secret=None).confirm(
+                user_id=worker_id,
+                attempt_id=first.attempt_id,
+                token=token,
+                issued=TEST_ISSUED,
+            )
+    assert await _count(session_factory, TaskCompletion) == 0
+
+    # Change the id the callback points at: no attempt exists under that id,
+    # so the service fails closed rather than authenticating a foreign row.
+    with pytest.raises(AttemptNotFoundError):
+        await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=first.attempt_id + 1,
+            token=token,
+            clock=FixedClock(t0 + timedelta(seconds=2)),
+        )
+
+
+async def test_view_confirmation_rejects_wrong_user_and_malformed_token(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20241)
+        worker = await make_user(session, 20242)
+        other = await make_user(session, 20243)
+        _, task = await make_campaign_task(
+            session, owner=owner, task_type=TaskType.VIEW_POST, gross=100
+        )
+        task_id = task.id
+        worker_id = worker.id
+        other_id = other.id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    started = await _start_view(session_factory, worker_id, task_id, delay=1, clock=FixedClock(t0))
+    token = await _attempt_token(session_factory, started.attempt_id)
+    ready = FixedClock(t0 + timedelta(seconds=2))
+
+    with pytest.raises(AttemptNotOwnedError):
+        await _confirm(
+            session_factory,
+            user_id=other_id,
+            attempt_id=started.attempt_id,
+            token=token,
+            clock=ready,
+        )
+    with pytest.raises(ViewTokenError):
+        await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=started.attempt_id,
+            token="not-a-token",
+            clock=ready,
+        )
+    with pytest.raises(ViewTokenError):
+        await _confirm(
+            session_factory,
+            user_id=worker_id,
+            attempt_id=started.attempt_id,
+            token=token,
+            clock=ready,
+            issued=TEST_ISSUED + 1,
+        )
+
+    assert await _count(session_factory, TaskCompletion) == 0
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.ATTEMPT,
+            owner_id=started.attempt_id,
+            account_type=WalletAccountType.ATTEMPT_ESCROW,
+        )
+        == 100
+    )
+
+
+async def test_view_start_fails_closed_without_configured_secret(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20251)
+        worker = await make_user(session, 20252)
+        campaign, task = await make_campaign_task(
+            session, owner=owner, task_type=TaskType.VIEW_POST, gross=100
+        )
+        campaign_id = campaign.id
+        task_id = task.id
+        worker_id = worker.id
+        await session.commit()
+
+    async with UnitOfWork(session_factory) as uow:
+        service = EarnService(
+            uow.session,
+            view_confirm_delay_seconds=10,
+            view_confirm_secret=None,
+        )
+        with pytest.raises(TaskNotAvailableError):
+            await service.preflight(worker_id, task_id)
+        with pytest.raises(TaskNotAvailableError):
+            await service.create_attempt(worker_id, task_id)
+
+    assert await _count(session_factory, TaskAttempt) == 0
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.CAMPAIGN,
+            owner_id=campaign_id,
+            account_type=WalletAccountType.CAMPAIGN_ESCROW,
+        )
+        == 300
+    )
+    async with session_factory() as session:
+        card = await EarnService(
+            session,
+            view_confirm_delay_seconds=10,
+            view_confirm_secret=None,
+        ).get_card(worker_id, task_id)
+    assert card.can_start is False
+
+
+async def test_view_delay_policy_and_snapshot(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 20231)
+        worker = await make_user(session, 20232)
+        invalid_tasks = []
+        for index, config in enumerate((0, 301, "10", True)):
+            _, task = await make_campaign_task(
+                session,
+                owner=owner,
+                task_type=TaskType.VIEW_POST,
+                gross=100,
+                verifier_config={"confirm_delay_seconds": config},
+                chat_id=-100700 - index,
+            )
+            invalid_tasks.append(task.id)
+        long_campaign, long_task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.VIEW_POST,
+            gross=100,
+            verifier_config={"confirm_delay_seconds": 300},
+            chat_id=-100800,
+        )
+        long_task_id = long_task.id
+        long_campaign_id = long_campaign.id
+        valid_campaign, valid_task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.VIEW_POST,
+            gross=100,
+            verifier_config={"confirm_delay_seconds": 7},
+            chat_id=-100801,
+        )
+        valid_campaign_id = valid_campaign.id
+        valid_task_id = valid_task.id
+        worker_id = worker.id
+        await session.commit()
+
+    async with session_factory() as session:
+        service = EarnService(
+            session,
+            view_confirm_delay_seconds=10,
+            view_confirm_secret=TEST_SECRET,
+        )
+        for task_id in invalid_tasks:
+            with pytest.raises(TaskNotAvailableError):
+                await service.preflight(worker_id, task_id)
+
+    with pytest.raises(TaskNotAvailableError):
+        await _start_view(session_factory, worker_id, long_task_id, ttl_minutes=1)
+    assert await _count(session_factory, TaskAttempt) == 0
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.CAMPAIGN,
+            owner_id=long_campaign_id,
+            account_type=WalletAccountType.CAMPAIGN_ESCROW,
+        )
+        == 300
+    )
+
+    t0 = datetime.now(UTC)
+    started = await _start_view(session_factory, worker_id, valid_task_id, clock=FixedClock(t0))
+    async with session_factory() as session:
+        task = await session.get(Task, valid_task_id)
+        assert task is not None
+        task.verifier_config = {"confirm_delay_seconds": 2}
+        await session.commit()
+
+    async with session_factory() as session:
+        card = await EarnService(
+            session,
+            view_confirm_delay_seconds=10,
+            view_confirm_secret=TEST_SECRET,
+            clock=FixedClock(t0 + timedelta(seconds=3)),
+        ).get_card(worker_id, valid_task_id)
+    assert card.view_delay_seconds == 7
+    assert card.view_remaining_seconds == 4
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+        assert attempt is not None
+        assert attempt.verifier_payload["required_delay_seconds"] == 7
+    assert valid_campaign_id
 
 
 async def test_view_expiry_releases_once_and_confirm_is_localized_state(
@@ -452,7 +826,12 @@ async def test_view_expiry_releases_once_and_confirm_is_localized_state(
 
     t0 = datetime.now(UTC)
     started = await _start_view(
-        session_factory, worker_id, task_id, view_delay_seconds=10, ttl_minutes=1, now=t0
+        session_factory,
+        worker_id,
+        task_id,
+        delay=10,
+        ttl_minutes=1,
+        clock=FixedClock(t0),
     )
     token = await _attempt_token(session_factory, started.attempt_id)
     result = await _confirm(
@@ -460,7 +839,7 @@ async def test_view_expiry_releases_once_and_confirm_is_localized_state(
         user_id=worker_id,
         attempt_id=started.attempt_id,
         token=token,
-        now=t0 + timedelta(minutes=2),
+        clock=FixedClock(t0 + timedelta(minutes=2)),
     )
     assert result.settlement.expired and result.settlement.released
     assert (
@@ -478,7 +857,7 @@ async def test_view_expiry_releases_once_and_confirm_is_localized_state(
         user_id=worker_id,
         attempt_id=started.attempt_id,
         token=token,
-        now=t0 + timedelta(minutes=3),
+        clock=FixedClock(t0 + timedelta(minutes=3)),
     )
     assert repeated.settlement.expired
     assert await _count(session_factory, TaskCompletion) == 0
@@ -494,12 +873,18 @@ async def test_view_expiry_releases_once_and_confirm_is_localized_state(
 
     # The existing worker covers timed attempts without a second expiry system.
     worker_started = await _start_view(
-        session_factory, worker_id, task_id, view_delay_seconds=10, ttl_minutes=1, now=t0
+        session_factory,
+        worker_id,
+        task_id,
+        delay=10,
+        ttl_minutes=1,
+        clock=FixedClock(t0),
     )
     from pr_point.application.settlement import expire_due_attempts
 
-    assert await expire_due_attempts(session_factory, now=t0 + timedelta(minutes=2)) == 1
-    assert await expire_due_attempts(session_factory, now=t0 + timedelta(minutes=2)) == 0
+    expiry_clock = FixedClock(t0 + timedelta(minutes=2))
+    assert await expire_due_attempts(session_factory, clock=expiry_clock) == 1
+    assert await expire_due_attempts(session_factory, clock=expiry_clock) == 0
     async with session_factory() as session:
         stored = await session.get(TaskAttempt, worker_started.attempt_id)
         assert stored is not None and stored.status is AttemptStatus.EXPIRED
@@ -517,7 +902,7 @@ async def test_concurrent_view_confirmations_settle_exactly_once(clean_db, sessi
         await session.commit()
 
     t0 = datetime.now(UTC)
-    started = await _start_view(session_factory, worker_id, task_id, view_delay_seconds=10, now=t0)
+    started = await _start_view(session_factory, worker_id, task_id, delay=10, clock=FixedClock(t0))
     token = await _attempt_token(session_factory, started.attempt_id)
     ready = t0 + timedelta(seconds=11)
 
@@ -527,14 +912,14 @@ async def test_concurrent_view_confirmations_settle_exactly_once(clean_db, sessi
             user_id=worker_id,
             attempt_id=started.attempt_id,
             token=token,
-            now=ready,
+            clock=FixedClock(ready),
         ),
         _confirm(
             session_factory,
             user_id=worker_id,
             attempt_id=started.attempt_id,
             token=token,
-            now=ready,
+            clock=FixedClock(ready),
         ),
         return_exceptions=True,
     )
@@ -594,6 +979,15 @@ def _labels(markup) -> list[str]:
     return [button.text for row in markup.inline_keyboard for button in row]
 
 
+def _confirm_data_from(markup) -> ViewConfirmCallback:
+    for row in markup.inline_keyboard:
+        for button in row:
+            data = button.callback_data
+            if data is not None and data.startswith("vc:"):
+                return ViewConfirmCallback.unpack(data)
+    raise AssertionError("confirmation callback not found")
+
+
 async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
     clean_db, session_factory
 ) -> None:
@@ -610,7 +1004,11 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
         task_id = task.id
         await session.commit()
 
-    settings = Settings(_env_file=None, view_post_confirm_delay_seconds=10)
+    settings = Settings(
+        _env_file=None,
+        view_post_confirm_delay_seconds=10,
+        view_confirm_secret=TEST_SECRET,
+    )
     start_callback = FakeCallback(worker.telegram_id)
     await handle_task_action(
         start_callback,
@@ -630,8 +1028,7 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
     async with session_factory() as session:
         attempt = (await session.execute(select(TaskAttempt))).scalar_one()
         attempt_id = attempt.id
-        token = view_attempt_token(attempt.nonce)
-    confirm_data = view_confirm_callback(attempt_id, token, worker.telegram_id, page=1)
+    confirm_data = _confirm_data_from(card_markup)
 
     early_callback = FakeCallback(worker.telegram_id)
     await handle_view_confirm(
@@ -661,8 +1058,13 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
     assert "active attempt" in (blocked_hide.answers[-1][0] or "")
     assert await _count(session_factory, UserHiddenTask) == 0
 
-    # Zero-delay task lets the same flow settle without sleeping.
-    zero_settings = Settings(_env_file=None, view_post_confirm_delay_seconds=0)
+    # A one-second task lets the same flow settle without sleeping: the test
+    # advances the persisted gate directly after the real Start handler.
+    zero_settings = Settings(
+        _env_file=None,
+        view_post_confirm_delay_seconds=1,
+        view_confirm_secret=TEST_SECRET,
+    )
     async with session_factory() as session:
         zero_campaign, zero_task = await make_campaign_task(
             session,
@@ -670,6 +1072,7 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
             task_type=TaskType.VIEW_POST,
             gross=100,
             title="Instant post",
+            verifier_config={"confirm_delay_seconds": 1},
         )
         zero_task_id = zero_task.id
         await session.commit()
@@ -683,16 +1086,17 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
         rate_limiter=DisabledRateLimiter(),
         settings=zero_settings,
     )
+    zero_confirm_data = _confirm_data_from(zero_start.message.edited[-1][1])
     async with session_factory() as session:
         zero_attempt = (
             await session.execute(select(TaskAttempt).where(TaskAttempt.task_id == zero_task_id))
         ).scalar_one()
-        zero_attempt_id = zero_attempt.id
-        zero_token = view_attempt_token(zero_attempt.nonce)
+        zero_attempt.confirm_after = zero_attempt.started_at
+        await session.commit()
     success_callback = FakeCallback(worker.telegram_id)
     await handle_view_confirm(
         success_callback,
-        view_confirm_callback(zero_attempt_id, zero_token, worker.telegram_id, page=1),
+        zero_confirm_data,
         user=worker,
         session_factory=session_factory,
         locale="en",
@@ -706,7 +1110,7 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
     duplicate_callback = FakeCallback(worker.telegram_id)
     await handle_view_confirm(
         duplicate_callback,
-        view_confirm_callback(zero_attempt_id, zero_token, worker.telegram_id, page=1),
+        zero_confirm_data,
         user=worker,
         session_factory=session_factory,
         locale="en",
@@ -718,7 +1122,7 @@ async def test_mocked_handler_start_early_confirm_then_settle_and_hide_guard(
     limited_callback = FakeCallback(worker.telegram_id)
     await handle_view_confirm(
         limited_callback,
-        view_confirm_callback(zero_attempt_id, zero_token, worker.telegram_id, page=1),
+        zero_confirm_data,
         user=worker,
         session_factory=object(),
         locale="en",
@@ -734,22 +1138,24 @@ async def test_confirm_callback_rejects_foreign_owner(clean_db, session_factory)
     async with session_factory() as session:
         owner = await make_user(session, 20601)
         worker = await make_user(session, 20602)
+        other = await make_user(session, 20603)
         _, task = await make_campaign_task(
             session, owner=owner, task_type=TaskType.VIEW_POST, gross=100
         )
         task_id = task.id
         await session.commit()
 
-    started = await _start_view(session_factory, worker.id, task_id, view_delay_seconds=0)
-    token = await _attempt_token(session_factory, started.attempt_id)
+    issued = int(time.time())
+    started = await _start_view(session_factory, worker.id, task_id, delay=1)
+    token = await _attempt_token(session_factory, started.attempt_id, issued=issued)
     callback = FakeCallback(7999)
     await handle_view_confirm(
         callback,
-        view_confirm_callback(started.attempt_id, token, worker.telegram_id),
-        user=SimpleNamespace(id=worker.id, telegram_id=7999),
+        view_confirm_callback(started.attempt_id, token, page=1, issued=issued),
+        user=SimpleNamespace(id=other.id, telegram_id=7999),
         session_factory=session_factory,
         locale="en",
-        settings=Settings(_env_file=None),
+        settings=Settings(_env_file=None, view_confirm_secret=TEST_SECRET),
     )
     assert callback.answers and callback.answers[0][1] is True
     assert callback.message.edited == []
@@ -773,14 +1179,14 @@ async def test_settlement_campaign_status_unchanged_on_view_settlement(
         await session.commit()
 
     t0 = datetime.now(UTC)
-    started = await _start_view(session_factory, worker.id, task_id, view_delay_seconds=0, now=t0)
+    started = await _start_view(session_factory, worker.id, task_id, delay=1, clock=FixedClock(t0))
     token = await _attempt_token(session_factory, started.attempt_id)
     await _confirm(
         session_factory,
         user_id=worker.id,
         attempt_id=started.attempt_id,
         token=token,
-        now=t0,
+        clock=FixedClock(t0 + timedelta(seconds=1)),
     )
     async with session_factory() as session:
         stored = await session.get(Campaign, campaign_id)

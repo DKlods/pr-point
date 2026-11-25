@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-from datetime import UTC, datetime
+import uuid
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -27,6 +26,7 @@ from pr_point.bot.callbacks import (
 )
 from pr_point.core.i18n import translate
 from pr_point.core.locales import SUPPORTED_LOCALES
+from pr_point.core.security import view_confirm_token
 
 _LEVEL_CODES = ("starter", "bronze", "silver", "gold", "platinum")
 
@@ -374,11 +374,14 @@ def render_task_card(card: EarnTaskCard, locale: str) -> str:
                 )
             )
         lines.append(translate("earn.card.view.disclaimer", locale=locale))
-        if card.existing_attempt_id is not None and card.confirm_after is not None:
-            remaining = math.ceil((card.confirm_after - datetime.now(UTC)).total_seconds())
-            if remaining > 0:
+        if card.existing_attempt_id is not None and card.view_remaining_seconds is not None:
+            if card.view_remaining_seconds > 0:
                 lines.append(
-                    translate("earn.card.view.remaining", locale=locale, seconds=remaining)
+                    translate(
+                        "earn.card.view.remaining",
+                        locale=locale,
+                        seconds=card.view_remaining_seconds,
+                    )
                 )
             else:
                 lines.append(translate("earn.card.view.ready", locale=locale))
@@ -396,7 +399,12 @@ def render_task_card(card: EarnTaskCard, locale: str) -> str:
 
 
 def task_keyboard(
-    card: EarnTaskCard, locale: str, telegram_id: int, *, page: int
+    card: EarnTaskCard,
+    locale: str,
+    telegram_id: int,
+    *,
+    page: int,
+    view_confirm_secret: str | None = None,
 ) -> InlineKeyboardMarkup:
     issued = issued_now()
     rows: list[list[InlineKeyboardButton]] = []
@@ -410,15 +418,26 @@ def task_keyboard(
             ]
         )
     if card.existing_attempt_id is not None:
-        if card.category == "view_post" and card.attempt_token is not None:
+        if (
+            card.category == "view_post"
+            and card.attempt_nonce is not None
+            and card.attempt_user_id is not None
+            and view_confirm_secret
+        ):
+            token = view_confirm_token(
+                view_confirm_secret,
+                attempt_id=card.existing_attempt_id,
+                user_id=card.attempt_user_id,
+                nonce=uuid.UUID(card.attempt_nonce),
+                issued=issued,
+            )
             rows.append(
                 [
                     InlineKeyboardButton(
                         text=translate("earn.button.confirm_view", locale=locale),
                         callback_data=view_confirm_callback(
                             card.existing_attempt_id,
-                            card.attempt_token,
-                            telegram_id,
+                            token,
                             page=page,
                             issued=issued,
                         ).pack(),

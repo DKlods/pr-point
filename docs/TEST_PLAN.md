@@ -538,35 +538,43 @@ Mocked Telegram responses are **not** counted as live verification.
 
 ## 16. Phase 5 executed test record and staging checklist
 
-### 16.1 Executed on 23 November 2026
+### 16.1 Executed Phase 5 record (initial 23 November 2026; correction pass 24–25 November 2026)
 
-Environment: Windows/PowerShell; Python 3.15 working venv; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The approved Docker runtime remains Python 3.14.10; the host venv is a test workaround, not a deployment change.
+Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The initial run used a Python 3.15 host workaround; the correction pass re-ran on the required Python 3.14.10. Local application-control policy blocks the unsigned SQLAlchemy C-extension DLLs, so the suite ran with SQLAlchemy's supported pure-Python fallback; native `asyncpg`, `pydantic-core`, and `greenlet` extensions loaded normally. This is a host test-environment workaround, not a deployment change.
 
 | Layer | Tests | Result |
 |---|---|---|
 | Unit — public post URL/token/timer state/callback freshness | `tests/test_view_post.py` | passed |
+| Unit — HMAC binding, callback freshness, stale/large payload bounds, missing secret | `tests/test_view_post.py`, `tests/test_config.py` | passed |
 | Unit — RU/EN Earn home/card and locale parity | `tests/test_earn_ui.py`, locale catalog checks | passed |
 | Mocked-Telegram handler flow (Start, early confirm, settle, duplicate, hide guard, rate limit) | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — listing/counts, start + reservation, repeated Start | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — early confirmation preserves attempt, settlement exactly once | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — defensive `confirm_after` guard in shared settlement | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — NULL gate fails closed with no completion, reward, fee, referral, or ledger row | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — modified, malformed, wrong-attempt, wrong-user, wrong-issued, and missing-secret tokens rejected | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — delay bounds, TTL fit, immutable persisted delay, default 10 | `tests/test_view_post.py`, `tests/test_config.py` | passed |
 | Real PostgreSQL — expiry via confirmation and via the existing worker, repeated expiry harmless | `tests/test_view_post.py` | passed |
 | Real PostgreSQL — concurrent confirmations settle exactly once | `tests/test_view_post.py` | passed |
+| Real PostgreSQL — shared settlement/release/expiry with injected fixed clock | `tests/test_earn_postgres.py` | passed |
 | Real Redis — fixed-window enforcement, including a confirmation scope | `tests/test_rate_limit.py` | passed |
-| Full suite | `pytest -q` | **223 passed** |
-| Ruff | `ruff check src tests` | passed |
+| Full suite | `pytest -q` | **232 passed** (initial Phase 5 run: 223) |
+| Ruff | `ruff check src tests`, `ruff format --check src tests` | passed |
+| Babel | `pybabel compile` | catalogs compiled |
 | Alembic | `alembic check` | no new upgrade operations |
 | Live Telegram | real bot token + controlled public channel post | **not executed — no credentials/test chat available** |
 
 Mocked Telegram responses are **not** counted as live verification.
 
+The correction pass specifically verified: a `VIEW_POST` attempt with `confirm_after IS NULL` cannot settle or confirm and leaves the attempt and reservation intact; a missing `VIEW_CONFIRM_SECRET` rejects Start and confirmation; a modified token, altered attempt id, foreign user, changed issue time, malformed token, missing secret, and stale callback are rejected; the packed payload stays within 64 bytes even with large ids; delay values 0, 301, non-integer, and boolean are rejected before any attempt or reservation; and the persisted delay snapshot survives a later task-config change while a 300-second delay is rejected when it cannot fit inside the attempt TTL.
+
 ### 16.2 Manual staging checklist for view posts (not executed)
 
 1. Create a controlled test bot and a public test channel with at least one post; ensure the post link has the public `t.me/<username>/<id>` form.
-2. Seed one funded active `view_post` campaign with timed confirmation and a non-zero delay; never seed production data.
-3. Start the worker with a real `BOT_TOKEN` and open Earn. Confirm a separate View posts count and empty/non-empty state in RU and EN.
+2. Seed one funded active `view_post` campaign with timed confirmation and a delay in the 1–300 second range; never seed production data.
+3. Start the worker with a real `BOT_TOKEN` and `VIEW_CONFIRM_SECRET`; open Earn. Confirm a separate View posts count and empty/non-empty state in RU and EN.
 4. Open a view-post card. Confirm it shows the public post link, minimum delay, reward, instructions, retention information, targeting, and the honest timed-confirmation disclaimer; confirm no attempt or reservation exists yet.
-5. Press Start and confirm exactly one attempt with `confirm_after = started_at + delay` and one gross reservation. Press Start again and confirm no second attempt/reservation.
+5. Press Start and confirm exactly one attempt with `confirm_after = clock_timestamp() + delay` and one gross reservation. Press Start again and confirm no second attempt/reservation.
 6. Press `I Viewed It` immediately; confirm the remaining-time alert and that the attempt/reservation still exist.
 7. Wait until the delay passes, press `I Viewed It`, and confirm one completion, the exact integer split, and the fee/referral entries.
 8. Press the same button again or reuse the old message; confirm a duplicate result with no second completion or ledger transaction.
@@ -575,3 +583,5 @@ Mocked Telegram responses are **not** counted as live verification.
 11. Attempt malformed/invite/`/c/`/credential-bearing/non-Telegram targets; confirm they never appear and Start rejects them.
 12. Switch RU/EN during an active attempt; confirm the attempt still settles once with unchanged amounts.
 13. Exercise Start/confirm rapidly; confirm the configured Redis limits fail closed with a retry message.
+14. Edit a copied callback token or attempt id, use another Telegram account, and replay an old message after 15 minutes; confirm each is rejected without a completion or ledger transaction.
+15. Remove `VIEW_CONFIRM_SECRET`; confirm view-post Start is refused and an existing confirmation fails closed.

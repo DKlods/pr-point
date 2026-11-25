@@ -12,6 +12,7 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, Update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pr_point.application.chat_access import BotAccessUpdate, handle_bot_access_change
+from pr_point.application.clock import DatabaseClock
 from pr_point.application.earn import (
     AlreadyActiveError,
     AttemptContext,
@@ -148,6 +149,7 @@ async def _load_home(
         counts = await EarnService(
             session,
             view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
+            view_confirm_secret=config.view_confirm_secret_value,
         ).counts(user_id)
         user = await session.get(User, user_id)
         country = user.country_code if user is not None else None
@@ -189,6 +191,7 @@ def _earn_service(session: AsyncSession, settings: Settings | None = None) -> Ea
     return EarnService(
         session,
         view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
+        view_confirm_secret=config.view_confirm_secret_value,
     )
 
 
@@ -226,7 +229,13 @@ async def _show_card(
         return
     await callback.message.edit_text(
         render_task_card(card, locale),
-        reply_markup=task_keyboard(card, locale, callback.from_user.id, page=page),
+        reply_markup=task_keyboard(
+            card,
+            locale,
+            callback.from_user.id,
+            page=page,
+            view_confirm_secret=_settings(settings).view_confirm_secret_value,
+        ),
     )
 
 
@@ -427,7 +436,6 @@ async def _start_attempt(
                 callback_data.task_id,
                 ttl_minutes=settings.task_attempt_ttl_minutes,
                 preflight_member_status=preflight_member_status,
-                view_delay_seconds=context.view_delay_seconds,
             )
     except EarnError as exc:
         await callback.answer(_error_text(exc, locale), show_alert=True)
@@ -485,11 +493,12 @@ async def _check_attempt(
             context = await _earn_service(session, settings).load_attempt_context(
                 user.id, callback_data.task_id
             )
+            current = await DatabaseClock().now(session)
         except EarnError as exc:
             await callback.answer(_error_text(exc, locale), show_alert=True)
             return
 
-    if context.expires_at <= datetime.now(UTC):
+    if context.expires_at <= current:
         try:
             async with UnitOfWork(session_factory) as uow:
                 await SettlementService(uow.session).release_attempt(
@@ -655,7 +664,7 @@ async def handle_view_confirm(
         user is None
         or session_factory is None
         or callback.message is None
-        or not is_valid_view_confirm(callback_data, callback.from_user.id)
+        or not is_valid_view_confirm(callback_data)
     ):
         await reject_callback(callback, locale)
         return
@@ -674,10 +683,14 @@ async def handle_view_confirm(
     task_id: int | None = None
     try:
         async with UnitOfWork(session_factory) as uow:
-            result = await ViewPostService(uow.session).confirm(
+            result = await ViewPostService(
+                uow.session,
+                confirm_secret=config.view_confirm_secret_value,
+            ).confirm(
                 user_id=user.id,
                 attempt_id=callback_data.attempt_id,
                 token=callback_data.token,
+                issued=callback_data.issued,
             )
     except ViewNotReadyError as exc:
         task_id = exc.task_id

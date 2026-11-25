@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
 from pr_point.application.outbox import enqueue_notification
 from pr_point.domain.enums import (
@@ -74,9 +75,10 @@ class ReleaseOutcome:
 
 
 class SettlementService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, *, clock: Clock | None = None) -> None:
         self.session = session
         self.ledger = WalletLedgerService(session)
+        self.clock = clock or DatabaseClock()
 
     async def settle_attempt(
         self,
@@ -84,9 +86,7 @@ class SettlementService:
         *,
         user_id: int,
         verifier_result: dict[str, object],
-        now: datetime | None = None,
     ) -> SettlementOutcome:
-        current = now or datetime.now(UTC)
         attempt = await self._lock_attempt(attempt_id)
         if attempt is None:
             raise SettlementError("attempt_not_found")
@@ -103,6 +103,17 @@ class SettlementService:
             raise SettlementError("attempt_not_active")
 
         task, campaign = await self._lock_task_and_campaign(attempt)
+        current = await self.clock.now(self.session)
+
+        # Timed-confirmation tasks share this settlement path. The server-side
+        # gate is enforced here as well as in the view-post service so no other
+        # caller can settle before ``confirm_after``. A missing gate is a
+        # corrupt state and fails closed instead of being treated as ready.
+        if task.task_type is TaskType.VIEW_POST:
+            if attempt.confirm_after is None:
+                raise SettlementError("view_gate_missing")
+            if attempt.confirm_after > current:
+                raise SettlementError("view_not_ready")
 
         if attempt.expires_at <= current:
             await self._release_locked(
@@ -122,16 +133,6 @@ class SettlementService:
             attempt.closed_at = attempt.closed_at or current
             await self.session.flush()
             return self._outcome(existing, duplicate=True)
-
-        # Timed-confirmation tasks share this settlement path. The server-side
-        # gate is enforced here as well as in the view-post service so no other
-        # caller can settle before ``confirm_after``.
-        if (
-            task.task_type is TaskType.VIEW_POST
-            and attempt.confirm_after is not None
-            and attempt.confirm_after > current
-        ):
-            raise SettlementError("view_not_ready")
 
         if (
             task.status in UNAVAILABLE_TASK_STATUSES
@@ -302,9 +303,7 @@ class SettlementService:
         status: AttemptStatus = AttemptStatus.FAILED,
         failure_code: str = "verification_failed",
         user_id: int | None = None,
-        now: datetime | None = None,
     ) -> ReleaseOutcome:
-        current = now or datetime.now(UTC)
         if status not in {AttemptStatus.FAILED, AttemptStatus.EXPIRED, AttemptStatus.CANCELLED}:
             raise SettlementError("release_status_invalid")
         attempt = await self._lock_attempt(attempt_id)
@@ -320,6 +319,7 @@ class SettlementService:
                 destination="none",
             )
         task, campaign = await self._lock_task_and_campaign(attempt)
+        current = await self.clock.now(self.session)
         return await self._release_locked(
             attempt,
             task=task,
@@ -509,12 +509,13 @@ class SettlementService:
 async def expire_due_attempts(
     session_factory,
     *,
-    now: datetime | None = None,
+    clock: Clock | None = None,
     limit: int = 100,
 ) -> int:
     """Expire attempts whose reservation window has elapsed. Safe to repeat."""
-    current = now or datetime.now(UTC)
+    clock = clock or DatabaseClock()
     async with UnitOfWork(session_factory) as uow:
+        current = await clock.now(uow.session)
         attempt_ids = list(
             (
                 await uow.session.execute(
@@ -531,11 +532,10 @@ async def expire_due_attempts(
     expired = 0
     for attempt_id in attempt_ids:
         async with UnitOfWork(session_factory) as uow:
-            outcome = await SettlementService(uow.session).release_attempt(
+            outcome = await SettlementService(uow.session, clock=clock).release_attempt(
                 attempt_id,
                 status=AttemptStatus.EXPIRED,
                 failure_code="expired",
-                now=current,
             )
             expired += int(outcome.released)
     return expired

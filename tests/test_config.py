@@ -114,3 +114,32 @@ def test_validation_error_omits_input_values(fake_token: str) -> None:
 def test_health_port_bounds() -> None:
     with pytest.raises(ValidationError):
         make_settings(health_port=0)
+
+
+def test_view_delay_range_and_default() -> None:
+    assert make_settings().view_post_confirm_delay_seconds == 10
+    assert make_settings(view_post_confirm_delay_seconds=1).view_post_confirm_delay_seconds == 1
+    assert make_settings(view_post_confirm_delay_seconds=300).view_post_confirm_delay_seconds == 300
+    for value in (0, -1, 301):
+        with pytest.raises(ValidationError):
+            make_settings(view_post_confirm_delay_seconds=value)
+
+
+def test_view_confirm_secret_is_required_in_production() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(environment="production")
+    settings = make_settings(
+        environment="production",
+        view_confirm_secret=SecretStr("x" * 32),
+    )
+    assert settings.view_confirm_secret_value == "x" * 32
+
+
+def test_view_confirm_secret_has_a_minimum_length_and_stays_secret() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(view_confirm_secret=SecretStr("short"))
+    secret = "s" * 40
+    settings = make_settings(view_confirm_secret=SecretStr(secret))
+    assert settings.view_confirm_secret_value == secret
+    assert settings.safe_summary()["view_confirm_secret_set"] is True
+    assert secret not in repr(settings.safe_summary())

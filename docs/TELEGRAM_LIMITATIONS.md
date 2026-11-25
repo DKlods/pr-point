@@ -355,11 +355,11 @@ The Bot API still exposes no trustworthy "this user read this post" event. A `me
 
 ### 9.2 Persisted timer
 
-`confirm_after`, `started_at`, and `expires_at` live in PostgreSQL. A handler never sleeps, and no client-supplied timestamp is accepted. Redis is not used as the timer source of truth.
+`confirm_after`, `started_at`, and `expires_at` live in PostgreSQL. All attempt, gate, confirmation, settlement, expiry, and release decisions use `clock_timestamp()` (not transaction-start `now()`), because row locks can be held while the wall clock advances. A handler never sleeps, and no client-supplied timestamp is accepted. Redis is not used as the timer source of truth. Tests inject a fixed clock; production wiring does not accept a caller-supplied clock or `now` argument.
 
-### 9.3 Callback payload
+### 9.3 Callback authentication
 
-The confirmation callback (`vc`) carries the attempt ID, a 12-hex token derived from the attempt nonce, the expected Telegram owner, an issue timestamp, and the page. The packed callback remains under Telegram's 64-byte limit. Freshness uses the existing 900-second callback window; ownership and the token are checked before any service call. The nonce and token are never logged or rendered as page text.
+The confirmation callback (`vc`) carries the attempt ID, a 16-hex HMAC token, the page, and an issue timestamp. The token is `HMAC-SHA256` over `view_confirm:v1:<attempt_id>:<user_id>:<nonce>:<issued>` using the configured `VIEW_CONFIRM_SECRET`, truncated to 16 hex characters, and verified with `hmac.compare_digest()`. The Telegram owner is not stored in the payload; the service derives it from the authenticated update and checks it against the attempt. The packed callback remains under Telegram's 64-byte limit. Freshness uses the existing 900-second callback window; the HMAC also binds the issue time, so an edited timestamp fails. A missing secret fails closed. The nonce, token, and secret are never logged or rendered as page text.
 
 ### 9.4 Public post targets only
 

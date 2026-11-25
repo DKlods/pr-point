@@ -208,9 +208,9 @@ Requirement IDs are used by `docs/TEST_PLAN.md`.
 **View post**
 
 - Create a persistent attempt with `started_at`, `confirm_after`, `expires_at`, nonce, and reservation.
-- Default delay is 10 seconds, configurable per deployment and optionally pinned per task.
-- Never use `asyncio.sleep()` in a handler as the timer; server time in PostgreSQL is authoritative.
-- Confirmation requires a fresh, owner-bound callback, the attempt nonce, an active reservation, and `now() >= confirm_after`.
+- Default delay is 10 seconds within the accepted 1–300 second range, configurable per deployment and optionally pinned per task. An out-of-range or non-integer task value is rejected before an attempt is created or funds move.
+- Never use `asyncio.sleep()` in a handler as the timer; PostgreSQL `clock_timestamp()` is authoritative for creation, the gate, confirmation, settlement, expiry, and release.
+- Confirmation requires an HMAC-authenticated callback bound to the attempt, the authenticated user, the stored nonce, and the issue time, plus an active reservation and `clock_timestamp() >= confirm_after`. A missing `confirm_after` fails closed.
 - An early press preserves the attempt and shows the remaining time; expiry releases the reservation exactly once.
 - Advertiser UI says "timed confirmation", never "verified view".
 
@@ -274,15 +274,16 @@ Phase 5 implements `view_post` end to end for public Telegram posts; every other
 - **Catalogue** — Earn gains a separate **View posts** entry with a real eligible count, stable newest-first pagination, and a category-specific empty state. Channels and Groups are unchanged. Only tasks whose campaign target is a public `t.me/<username>/<message_id>` post, with `TIMED_CONFIRMATION` on both campaign and task, can appear. Malformed, invite, `/c/`, fragment-bearing, credential-bearing, non-Telegram, or non-timed targets are excluded and rejected by Start.
 - **Card** — title, public post link, instructions, net performer reward, verification description, minimum delay, retention information, Premium/country targeting, status, and the type-specific action. The card explicitly states that Telegram has no reading receipt and that this is a timed confirmation, not verified reading. Opening a card never reserves funds.
 - **Explicit Start** — validates task/campaign status, capacity, campaign escrow, owner, prior completion, active attempt, Premium, declared country, publication target, public post URL, and timed-confirmation mode; then creates the attempt and the gross reservation in one transaction. A repeated or concurrent Start returns the existing attempt without a second reserve.
-- **Server-side timer** — the attempt persists `started_at`, `confirm_after = started_at + delay`, `expires_at`, a unique nonce, and the delay snapshot in `verifier_payload`. The default delay is 10 seconds (`view_post_confirm_delay_seconds`); a task may pin a different non-zero delay. No handler sleeps and no client timestamp is trusted.
-- **Confirmation** — the dedicated `I Viewed It` callback carries a short nonce-derived token, owner, issue time, and page. The service validates callback freshness/ownership, attempt ownership, nonce, active status, expiry, reservation, task type, and the server-side `confirm_after` gate. Settlement re-checks the same gate defensively and runs through the Phase 4 atomic settlement path, including waiver-at-settlement, the 10% referral reward, idempotency keys, and balanced integer ledger entries.
+- **Server-side timer** — the attempt persists `started_at`, `confirm_after = clock_timestamp() + delay`, `expires_at`, a unique nonce, and the delay snapshot in `verifier_payload`. The default delay is 10 seconds (`view_post_confirm_delay_seconds`); deployment and task delays must be integers in the 1–300 second range, otherwise Start is rejected before an attempt or reservation exists. PostgreSQL `clock_timestamp()` supplies attempt creation, `confirm_after`, `expires_at`, confirmation, settlement, expiry, and release; no handler sleeps and no client timestamp is trusted.
+- **Confirmation** — the dedicated `I Viewed It` callback carries the attempt id, a 16-hex HMAC token, the page, and the issue time. The token is computed with a server-side `VIEW_CONFIRM_SECRET` over the attempt id, authenticated user id, stored nonce, and issue time, and compared with `hmac.compare_digest()`. The service derives ownership from the authenticated Telegram update, validates freshness, attempt ownership, token, active status, expiry, reservation, task type, and the server-side `confirm_after` gate. A missing gate raises `view_gate_missing` and fails closed without completion, reward, fee, referral, or ledger posting. Settlement re-checks the same gate defensively and runs through the Phase 4 atomic settlement path, including waiver-at-settlement, the 10% referral reward, idempotency keys, and balanced integer ledger entries.
+- **Missing secret** — view-post Start is rejected and confirmation fails closed when `VIEW_CONFIRM_SECRET` is absent. Production configuration requires a secret of at least 32 characters.
 - **Early press** — returns the remaining whole seconds, preserves the attempt and reservation, and never credits or closes anything.
 - **Expiry** — `I Viewed It`, Check, and the existing worker route expiry through the shared exactly-once release path. Repeated or reprocessed expiry is harmless; an expired confirmation returns a localized expired result.
 - **Hide** — blocked while an active attempt exists (`hide_blocked_active`) so a funded reservation cannot be stranded. Hiding after the attempt closes remains idempotent and moves no money.
 - **Next** — no silent auto-start exists. A user must open a card and press Start explicitly.
 - **Rate limits** — Start and confirmation use configurable Redis fixed windows and fail closed, like the other Earn entry points.
 - **Retention** — advertiser-requested retention is displayed honestly as information and is **not** enforced or held in Phase 5. No multi-day hold, no false claim of verification.
-- **Secrets** — only public post URLs are rendered; invite links, `/c/` links, nonces, and tokens are never logged or exposed as page content.
+- **Secrets** — only public post URLs are rendered; invite links, `/c/` links, nonces, tokens, and the HMAC secret are never logged or exposed as page content.
 
 ---
 
