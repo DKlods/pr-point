@@ -368,3 +368,53 @@ Only `http(s)://t.me/<public_username>/<message_id>`-shaped links are accepted. 
 ### 9.5 Live verification status
 
 No real bot token or controlled test chat was available. Live Telegram view-post interaction was **not executed**. All view-post flow tests use mocked Telegram handlers and the real PostgreSQL/Redis test services; they are reported separately from live results. The manual staging checklist is in `docs/TEST_PLAN.md` §16.2.
+
+---
+
+## 10. Phase 6 implementation record
+
+### 10.1 Reaction updates
+
+- `message_reaction` is delivered only when the bot is an administrator in the chat **and** the deployment explicitly requests the update type. Phase 6 adds `TELEGRAM_ALLOWED_UPDATES` with `message` and `callback_query` mandatory and `message_reaction` present by default.
+- Removing `message_reaction` from the list does not break existing categories. It hides automatic reaction tasks and makes their Start fail closed with a localized explanation. Manual reaction tasks remain available.
+- Only personal `MessageReactionUpdated` updates with a real `user` are accepted. `actor_chat` updates are anonymous and ignored. `MessageReactionCountUpdated` is registered only to log that it is ignored; it never settles anything.
+- A reaction removal arrives as an empty `new_reaction`. It never settles, even when `old_reaction` contained an allowed value.
+- Telegram can deliver duplicate or out-of-order updates. Settlement uses `task_attempt_settlement:{attempt_id}` and returns the existing completion, so no second reward is posted.
+- The target message is resolved from `target_message_id` or from a public `t.me/<username>/<message_id>` post URL at event time. The bot does not invent a `getChatHistory` call.
+
+### 10.2 Bot actions
+
+- The Bot API does not expose another bot's private chat history, button presses, or completed actions. Phase 6 therefore implements **manual screenshot review only**.
+- No `BOT_TOKEN`, API key, or third-party integration field is accepted. No automatic bot-action verifier is registered.
+- A screenshot is not cryptographic proof. The card and review copy say so, and the completion is labelled as manually reviewed.
+- Live testing of a third-party bot action was not possible and is not claimed.
+
+### 10.3 Web App `initData`
+
+- HMAC-SHA256 validation follows Telegram's documented scheme: `secret_key = HMAC_SHA256(key=b"WebAppData", msg=bot_token)`, then `HMAC_SHA256(key=secret_key, msg=data_check_string)`. Only `hash` is excluded; the comparison is constant time.
+- `auth_date` is bounded against the PostgreSQL clock: maximum age 300 seconds, permitted future skew 60 seconds. The value is not trusted as a client clock.
+- The service validates the Telegram user, attempt ownership, task type, task id, declared Web App mode, stored nonce, nonce issue time, 15-minute nonce TTL, attempt status, expiry, and replay state.
+- The nonce is stored in `task_attempts.verifier_payload.web_app` and marked used before settlement. A replay is rejected; a settled attempt returns the existing completion.
+- `initData` proves identity and payload integrity, not an arbitrary business action. The result records `business_action_attested=false`.
+- No production Mini App or HTTP endpoint is deployed in Phase 6. `WEB_APP_ENABLED` defaults to `false`; automatic Web App tasks are hidden and rejected by preflight. Only explicitly declared manual tasks are listed.
+- Live Mini App validation was not executed because no Mini App endpoint or bot token was available.
+
+### 10.4 Premium Boost
+
+- `getUserChatBoosts(chat_id, user_id)` requires administrator rights in the target chat. The handler confirms the bot's status before calling it; preflight alone cannot prove live permission.
+- `is_premium` is an eligibility filter only. A Premium user with no boost fails.
+- An empty `boosts` array is a successful "no active boost" result and keeps the attempt open for retry.
+- `TelegramForbiddenError`, `TelegramBadRequest`, `TelegramRetryAfter`, network, server, and unknown failures are classified. None of them settle, and none silently switch the task to manual.
+- Manual boost tasks never call the API.
+- Live boost verification was not executed; no bot token or boosted test channel was available.
+
+### 10.5 Manual evidence
+
+- A screenshot or document is stored as a `task_submissions` row with `pending_review`, `file_id`, `file_unique_id`, task/attempt/user ids, timestamp, and an optional bounded caption.
+- The reservation stays held until the owner or an admin/moderator approves or rejects. The performer cannot review their own evidence.
+- Rejection requires a reason code. Approval settles once and links `task_completions.submission_id`; rejection releases once.
+- Screenshots are not cryptographic proof and are never described as such.
+
+### 10.6 Live verification status
+
+No bot token, controlled public test chat/channel, boosted test channel, or Mini App endpoint was available. Reaction delivery, `getUserChatBoosts`, and live `initData` validation were **not executed** against Telegram. The automated suite uses mocked Telegram adapters with real PostgreSQL and Redis; the manual staging checklist is in `docs/TEST_PLAN.md` §17.2.

@@ -17,11 +17,11 @@
 **Consequences:** Do not use 3.15-only syntax/features. Re-evaluate after owner approval.  
 **Verification:** Import/live tests ran on `python:3.14.10-slim`.
 
-### ADR-002 — aiogram 3.32.0 / Bot API 10.4
+### ADR-002 — aiogram 3.34.0 / Bot API 10.5
 
-**Decision:** Pin aiogram **3.32.0**, which declares `__api_version__ = "10.4"`.  
-**Why:** Current stable aiogram at verification time; official docs advertise Bot API 10.4.  
-**Consequences:** Use only Bot API 10.4 methods that exist. Do not use aiogram 2.x patterns.  
+**Decision:** Pin aiogram **3.34.0**, which declares `__api_version__ = "10.5"`.  
+**Why:** Phase 6 requires the current Bot API surface for reactions, boosts, and Mini App support. Verified by actual import (`3.34.0`, `10.5`) and a frozen lock/sync.  
+**Consequences:** Use only Bot API 10.5 methods that exist. `get_me()` now returns `BotFullInfo`; the fields used by `app.py` remain compatible. `pydantic<2.15` is still required. Do not use aiogram 2.x patterns.  
 **Fallback:** If a regression is found, pin the previous stable 3.x and re-run the capability tests; record the change.
 
 ### ADR-003 — PostgreSQL 18.7
@@ -218,9 +218,9 @@
 
 ### ADR-034 — Web App freshness and replay
 
-**Decision:** `auth_date` max age 5 minutes; nonce single-use TTL 15 minutes; replay table keyed by nonce.  
-**Why:** Limits stolen/replayed `initData`.  
-**Consequences:** Clock skew must be handled; user may need to reopen the Mini App if stale.
+**Decision:** `auth_date` max age 5 minutes with 60 seconds of permitted future skew; nonce single-use TTL 15 minutes. The nonce is random, bound to one attempt, stored in `task_attempts.verifier_payload.web_app`, compared in constant time, and marked used before settlement. A settled attempt returns its existing completion.  
+**Why:** Limits stolen/replayed `initData` without adding a parallel replay table that could drift from the attempt state. The attempt row is already the financial unit of record.  
+**Consequences:** Clock skew is handled against the PostgreSQL clock; a user may need to reopen the Mini App if stale. A valid `initData` proves identity and payload integrity, not an arbitrary business action, so the verifier result records `business_action_attested=false`. Automatic Web App confirmation requires a live integrator endpoint; without one, `WEB_APP_ENABLED` stays `false`.
 
 ### ADR-035 — Explicit referral accounts; no negative treasury
 
@@ -453,6 +453,42 @@
 **Decision:** `VIEW_CONFIRM_SECRET` (at least 32 characters, required in production) signs a truncated HMAC-SHA256 token over `view_confirm:v1:<attempt_id>:<user_id>:<nonce>:<issued>`. The `vc` payload is `attempt_id`, 16-hex token, page, and issued time; ownership comes from the authenticated update, not the payload. The service checks ownership before the HMAC, compares tokens in constant time, and binds the issue time so edits and replays fail. Callback freshness is an application-layer invariant: after authenticating the token, `ViewPostService.confirm()` compares `issued` with the authoritative PostgreSQL `clock_timestamp()` and accepts only `-60 <= now - issued <= 900` seconds. The bot's `is_valid_view_confirm()` remains a cheap early rejection but is not the boundary. The confirmation keyboard derives its `issued` value from the database clock too, so generation and validation share one time source. A missing secret rejects Start and confirmation. Settlement of a `VIEW_POST` attempt with `confirm_after IS NULL` raises `view_gate_missing` before any completion, reward, fee, referral, ledger, or release mutation; the reservation remains for a separate valid release.
 **Why:** The previous nonce truncation was not authentication: a nonce-derived prefix could be recomputed by anyone who saw the nonce, and the payload carried the owner. Cryptographic binding makes a copied or edited callback useless for another attempt, user, or issue time. A handler-only freshness check based on the host clock leaves direct service callers and clock-skewed hosts unprotected, so the same window is re-checked where money is actually moved.
 **Consequences:** Callback rotation requires the same server secret for the lifetime of a displayed button; the 900-second freshness window bounds that lifetime. Stale, excessively future-dated, modified, or expired callbacks raise `view_callback_stale` before any status, settlement, or release branch, so they cannot even produce a duplicate or expired result. A missing secret makes view-post tasks non-startable by design. The attempt schema is unchanged; `confirm_after` remains nullable for other task types and is treated as corrupt for `VIEW_POST`. No production caller may pass a `now` override; `DatabaseClock` uses `clock_timestamp()`.
+
+### ADR-075 — Phase 6 automatic modes are capability-gated, never silently downgraded
+
+**Decision:** Each Phase 6 task declares `verifier_mode` explicitly. Automatic mode is listed and startable only when the deployment capability exists: `message_reaction` in `TELEGRAM_ALLOWED_UPDATES` for reactions, `WEB_APP_ENABLED` plus a configured bot token for automatic Web Apps, and live bot-admin status for boost checks. If the capability is missing, the automatic task is hidden and preflight rejects it. Manual mode is a separate declared mode and is never selected implicitly.  
+**Why:** A silent downgrade would charge the advertiser for a different verification method than the one promised and would make the UI claim automation that cannot happen.  
+**Consequences:** Some tasks may be absent from the catalogue until the deployment is configured correctly. The error is localized and actionable. Invalid JSON configuration is rejected by preflight rather than filtered out of the catalogue query, because JSONB validation happens in Python.
+
+### ADR-076 — Reaction verification uses personal updates only
+
+**Decision:** Accept only `MessageReactionUpdated` events with a real `user` and a non-empty `new_reaction` containing an allowed reaction. Reject anonymous `actor_chat` updates, aggregate `message_reaction_count` updates, removals, unknown reactions, and mismatches. Resolve the target message from `target_message_id` or a public post URL. Find the active attempt by Telegram user and settle through the shared idempotent service.  
+**Why:** Aggregate and anonymous updates do not identify a performer, and `old_reaction` is not proof that the reaction is still present. Settlement idempotency makes duplicate and out-of-order delivery harmless without a second financial mechanism.  
+**Consequences:** Reaction tasks cannot complete from a client-side "check" button. If personal updates are unavailable, the task must be manual.
+
+### ADR-077 — `bot_action` is manual-only in Phase 6
+
+**Decision:** Implement only screenshot evidence and owner/moderator review. Do not accept a third-party bot token, read private chat history, treat a link click or bot launch as proof, or invent a destination integration.  
+**Why:** The Bot API cannot observe another bot's private chat or button presses without that bot's authenticated cooperation. Claiming otherwise would be dishonest and unverifiable.  
+**Consequences:** Automatic bot-action tasks are rejected as unsupported. A future integration must add a documented, authenticated server-to-server callback with scoped secrets.
+
+### ADR-078 — Automatic Web App confirmation is disabled by default
+
+**Decision:** Implement `WebAppService` with documented HMAC validation, constant-time comparison, PostgreSQL-clock `auth_date` bounds, user/attempt/task/nonce/TTL/replay checks, and single-use nonce consumption. Do not deploy a Mini App or an HTTP completion endpoint in Phase 6. Default `WEB_APP_ENABLED=false`. Treat valid `initData` as identity/integrity only, not proof of an arbitrary business action.  
+**Why:** A signed `initData` proves who opened the Mini App and that the payload was not modified. It does not prove that the external business action occurred. Without a trusted integrator, automatic settlement would be a false claim.  
+**Consequences:** Automatic Web App tasks are hidden until an integrator exists. Manual Web App tasks remain available and use screenshot review. The verifier result records `business_action_attested=false`.
+
+### ADR-079 — Premium Boost separates eligibility from proof
+
+**Decision:** Use `users.is_premium` only as an eligibility filter. Call `getUserChatBoosts(chat_id, user_id)` only for automatic tasks after confirming the bot is an administrator. A positive boost settles; an empty result keeps the attempt open; permission, missing-chat, rate-limit, network, server, and unknown errors never settle and never downgrade to manual. Manual mode never calls the API.  
+**Why:** Premium status says nothing about whether the user boosted this channel. Conflating the two would pay for an unrelated subscription. Fail-closed error mapping prevents an API outage from becoming a free completion.  
+**Consequences:** A user may need to retry after boosting. A permission loss is surfaced honestly instead of being mistaken for "no boost".
+
+### ADR-080 — Manual evidence holds the reservation until review
+
+**Decision:** Store screenshot/document evidence as `task_submissions` with `pending_review`, keep the attempt in `submitted`, and hold the reservation. Allow only the campaign owner, admin, or moderator to approve or reject. Approval settles once and links `task_completions.submission_id`; rejection requires a reason code and releases once. Duplicate review returns the stored terminal status.  
+**Why:** The reservation is the advertiser's funded commitment and must not be released or paid before the declared reviewer decides. Linking the completion to the reviewed submission preserves an audit trail.  
+**Consequences:** A pending review can hold budget until the attempt expires or a reviewer acts. Review callbacks use a 24-hour freshness window (the maximum attempt TTL) rather than the 15-minute navigation window, so a reviewer can act after seeing the notification; the service still rejects expired attempts and unauthorized reviewers. `needs_resubmission`, automatic escalation, and a full moderator queue remain later work.
 
 ---
 

@@ -16,8 +16,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from pr_point.domain.policies import (
     DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
+    MAX_MANUAL_CAPTION_LENGTH,
     MAX_VIEW_CONFIRM_DELAY_SECONDS,
     MIN_VIEW_CONFIRM_DELAY_SECONDS,
+    WEB_APP_AUTH_MAX_AGE_SECONDS,
+    WEB_APP_NONCE_TTL_SECONDS,
 )
 
 SUPPORTED_LOCALES: tuple[str, ...] = ("ru", "en")
@@ -106,6 +109,23 @@ class Settings(BaseSettings):
     rate_limit_report_per_hour: int = Field(default=5, ge=1, le=600)
     rate_limit_hide_per_minute: int = Field(default=10, ge=1, le=600)
     rate_limit_callback_per_minute: int = Field(default=60, ge=1, le=6000)
+    rate_limit_screenshot_per_hour: int = Field(default=10, ge=1, le=600)
+
+    # Update types requested from Telegram. ``message_reaction`` is required for
+    # automatic reaction tasks; removing it disables that mode instead of
+    # silently accepting reaction tasks that can never be verified.
+    telegram_allowed_updates: str = "message,callback_query,my_chat_member,message_reaction"
+
+    # Automatic Web App confirmation requires a live server-side integrator that
+    # calls ``WebAppService.confirm``. Without it, Web App tasks are limited to
+    # the explicitly declared manual review flow.
+    web_app_enabled: bool = False
+
+    # Phase 6 verification policy. Mini App initData is short lived; its nonce
+    # is single use. Both are checked against the PostgreSQL clock.
+    web_app_auth_max_age_seconds: int = Field(default=WEB_APP_AUTH_MAX_AGE_SECONDS, ge=60, le=900)
+    web_app_nonce_ttl_seconds: int = Field(default=WEB_APP_NONCE_TTL_SECONDS, ge=60, le=3600)
+    manual_caption_max_length: int = Field(default=MAX_MANUAL_CAPTION_LENGTH, ge=0, le=2000)
 
     @field_validator("log_level")
     @classmethod
@@ -145,6 +165,22 @@ class Settings(BaseSettings):
             raise ValueError("VIEW_CONFIRM_SECRET must be at least 32 characters")
         return value
 
+    @field_validator("telegram_allowed_updates")
+    @classmethod
+    def _validate_allowed_updates(cls, value: str) -> str:
+        allowed = {"message", "callback_query", "my_chat_member", "message_reaction"}
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if not items:
+            raise ValueError("TELEGRAM_ALLOWED_UPDATES must contain at least one update type")
+        unknown = sorted(set(items) - allowed)
+        if unknown:
+            raise ValueError(
+                "TELEGRAM_ALLOWED_UPDATES contains unsupported values: " + ", ".join(unknown)
+            )
+        if "message" not in items or "callback_query" not in items:
+            raise ValueError("TELEGRAM_ALLOWED_UPDATES must include message and callback_query")
+        return ",".join(dict.fromkeys(items))
+
     @field_validator("database_url")
     @classmethod
     def _validate_database_url(cls, value: SecretStr) -> SecretStr:
@@ -179,6 +215,21 @@ class Settings(BaseSettings):
         if self.view_confirm_secret is None:
             return None
         return self.view_confirm_secret.get_secret_value()
+
+    @property
+    def bot_token_value(self) -> str | None:
+        """Return the token for Web App signature checks without logging it."""
+        if self.bot_token is None:
+            return None
+        return self.bot_token.get_secret_value()
+
+    @property
+    def allowed_updates_list(self) -> tuple[str, ...]:
+        return tuple(self.telegram_allowed_updates.split(","))
+
+    @property
+    def reaction_updates_enabled(self) -> bool:
+        return "message_reaction" in self.allowed_updates_list
 
     def require_bot_token(self) -> str:
         """Return the bot token or raise a safe, actionable error."""

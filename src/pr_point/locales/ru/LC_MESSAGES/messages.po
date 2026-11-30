@@ -147,7 +147,7 @@ msgid "earn.title"
 msgstr "💰 Заработать"
 
 msgid "earn.home.summary"
-msgstr "Доступно заданий: каналы — {channel}, группы — {group}, посты — {view_post}."
+msgstr "Доступно заданий: каналы — {channel}, группы — {group}, посты — {view_post}, реакции — {reaction}, действия в ботах — {bot_action}, Web App — {web_app}, бусты — {premium_boost}."
 
 msgid "earn.home.country_missing"
 msgstr "Страна не выбрана. Укажите её, чтобы видеть подходящие задания."
@@ -544,3 +544,162 @@ msgstr "По кампании выполнено задание #{task_id}."
 
 msgid "notify.bot_lost_admin"
 msgstr "Кампания #{campaign_id}: бот потерял права администратора в чате {chat_id}. Кампания приостановлена."
+
+msgid "earn.button.reactions"
+msgstr "👍 Реакции ({count})"
+
+msgid "earn.button.bot_actions"
+msgstr "🤖 Действия в ботах ({count})"
+
+msgid "earn.button.web_apps"
+msgstr "📱 Web App ({count})"
+
+msgid "earn.button.premium_boosts"
+msgstr "🚀 Бусты ({count})"
+
+msgid "earn.button.send_screenshot"
+msgstr "Отправить скриншот"
+
+msgid "earn.button.check_boost"
+msgstr "Проверить буст"
+
+msgid "earn.category.reaction"
+msgstr "Реакция"
+
+msgid "earn.category.bot_action"
+msgstr "Действие в боте"
+
+msgid "earn.category.web_app"
+msgstr "Web App"
+
+msgid "earn.category.premium_boost"
+msgstr "Буст канала"
+
+msgid "earn.list.title.reaction"
+msgstr "👍 Задания с реакцией"
+
+msgid "earn.list.title.bot_action"
+msgstr "🤖 Задания в ботах"
+
+msgid "earn.list.title.web_app"
+msgstr "📱 Задания Web App"
+
+msgid "earn.list.title.premium_boost"
+msgstr "🚀 Задания с бустом"
+
+msgid "earn.list.empty.reaction"
+msgstr "Подходящих заданий с реакцией пока нет."
+
+msgid "earn.list.empty.bot_action"
+msgstr "Подходящих заданий в ботах пока нет."
+
+msgid "earn.list.empty.web_app"
+msgstr "Подходящих заданий Web App пока нет."
+
+msgid "earn.list.empty.premium_boost"
+msgstr "Подходящих заданий с бустом пока нет."
+
+msgid "earn.card.verification.reaction"
+msgstr "Проверка: обновление реакции от Telegram. Удалённая реакция не засчитывается."
+
+msgid "earn.card.verification.bot_action"
+msgstr "Проверка: скриншот рассматривает владелец кампании."
+
+msgid "earn.card.verification.web_app"
+msgstr "Проверка: серверное подтверждение Telegram Web App."
+
+msgid "earn.card.verification.premium_boost"
+msgstr "Проверка: getUserChatBoosts проверяет фактический буст, а не только статус Premium."
+
+msgid "earn.card.verification.manual"
+msgstr "Проверка: скриншот вручную рассматривает владелец кампании."
+
+msgid "earn.card.reaction.disclaimer"
+msgstr "Поставьте реакцию после старта. Засчитывается только присутствующая реакция; удаление реакции никогда не считается выполнением."
+
+msgid "earn.card.bot_action.disclaimer"
+msgstr "PR Point не читает личные чаты в других ботах. Выполнение подтверждается только вашим скриншотом."
+
+msgid "earn.card.web_app.disclaimer"
+msgstr "Откройте Mini App и выполните условия. Флаг «выполнено» на клиенте никогда не принимается."
+
+msgid "earn.card.boost.disclaimer"
+msgstr "Для буста нужен Telegram Premium. Сам по себе Premium не доказывает буст."
+
+msgid "earn.card.submission.pending"
+msgstr "Скриншот получен. Ожидает проверки владельцем."
+
+msgid "earn.card.submission.escalated"
+msgstr "Скриншот передан модератору на проверку."
+
+msgid "earn.error.reaction_updates_disabled"
+msgstr "Автоматическая проверка реакций недоступна. Попросите рекламодателя опубликовать задание в ручном режиме."
+
+msgid "earn.verify.bot_not_admin"
+msgstr "Бот не является администратором целевого чата, поэтому задание нельзя проверить."
+
+msgid "earn.verify.reaction_waiting"
+msgstr "Поставьте реакцию в целевом посте. Награда начислится автоматически после обновления от Telegram."
+
+msgid "earn.verify.manual_pending"
+msgstr "Ваш скриншот уже ожидает проверки."
+
+msgid "earn.verify.manual_send"
+msgstr "Откройте карточку задания и отправьте скриншот, чтобы завершить задание."
+
+msgid "earn.verify.web_app_waiting"
+msgstr "Откройте Mini App. Завершение фиксирует сервер Web App, а не кнопка в боте."
+
+msgid "earn.verify.no_boost"
+msgstr "Активный буст вашего аккаунта в этом канале не найден."
+
+msgid "earn.screenshot.prompt"
+msgstr "Отправьте один скриншот фото или документом. Подпись необязательна (до {max_length} символов)."
+
+msgid "earn.screenshot.pending"
+msgstr "Скриншот отправлен. Резерв удерживается до проверки владельцем кампании."
+
+msgid "review.submission.new"
+msgstr "Новая работа #{submission_id} по заданию #{task_id} от пользователя {performer}. Проверьте:"
+
+msgid "review.button.approve"
+msgstr "✅ Принять"
+
+msgid "review.button.reject"
+msgstr "❌ Отклонить"
+
+msgid "review.result.approved"
+msgstr "Работа #{submission_id} принята. Исполнителю начислено {reward} Points."
+
+msgid "review.result.rejected"
+msgstr "Работа #{submission_id} отклонена. Резерв возвращён кампании."
+
+msgid "review.result.already"
+msgstr "Эта работа уже была рассмотрена."
+
+msgid "review.error.forbidden"
+msgstr "У вас нет права рассматривать эту работу."
+
+msgid "review.error.unavailable"
+msgstr "Не удалось завершить проверку. Попробуйте позже."
+
+msgid "review.reason.prompt"
+msgstr "Выберите причину отклонения:"
+
+msgid "review.reason.not_completed"
+msgstr "Задание не выполнено"
+
+msgid "review.reason.wrong_target"
+msgstr "Неверная цель"
+
+msgid "review.reason.unreadable"
+msgstr "Скриншот нечитаем"
+
+msgid "review.reason.duplicate_evidence"
+msgstr "Повторное доказательство"
+
+msgid "review.reason.policy_violation"
+msgstr "Нарушение правил"
+
+msgid "review.reason.other"
+msgstr "Другая причина"

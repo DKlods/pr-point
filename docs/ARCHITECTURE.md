@@ -151,6 +151,8 @@ src/pr_point/
     ids.py
 ```
 
+**Phase 6 application modules.** The implemented application layer now includes `earn.py` (all seven task categories, preflight, attempts, listing), `settlement.py` (shared exactly-once settle/release), `verification.py` (channel/group), `view_post.py` (timed confirmation), `reactions.py` (reaction normalization/config), `reaction_service.py` (personal update handling), `premium_boost.py` (boost verifier), `web_app.py` (`initData`/nonce service), `submissions.py` (manual evidence and review), `nonces.py`, `clock.py`, and `chat_access.py`. The bot layer adds type-specific screens, a screenshot FSM, review callbacks, and reaction routers. No new financial service or ledger path was introduced.
+
 ### 4.1 Dependency rule
 
 ```mermaid
@@ -625,4 +627,4 @@ Open technical risks and fallbacks are recorded in `docs/DECISIONS.md`.
 - [x] RU/EN localization architecture.
 - [x] Deployment and failure-mode model.
 - [x] Version matrix verified by install/import/live tests.
-- [x] Phase 1–3 business scope (infrastructure, ledger, registration/menu/profile); later phases deliberately not started.
+- [x] Phase 1–6 business scope (infrastructure, ledger, registration/menu/profile, channel/group/view-post/reaction/bot-action/Web App/Premium Boost tasks); later phases deliberately not started.

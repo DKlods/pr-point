@@ -17,6 +17,7 @@ from pr_point.core.security import VIEW_CONFIRM_TOKEN_LENGTH
 from pr_point.domain.policies import (
     MAX_CALLBACK_FUTURE_SKEW_SECONDS,
     STALE_CALLBACK_SECONDS,
+    SUBMISSION_REVIEW_CALLBACK_SECONDS,
 )
 
 _FUTURE_SKEW_SECONDS = MAX_CALLBACK_FUTURE_SKEW_SECONDS
@@ -30,11 +31,38 @@ SCREENS: frozenset[str] = frozenset(
         "earn_channel",
         "earn_group",
         "earn_view_post",
+        "earn_reaction",
+        "earn_bot_action",
+        "earn_web_app",
+        "earn_premium_boost",
         "country",
     }
 )
-EARN_CATEGORIES: frozenset[str] = frozenset({"channel", "group", "view_post"})
-TASK_ACTIONS: frozenset[str] = frozenset({"view", "start", "check", "hide", "report", "back"})
+EARN_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "channel",
+        "group",
+        "view_post",
+        "reaction",
+        "bot_action",
+        "web_app",
+        "premium_boost",
+    }
+)
+TASK_ACTIONS: frozenset[str] = frozenset(
+    {"view", "start", "check", "submit", "hide", "report", "back"}
+)
+REVIEW_ACTIONS: frozenset[str] = frozenset({"approve", "reject", "reasons"})
+REJECTION_REASONS: frozenset[str] = frozenset(
+    {
+        "not_completed",
+        "wrong_target",
+        "unreadable",
+        "duplicate_evidence",
+        "policy_violation",
+        "other",
+    }
+)
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
 
 
@@ -90,6 +118,14 @@ class ViewConfirmCallback(CallbackData, prefix="vc"):
     attempt_id: int
     token: str
     page: int
+    issued: int
+
+
+class SubmissionReviewCallback(CallbackData, prefix="sr"):
+    action: str
+    submission_id: int
+    reason: str
+    owner: int
     issued: int
 
 
@@ -216,14 +252,46 @@ def view_confirm_callback(
     )
 
 
-def _fresh(issued: int, now: int) -> bool:
+def submission_review_callback(
+    action: str,
+    submission_id: int,
+    reviewer_telegram_id: int,
+    *,
+    reason: str = "",
+    issued: int | None = None,
+) -> SubmissionReviewCallback:
+    if action not in REVIEW_ACTIONS:
+        raise ValueError(f"unknown review action: {action}")
+    if submission_id <= 0:
+        raise ValueError("invalid submission id")
+    if action == "reject" and reason not in REJECTION_REASONS:
+        raise ValueError(f"unknown rejection reason: {reason}")
+    if action != "reject" and reason:
+        raise ValueError("only a rejection carries a reason")
+    return SubmissionReviewCallback(
+        action=action,
+        submission_id=submission_id,
+        reason=reason,
+        owner=reviewer_telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def _fresh(issued: int, now: int, max_age_seconds: int = STALE_CALLBACK_SECONDS) -> bool:
     age = now - issued
-    return -_FUTURE_SKEW_SECONDS <= age <= STALE_CALLBACK_SECONDS
+    return -_FUTURE_SKEW_SECONDS <= age <= max_age_seconds
 
 
-def _owned_and_fresh(owner: int, issued: int, actor: int, now: int | None) -> bool:
+def _owned_and_fresh(
+    owner: int,
+    issued: int,
+    actor: int,
+    now: int | None,
+    *,
+    max_age_seconds: int = STALE_CALLBACK_SECONDS,
+) -> bool:
     current = issued_now() if now is None else now
-    return owner == actor and _fresh(issued, current)
+    return owner == actor and _fresh(issued, current, max_age_seconds)
 
 
 def is_valid_nav(callback: NavCallback, actor_telegram_id: int, now: int | None = None) -> bool:
@@ -293,4 +361,24 @@ def is_valid_view_confirm(callback: ViewConfirmCallback, now: int | None = None)
         and callback.page >= 1
         and bool(_VIEW_TOKEN_RE.match(callback.token))
         and _fresh(callback.issued, issued_now() if now is None else now)
+    )
+
+
+def is_valid_submission_review(
+    callback: SubmissionReviewCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    if callback.action not in REVIEW_ACTIONS or callback.submission_id <= 0:
+        return False
+    if callback.action == "reject" and callback.reason not in REJECTION_REASONS:
+        return False
+    if callback.action != "reject" and callback.reason:
+        return False
+    return _owned_and_fresh(
+        callback.owner,
+        callback.issued,
+        actor_telegram_id,
+        now,
+        max_age_seconds=SUBMISSION_REVIEW_CALLBACK_SECONDS,
     )

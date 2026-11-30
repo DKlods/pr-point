@@ -84,12 +84,31 @@ class ChatInfo:
     join_by_request: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ChatBoostState:
+    """Result of ``getUserChatBoosts`` for one user in one chat.
+
+    An empty result means Telegram answered successfully and the user has no
+    active boost. It is not the same as a permission or API failure.
+    """
+
+    chat_id: int
+    user_id: int
+    boost_count: int
+
+    @property
+    def has_boost(self) -> bool:
+        return self.boost_count > 0
+
+
 class TelegramGateway(Protocol):
     async def get_chat_member(self, chat_id: int, user_id: int) -> ChatMemberState: ...
 
     async def get_chat(self, chat_id: int) -> ChatInfo: ...
 
     async def get_bot_chat_member(self, chat_id: int) -> ChatMemberState: ...
+
+    async def get_user_chat_boosts(self, chat_id: int, user_id: int) -> ChatBoostState: ...
 
 
 def _message(exc: Exception) -> str:
@@ -177,3 +196,11 @@ class AiogramTelegramGateway:
         except Exception as exc:
             raise classify_telegram_error(exc, method="getChatMember") from exc
         return _member_state(member)
+
+    async def get_user_chat_boosts(self, chat_id: int, user_id: int) -> ChatBoostState:
+        try:
+            result = await self._bot.get_user_chat_boosts(chat_id=chat_id, user_id=user_id)
+        except Exception as exc:
+            raise classify_telegram_error(exc, method="getUserChatBoosts") from exc
+        boosts = getattr(result, "boosts", None) or ()
+        return ChatBoostState(chat_id=chat_id, user_id=user_id, boost_count=len(boosts))

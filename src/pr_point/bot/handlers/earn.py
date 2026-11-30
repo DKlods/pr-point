@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 from datetime import UTC, datetime
 
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, Update
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    Message,
+    MessageReactionCountUpdated,
+    MessageReactionUpdated,
+    Update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pr_point.application.chat_access import BotAccessUpdate, handle_bot_access_change
@@ -16,10 +24,17 @@ from pr_point.application.clock import DatabaseClock
 from pr_point.application.earn import (
     AlreadyActiveError,
     AttemptContext,
+    EarnCounts,
     EarnError,
     EarnService,
 )
+from pr_point.application.premium_boost import BoostVerifier
+from pr_point.application.reaction_service import ReactionEvent, ReactionService
 from pr_point.application.settlement import SettlementError, SettlementService
+from pr_point.application.submissions import (
+    SubmissionError,
+    SubmissionService,
+)
 from pr_point.application.verification import (
     VerificationOutcome,
     VerificationStatus,
@@ -31,12 +46,14 @@ from pr_point.bot.callbacks import (
     EarnPageCallback,
     ReportReasonCallback,
     ReportSkipCallback,
+    SubmissionReviewCallback,
     TaskActionCallback,
     ViewConfirmCallback,
     is_valid_country,
     is_valid_earn_page,
     is_valid_report_reason,
     is_valid_report_skip,
+    is_valid_submission_review,
     is_valid_task_action,
     is_valid_view_confirm,
 )
@@ -52,22 +69,38 @@ from pr_point.bot.screens import (
     render_report_comment,
     render_report_reasons,
     render_report_submitted,
+    render_submission_decision,
+    render_submission_review,
     render_task_card,
     report_comment_keyboard,
     report_reasons_keyboard,
+    screenshot_prompt_keyboard,
+    submission_reject_keyboard,
+    submission_review_keyboard,
     task_keyboard,
 )
 from pr_point.core.config import Settings
 from pr_point.core.i18n import translate
 from pr_point.domain.enums import AttemptStatus
+from pr_point.infrastructure.db.models.campaign import Campaign, Task
 from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.rate_limit import DisabledRateLimiter, RateLimitResult
-from pr_point.infrastructure.telegram import AiogramTelegramGateway, TelegramGateway
+from pr_point.infrastructure.telegram import (
+    ADMIN_STATUSES,
+    AiogramTelegramGateway,
+    TelegramCallError,
+    TelegramFailure,
+    TelegramGateway,
+)
 
 
 class EarnStates(StatesGroup):
     waiting_report_comment = State()
+    waiting_screenshot = State()
+
+
+logger = logging.getLogger(__name__)
 
 
 def _settings(settings: Settings | None) -> Settings:
@@ -143,17 +176,14 @@ async def _load_home(
     session_factory: async_sessionmaker[AsyncSession],
     user_id: int,
     settings: Settings | None = None,
-) -> tuple[int, int, int, str | None]:
+) -> tuple[EarnCounts, str | None]:
     config = _settings(settings)
     async with session_factory() as session:
-        counts = await EarnService(
-            session,
-            view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
-            view_confirm_secret=config.view_confirm_secret_value,
-        ).counts(user_id)
+        service = _earn_service(session, config)
+        counts = await service.counts(user_id)
         user = await session.get(User, user_id)
         country = user.country_code if user is not None else None
-    return counts.channel, counts.group, counts.view_post, country
+    return counts, country
 
 
 async def send_earn_home(
@@ -163,10 +193,30 @@ async def send_earn_home(
     locale: str,
     settings: Settings | None = None,
 ) -> None:
-    channel, group, view_post, country = await _load_home(session_factory, user.id, settings)
+    counts, country = await _load_home(session_factory, user.id, settings)
     await message.answer(
-        render_earn_home(locale, channel, group, country, view_post),
-        reply_markup=earn_home_keyboard(locale, user.telegram_id, channel, group, view_post),
+        render_earn_home(
+            locale,
+            counts.channel,
+            counts.group,
+            country,
+            counts.view_post,
+            counts.reaction,
+            counts.bot_action,
+            counts.web_app,
+            counts.premium_boost,
+        ),
+        reply_markup=earn_home_keyboard(
+            locale,
+            user.telegram_id,
+            counts.channel,
+            counts.group,
+            counts.view_post,
+            counts.reaction,
+            counts.bot_action,
+            counts.web_app,
+            counts.premium_boost,
+        ),
     )
 
 
@@ -177,12 +227,32 @@ async def edit_earn_home(
     locale: str,
     settings: Settings | None = None,
 ) -> None:
-    channel, group, view_post, country = await _load_home(session_factory, user.id, settings)
+    counts, country = await _load_home(session_factory, user.id, settings)
     if callback.message is None:
         return
     await callback.message.edit_text(
-        render_earn_home(locale, channel, group, country, view_post),
-        reply_markup=earn_home_keyboard(locale, callback.from_user.id, channel, group, view_post),
+        render_earn_home(
+            locale,
+            counts.channel,
+            counts.group,
+            country,
+            counts.view_post,
+            counts.reaction,
+            counts.bot_action,
+            counts.web_app,
+            counts.premium_boost,
+        ),
+        reply_markup=earn_home_keyboard(
+            locale,
+            callback.from_user.id,
+            counts.channel,
+            counts.group,
+            counts.view_post,
+            counts.reaction,
+            counts.bot_action,
+            counts.web_app,
+            counts.premium_boost,
+        ),
     )
 
 
@@ -192,6 +262,9 @@ def _earn_service(session: AsyncSession, settings: Settings | None = None) -> Ea
         session,
         view_confirm_delay_seconds=config.view_post_confirm_delay_seconds,
         view_confirm_secret=config.view_confirm_secret_value,
+        reaction_updates_enabled=config.reaction_updates_enabled,
+        web_app_enabled=config.web_app_enabled,
+        web_app_bot_token_configured=config.bot_token_value is not None,
     )
 
 
@@ -328,6 +401,41 @@ async def handle_earn_page(
     await callback.answer()
 
 
+async def _require_bot_admin(
+    callback: CallbackQuery,
+    client: TelegramGateway,
+    context: AttemptContext | object,
+    locale: str,
+) -> bool:
+    """Fail closed unless the bot is an administrator in the target chat."""
+    chat_id = getattr(context, "chat_id", None)
+    if chat_id is None:
+        await callback.answer(translate("earn.error.unavailable", locale=locale), show_alert=True)
+        return False
+    try:
+        state = await client.get_bot_chat_member(chat_id)
+    except TelegramCallError as exc:
+        if exc.failure in {
+            TelegramFailure.RATE_LIMITED,
+            TelegramFailure.NETWORK,
+            TelegramFailure.SERVER,
+        }:
+            await callback.answer(
+                translate("earn.verify.temporary", locale=locale), show_alert=True
+            )
+        else:
+            await callback.answer(
+                translate("earn.verify.bot_not_admin", locale=locale), show_alert=True
+            )
+        return False
+    if state.status not in ADMIN_STATUSES:
+        await callback.answer(
+            translate("earn.verify.bot_not_admin", locale=locale), show_alert=True
+        )
+        return False
+    return True
+
+
 async def _start_attempt(
     callback: CallbackQuery,
     callback_data: TaskActionCallback,
@@ -373,7 +481,7 @@ async def _start_attempt(
             return
 
     preflight_member_status = None
-    if context.category != "view_post":
+    if context.category in {"channel", "group"}:
         client = _gateway(gateway, bot)
         if client is None:
             await callback.answer(
@@ -433,6 +541,30 @@ async def _start_attempt(
             )
             return
         preflight_member_status = membership.member_status
+    elif context.category == "reaction" and context.verifier_mode == "automatic":
+        if not settings.reaction_updates_enabled:
+            await callback.answer(
+                translate("earn.error.reaction_updates_disabled", locale=locale),
+                show_alert=True,
+            )
+            return
+        client = _gateway(gateway, bot)
+        if client is None:
+            await callback.answer(
+                translate("earn.verify.temporary", locale=locale), show_alert=True
+            )
+            return
+        if not await _require_bot_admin(callback, client, context, locale):
+            return
+    elif context.category == "premium_boost" and context.verifier_mode == "automatic":
+        client = _gateway(gateway, bot)
+        if client is None:
+            await callback.answer(
+                translate("earn.verify.temporary", locale=locale), show_alert=True
+            )
+            return
+        if not await _require_bot_admin(callback, client, context, locale):
+            return
 
     try:
         async with UnitOfWork(session_factory) as uow:
@@ -470,6 +602,116 @@ async def _start_attempt(
             minutes=settings.task_attempt_ttl_minutes,
         )
     await callback.answer(text)
+
+
+async def _check_boost(
+    callback: CallbackQuery,
+    callback_data: TaskActionCallback,
+    context: AttemptContext,
+    user,
+    session_factory: async_sessionmaker[AsyncSession],
+    locale: str,
+    settings: Settings,
+    gateway: TelegramGateway | None,
+    bot,
+) -> None:
+    client = _gateway(gateway, bot)
+    if client is None or context.chat_id is None:
+        await callback.answer(translate("earn.verify.temporary", locale=locale), show_alert=True)
+        return
+    outcome = await BoostVerifier(client).verify(context.chat_id, user.telegram_id)
+    payload = outcome.as_payload(user_is_premium=bool(user.is_premium))
+
+    if outcome.temporary:
+        async with UnitOfWork(session_factory) as uow:
+            await EarnService(uow.session).record_verification(
+                context.attempt_id,
+                result=outcome.status.value,
+                member_status=None,
+                detail=payload.get("detail") if isinstance(payload.get("detail"), str) else None,
+            )
+        text = (
+            translate(
+                "earn.verify.rate_limited",
+                locale=locale,
+                seconds=outcome.retry_after or 60,
+            )
+            if outcome.status.value == "rate_limited"
+            else translate("earn.verify.temporary", locale=locale)
+        )
+        await callback.answer(text, show_alert=True)
+        return
+
+    if outcome.access_problem:
+        async with UnitOfWork(session_factory) as uow:
+            await EarnService(uow.session).record_verification(
+                context.attempt_id,
+                result=outcome.status.value,
+                member_status=None,
+                detail=payload.get("detail") if isinstance(payload.get("detail"), str) else None,
+            )
+        member_status = "left" if outcome.status.value == "chat_not_found" else "kicked"
+        await _pause_target(session_factory, context=context, member_status=member_status)
+        await callback.answer(translate("earn.verify.access_lost", locale=locale), show_alert=True)
+        return
+
+    if outcome.passed:
+        try:
+            async with UnitOfWork(session_factory) as uow:
+                settlement = await SettlementService(uow.session).settle_attempt(
+                    context.attempt_id,
+                    user_id=user.id,
+                    verifier_result=payload,
+                )
+        except SettlementError as exc:
+            await callback.answer(_error_text(exc, locale), show_alert=True)
+            return
+        text = (
+            translate("earn.verify.expired", locale=locale)
+            if settlement.expired
+            else translate("earn.verify.invalid", locale=locale)
+            if settlement.released
+            else translate("earn.verify.already_settled", locale=locale)
+            if settlement.duplicate
+            else translate("earn.verify.success", locale=locale, reward=settlement.reward_points)
+        )
+        await callback.answer(text, show_alert=True)
+        await _show_card(
+            callback,
+            user,
+            session_factory,
+            locale,
+            callback_data.task_id,
+            callback_data.page,
+            settings,
+        )
+        return
+
+    if outcome.status.value == "no_boost":
+        await callback.answer(translate("earn.verify.no_boost", locale=locale), show_alert=True)
+        return
+
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            await SettlementService(uow.session).release_attempt(
+                context.attempt_id,
+                status=AttemptStatus.FAILED,
+                failure_code=outcome.status.value,
+                user_id=user.id,
+            )
+    except SettlementError as exc:
+        await callback.answer(_error_text(exc, locale), show_alert=True)
+        return
+    await callback.answer(translate("earn.verify.invalid", locale=locale), show_alert=True)
+    await _show_card(
+        callback,
+        user,
+        session_factory,
+        locale,
+        callback_data.task_id,
+        callback_data.page,
+        settings,
+    )
 
 
 async def _check_attempt(
@@ -542,6 +784,62 @@ async def _check_attempt(
             callback_data.page,
             settings,
         )
+        return
+
+    if context.category == "premium_boost":
+        if context.verifier_mode == "automatic":
+            await _check_boost(
+                callback,
+                callback_data,
+                context,
+                user,
+                session_factory,
+                locale,
+                settings,
+                gateway,
+                bot,
+            )
+            return
+        key = (
+            "earn.verify.manual_pending"
+            if context.status == AttemptStatus.SUBMITTED.value
+            else "earn.verify.manual_send"
+        )
+        await callback.answer(translate(key, locale=locale), show_alert=True)
+        return
+
+    if context.category == "reaction":
+        if context.verifier_mode == "manual":
+            key = (
+                "earn.verify.manual_pending"
+                if context.status == AttemptStatus.SUBMITTED.value
+                else "earn.verify.manual_send"
+            )
+            await callback.answer(translate(key, locale=locale), show_alert=True)
+            return
+        await callback.answer(
+            translate("earn.verify.reaction_waiting", locale=locale), show_alert=True
+        )
+        return
+
+    if context.category == "bot_action":
+        key = (
+            "earn.verify.manual_pending"
+            if context.status == AttemptStatus.SUBMITTED.value
+            else "earn.verify.manual_send"
+        )
+        await callback.answer(translate(key, locale=locale), show_alert=True)
+        return
+
+    if context.category == "web_app":
+        key = (
+            "earn.verify.manual_pending"
+            if context.status == AttemptStatus.SUBMITTED.value
+            else "earn.verify.web_app_waiting"
+            if context.verifier_mode == "web_app"
+            else "earn.verify.manual_send"
+        )
+        await callback.answer(translate(key, locale=locale), show_alert=True)
         return
 
     if context.chat_id is None:
@@ -751,6 +1049,7 @@ async def handle_task_action(
     settings: Settings | None = None,
     telegram_gateway: TelegramGateway | None = None,
     bot=None,
+    state: FSMContext | None = None,
 ) -> None:
     if (
         user is None
@@ -808,6 +1107,34 @@ async def handle_task_action(
             telegram_gateway,
             bot,
         )
+    elif action == "submit":
+        if state is None:
+            await callback.answer(
+                translate("earn.error.unavailable", locale=locale), show_alert=True
+            )
+            return
+        await state.set_state(EarnStates.waiting_screenshot)
+        await state.update_data(
+            task_id=callback_data.task_id,
+            category=callback_data.category,
+            page=callback_data.page,
+        )
+        if callback.message is not None:
+            await callback.message.edit_text(
+                translate(
+                    "earn.screenshot.prompt",
+                    locale=locale,
+                    max_length=config.manual_caption_max_length,
+                ),
+                reply_markup=screenshot_prompt_keyboard(
+                    locale,
+                    callback.from_user.id,
+                    task_id=callback_data.task_id,
+                    category=callback_data.category,
+                    page=callback_data.page,
+                ),
+            )
+        await callback.answer()
     elif action == "hide":
         if not await _guard_callback(
             callback,
@@ -1127,3 +1454,287 @@ async def handle_my_chat_member(
     )
     async with UnitOfWork(session_factory) as uow:
         await handle_bot_access_change(uow.session, update)
+
+
+async def handle_message_reaction(
+    event: MessageReactionUpdated,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    event_update: Update | None = None,
+) -> None:
+    """Settle a reaction task from a personal ``message_reaction`` update.
+
+    Anonymous ``message_reaction_count`` updates are ignored by a separate
+    handler because they never identify a performer.
+    """
+    if session_factory is None:
+        return
+    parsed = ReactionEvent.from_aiogram(event)
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            result = await ReactionService(uow.session).handle(parsed)
+    except Exception:
+        logger.exception(
+            "reaction.handle_failed chat_id=%s message_id=%s user_id=%s",
+            parsed.chat_id,
+            parsed.message_id,
+            parsed.user_id,
+        )
+        raise
+    logger.info(
+        "reaction.handled status=%s chat_id=%s message_id=%s user_id=%s settled=%s",
+        result.status,
+        parsed.chat_id,
+        parsed.message_id,
+        parsed.user_id,
+        result.settled_attempt_ids,
+    )
+
+
+async def handle_message_reaction_count(
+    event: MessageReactionCountUpdated,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    event_update: Update | None = None,
+) -> None:
+    """Aggregate reaction counts never identify a user and never settle."""
+    logger.debug(
+        "reaction.aggregate_ignored chat_id=%s message_id=%s",
+        getattr(event.chat, "id", None),
+        getattr(event, "message_id", None),
+    )
+
+
+async def _notify_owner_of_submission(
+    session_factory: async_sessionmaker[AsyncSession],
+    bot,
+    *,
+    task_id: int,
+    submission_id: int,
+    performer,
+) -> None:
+    if bot is None:
+        return
+    async with session_factory() as session:
+        stored_task = await session.get(Task, task_id)
+        if stored_task is None:
+            return
+        campaign = await session.get(Campaign, stored_task.campaign_id)
+        if campaign is None:
+            return
+        owner = await session.get(User, campaign.owner_id)
+        if owner is None:
+            return
+        owner_locale = owner.locale
+        owner_telegram_id = owner.telegram_id
+    with contextlib.suppress(Exception):
+        await bot.send_message(
+            owner_telegram_id,
+            render_submission_review(
+                owner_locale,
+                submission_id=submission_id,
+                task_id=task_id,
+                performer=performer,
+            ),
+            reply_markup=submission_review_keyboard(
+                submission_id,
+                owner_telegram_id,
+                owner_locale,
+            ),
+        )
+
+
+async def handle_screenshot(
+    message: Message,
+    state: FSMContext,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+    rate_limiter=None,
+    settings: Settings | None = None,
+    bot=None,
+) -> None:
+    """Store one screenshot as manual evidence and keep the reservation held."""
+    if user is None or session_factory is None:
+        await message.answer(translate("start.registration_required", locale=locale))
+        return
+    config = _settings(settings)
+    data = await state.get_data()
+    task_id = data.get("task_id")
+    if not task_id:
+        await state.clear()
+        await message.answer(translate("nav.expired", locale=locale))
+        return
+    if not await _guard_message(
+        message,
+        rate_limiter,
+        scope="screenshot",
+        subject=user.telegram_id,
+        limit=config.rate_limit_screenshot_per_hour,
+        window=3600,
+        locale=locale,
+    ):
+        return
+
+    media_type: str | None = None
+    file_id: str | None = None
+    file_unique_id: str | None = None
+    if message.photo:
+        photo = message.photo[-1]
+        media_type = "photo"
+        file_id = photo.file_id
+        file_unique_id = photo.file_unique_id
+    elif message.document is not None:
+        media_type = "document"
+        file_id = message.document.file_id
+        file_unique_id = message.document.file_unique_id
+    if media_type is None or file_id is None or file_unique_id is None:
+        await message.answer(
+            translate(
+                "earn.screenshot.prompt",
+                locale=locale,
+                max_length=config.manual_caption_max_length,
+            ),
+            reply_markup=screenshot_prompt_keyboard(
+                locale,
+                message.from_user.id,
+                task_id=int(task_id),
+                category=str(data.get("category") or "bot_action"),
+                page=int(data.get("page") or 1),
+            ),
+        )
+        return
+
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            outcome = await SubmissionService(uow.session).submit_manual_evidence(
+                user_id=user.id,
+                task_id=int(task_id),
+                media_type=media_type,
+                file_id=file_id,
+                file_unique_id=file_unique_id,
+                caption=message.caption,
+                max_caption_length=config.manual_caption_max_length,
+            )
+    except (SubmissionError, SettlementError) as exc:
+        await state.clear()
+        key = f"review.error.{getattr(exc, 'code', 'unavailable')}"
+        text = translate(key, locale=locale)
+        if text == key:
+            text = translate("earn.error.unavailable", locale=locale)
+        await message.answer(text, reply_markup=build_main_menu(locale))
+        return
+
+    await state.clear()
+    if outcome.expired:
+        text = translate("earn.verify.expired", locale=locale)
+    else:
+        text = translate("earn.screenshot.pending", locale=locale)
+    await message.answer(text, reply_markup=build_main_menu(locale))
+    if outcome.submission_id is not None and not outcome.duplicate:
+        await _notify_owner_of_submission(
+            session_factory,
+            bot,
+            task_id=int(task_id),
+            submission_id=outcome.submission_id,
+            performer=user.telegram_id,
+        )
+
+
+async def handle_submission_review(
+    callback: CallbackQuery,
+    callback_data: SubmissionReviewCallback,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+    rate_limiter=None,
+    settings: Settings | None = None,
+) -> None:
+    """Approve or reject one manual submission.
+
+    Owner/moderator authorisation is enforced again inside the service, so a
+    forged but fresh callback cannot review another campaign's evidence.
+    """
+    if (
+        user is None
+        or session_factory is None
+        or not is_valid_submission_review(callback_data, callback.from_user.id)
+    ):
+        await reject_callback(callback, locale)
+        return
+    config = _settings(settings)
+    if not await _guard_callback(
+        callback,
+        rate_limiter,
+        scope="callback",
+        subject=callback.from_user.id,
+        limit=config.rate_limit_callback_per_minute,
+        window=60,
+        locale=locale,
+    ):
+        return
+    if callback_data.action == "reasons":
+        if callback.message is not None:
+            await callback.message.edit_text(
+                translate("review.reason.prompt", locale=locale),
+                reply_markup=submission_reject_keyboard(
+                    callback_data.submission_id,
+                    callback.from_user.id,
+                    locale,
+                ),
+            )
+        await callback.answer()
+        return
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            outcome = await SubmissionService(uow.session).review(
+                submission_id=callback_data.submission_id,
+                reviewer_user_id=user.id,
+                approve=callback_data.action == "approve",
+                reason_code=callback_data.reason if callback_data.action == "reject" else None,
+                max_note_length=config.report_comment_max_length,
+            )
+    except (SubmissionError, SettlementError) as exc:
+        if getattr(exc, "code", None) == "submission_forbidden":
+            await callback.answer(
+                translate("review.error.forbidden", locale=locale), show_alert=True
+            )
+            return
+        await callback.answer(translate("review.error.unavailable", locale=locale), show_alert=True)
+        return
+
+    approved = outcome.status == "approved"
+    reward = (
+        outcome.settlement.reward_points
+        if outcome.settlement is not None and not outcome.settlement.duplicate
+        else 0
+    )
+    if outcome.duplicate:
+        text = translate("review.result.already", locale=locale)
+    elif outcome.status == "expired":
+        text = translate("earn.verify.expired", locale=locale)
+    else:
+        text = render_submission_decision(
+            locale,
+            approved=approved,
+            submission_id=outcome.submission_id,
+            reward=reward,
+        )
+    if callback.message is not None:
+        await callback.message.edit_text(text)
+    await callback.answer()
+
+
+__all__ = [
+    "EarnStates",
+    "handle_earn_page",
+    "handle_message_reaction",
+    "handle_message_reaction_count",
+    "handle_my_chat_member",
+    "handle_report_comment",
+    "handle_report_reason",
+    "handle_report_skip",
+    "handle_screenshot",
+    "handle_submission_review",
+    "handle_task_action",
+    "handle_view_confirm",
+    "send_earn_home",
+]

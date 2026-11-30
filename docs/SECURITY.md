@@ -3,7 +3,7 @@
 **Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks for Phase 3 screens. Not implemented: least-privilege database roles, rate limiting, admin authorization, Web App `initData` validation, cheque/invite encryption at rest, incident tooling.
+**Implementation state (30 November 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, and fail-closed Premium Boost checks. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
 
 ---
 
@@ -196,7 +196,7 @@ Default limits (configurable; Redis token buckets):
 | `/start` / deep links | 10/minute per user |
 | Callback queries | 60/minute per user |
 | Task verification checks | 20/minute per user |
-| Screenshot submissions | 5/hour per user per task |
+| Screenshot submissions | 10/hour per user (configurable; Phase 6 implementation) |
 | Cheque claim attempts | 5/minute and 20/hour per user |
 | Cheque claim attempts per cheque | 30/hour across users |
 | Campaign creation | 5/hour per user |
@@ -392,3 +392,59 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - [x] Backup/restore and incident response defined.
 - [x] Secure defaults defined.
 - [ ] Implementation, penetration test, and restore drill (later phases).
+
+---
+
+## 15. Phase 6 implementation record
+
+### 15.1 Reaction authorization
+
+- Automatic reaction tasks are listed only when the deployment requests `message_reaction` in `TELEGRAM_ALLOWED_UPDATES`; otherwise they are hidden and Start fails closed.
+- The bot also confirms it is an administrator in the target chat before Start creates an automatic reaction attempt.
+- Only personal updates with a real `user` are accepted. Anonymous `actor_chat` and aggregate `message_reaction_count` updates never settle.
+- The event must carry a non-empty `new_reaction` that matches the configured set. Removal, mismatch, unknown, duplicate, and out-of-order events never produce a second reward.
+- Target chat/message, attempt ownership, active status, and expiry are validated before settlement.
+
+### 15.2 Manual submission authorization
+
+- Evidence can be submitted only for an active attempt on a task declared `verifier_mode=manual` and one of the four Phase 6 task types. Automatic tasks are never downgraded.
+- The performer is resolved from the authenticated Telegram update, not from callback payload data.
+- Review requires the campaign owner, admin, or moderator. The performer is not authorized to approve their own evidence.
+- Approval and rejection are serialized by `SELECT ... FOR UPDATE` on the submission; a second reviewer sees the terminal status and cannot post again.
+- Review callbacks are valid for up to 24 hours (the maximum attempt TTL), not the 15-minute navigation window, so an owner can act after seeing the notification. Authorization and attempt-expiry checks remain authoritative; a stale button cannot bypass them.
+- Rejection requires one of the fixed reason codes. Notes and captions are length-bounded.
+- Approval passes the `submission_id` into settlement so the completion is traceable to the reviewed evidence.
+
+### 15.3 Web App `initData` and nonce
+
+- The HMAC is computed exactly as Telegram documents; `hash` is the only excluded field. Duplicate or empty query keys are rejected as ambiguous.
+- The comparison uses `hmac.compare_digest()`.
+- `auth_date` is checked against the PostgreSQL clock: 300 seconds maximum age and 60 seconds future skew by default.
+- The Telegram user must match the attempt owner. The attempt must belong to a `WEB_APP` task in `WEB_APP` mode.
+- The nonce is random, bound to one attempt, compared in constant time, single-use, and expires after 15 minutes. Consumption is persisted before settlement.
+- A settled attempt returns the existing completion instead of crediting again.
+- `initData` is treated as identity/integrity only; the verifier result explicitly records that no business action was attested.
+- `WEB_APP_ENABLED` defaults to `false` because no production integrator endpoint exists. Automatic Web App tasks are hidden and rejected by preflight.
+- Raw `initData`, the bot token, and nonces are never logged.
+
+### 15.4 Premium Boost
+
+- `is_premium` is never used as boost proof.
+- `getUserChatBoosts` is called only for automatic tasks after the bot's administrator status is confirmed.
+- Permission, missing-chat, rate-limit, network, server, and unknown errors are classified and never settle. They do not downgrade the task to manual.
+- An empty result is a successful "no boost" answer and keeps the attempt open.
+
+### 15.5 Screenshot rate limit and evidence
+
+- The screenshot upload path is guarded by a configurable Redis fixed window (default 10/hour per user) and fails closed.
+- Only Telegram `file_id`/`file_unique_id` values from the bot's own upload flow are stored; no external image URL is accepted.
+- Captions are trimmed and length-bounded (default 500 characters).
+- Evidence is not exposed as a public URL. Review is authorized server-side.
+- Screenshots are not described as cryptographic proof.
+
+### 15.6 Verified results
+
+- `uv lock --check`, `uv sync --frozen --all-extras`, Ruff check/format, Babel compile, `alembic upgrade head`, and `alembic check` passed on 29 November 2026.
+- Full test suite: **256 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (74.23 s final run).
+- Concurrency subset: 23 passed, repeated four times.
+- Live Telegram and Mini App security tests were **not executed**; no bot token, controlled chats, or Mini App endpoint were available. No CI pass is claimed.

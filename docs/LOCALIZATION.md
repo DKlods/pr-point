@@ -3,7 +3,7 @@
 **Status:** Approved localization design — catalogs implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** RU/EN gettext catalogs, aiogram I18n wiring, locale normalization, and a Telegram-fallback resolver exist since Phase 1; Phase 3 adds database-backed locale preference, the ReplyKeyboard action registry, and localized registration/menu/profile copy. Locale completeness and placeholder parity run in tests; the Redis locale cache and the dedicated `scripts/check_locales.py` static checker are not implemented.
+**Implementation state (30 November 2026):** RU/EN gettext catalogs, aiogram I18n wiring, locale normalization, and a Telegram-fallback resolver exist since Phase 1; Phase 3 adds database-backed locale preference, the ReplyKeyboard action registry, and localized registration/menu/profile copy. Phase 6 adds localized categories, cards, screenshot submission, review, and error states for reaction, bot-action, Web App, and Premium Boost tasks. Locale completeness and placeholder parity run in tests; the Redis locale cache and the dedicated `scripts/check_locales.py` static checker are not implemented.
 
 ---
 

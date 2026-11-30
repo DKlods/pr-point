@@ -147,7 +147,7 @@ async def run_bot(settings: Settings, token: str) -> None:
                 polling_timeout=settings.polling_timeout_seconds,
                 handle_signals=False,
                 close_bot_session=False,
-                allowed_updates=["message", "callback_query", "my_chat_member"],
+                allowed_updates=settings.allowed_updates_list,
             ),
             name="bot-polling",
         )

@@ -13,6 +13,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.clock import Clock, DatabaseClock
+from pr_point.application.nonces import new_web_app_nonce
+from pr_point.application.reactions import (
+    ReactionConfigError,
+    requirement_from_config,
+)
 from pr_point.domain.enums import (
     AttemptStatus,
     CampaignStatus,
@@ -40,6 +45,7 @@ from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.models.task_execution import (
     TaskAttempt,
     TaskCompletion,
+    TaskSubmission,
     UserHiddenTask,
 )
 from pr_point.infrastructure.db.models.trust import Report
@@ -55,12 +61,25 @@ CATEGORY_TASK_TYPES = {
     "channel": TaskType.SUBSCRIBE_CHANNEL,
     "group": TaskType.SUBSCRIBE_GROUP,
     "view_post": TaskType.VIEW_POST,
+    "reaction": TaskType.REACTION,
+    "bot_action": TaskType.BOT_ACTION,
+    "web_app": TaskType.WEB_APP,
+    "premium_boost": TaskType.PREMIUM_BOOST,
 }
 CATEGORY_TARGET_TYPES = {
     "channel": CampaignTargetType.CHANNEL,
     "group": CampaignTargetType.GROUP,
     "view_post": CampaignTargetType.POST,
+    "reaction": CampaignTargetType.CHANNEL,
+    "bot_action": CampaignTargetType.BOT,
+    "web_app": CampaignTargetType.WEB_APP,
+    "premium_boost": CampaignTargetType.CHANNEL,
 }
+# Categories whose attempts are completed by a screenshot reviewed by the
+# campaign owner. They are only offered as manual when the task declares
+# ``verifier_mode = manual``; an automatic declaration is never downgraded.
+MANUAL_CATEGORIES = frozenset({"reaction", "bot_action", "web_app", "premium_boost"})
+CHAT_CATEGORIES = frozenset({"channel", "group", "reaction", "premium_boost"})
 REPORT_REASONS = ("spam", "misleading", "prohibited", "broken_target", "other")
 EARN_PAGE_SIZE = 5
 
@@ -188,6 +207,11 @@ class EarnTaskCard:
     attempt_nonce: str | None = None
     attempt_user_id: int | None = None
     attempt_expires_at: datetime | None = None
+    verifier_mode: str = VerifierMode.AUTOMATIC.value
+    target_bot_username: str | None = None
+    web_app_nonce: str | None = None
+    attempt_status: str | None = None
+    submission_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +240,10 @@ class EarnCounts:
     channel: int
     group: int
     view_post: int
+    reaction: int = 0
+    bot_action: int = 0
+    web_app: int = 0
+    premium_boost: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +259,8 @@ class StartContext:
     fee_rate_bps: int
     target_message_id: int | None = None
     view_delay_seconds: int | None = None
+    verifier_mode: str = VerifierMode.AUTOMATIC.value
+    web_app_nonce: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +269,7 @@ class StartResult:
     task_id: int
     expires_at: datetime
     already_active: bool
+    web_app_nonce: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +286,9 @@ class AttemptContext:
     status: str
     confirm_after: datetime | None = None
     view_delay_seconds: int | None = None
+    verifier_mode: str = VerifierMode.AUTOMATIC.value
+    target_bot_username: str | None = None
+    web_app_nonce: str | None = None
 
 
 def safe_target_url(value: str | None) -> str | None:
@@ -329,7 +363,46 @@ def category_for(task_type: TaskType) -> str:
         return "group"
     if task_type is TaskType.VIEW_POST:
         return "view_post"
+    if task_type is TaskType.REACTION:
+        return "reaction"
+    if task_type is TaskType.BOT_ACTION:
+        return "bot_action"
+    if task_type is TaskType.WEB_APP:
+        return "web_app"
+    if task_type is TaskType.PREMIUM_BOOST:
+        return "premium_boost"
     raise TaskNotAvailableError(f"unsupported task type: {task_type}")
+
+
+def safe_web_app_url(value: str | None) -> str | None:
+    """Return an HTTPS Mini App URL only.
+
+    Web App URLs are opened by Telegram, so a plain ``http`` link, credentials,
+    or a fragment is rejected. Private invite links are never produced here.
+    """
+    safe = safe_target_url(value)
+    if safe is None:
+        return None
+    try:
+        parts = urlsplit(safe)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.fragment or parts.username or parts.password:
+        return None
+    return safe
+
+
+def category_target_url(task: Task, campaign: Campaign, category: str) -> str | None:
+    if category == "view_post":
+        return safe_post_url(campaign.target_url)
+    if category == "bot_action":
+        username = (task.target_bot_username or "").strip().lstrip("@")
+        if re.fullmatch(r"[A-Za-z0-9_]{4,32}", username):
+            return f"https://t.me/{username}"
+        return safe_target_url(campaign.target_url)
+    if category == "web_app":
+        return safe_web_app_url(task.web_app_url or campaign.target_url)
+    return safe_target_url(campaign.target_url)
 
 
 def _target_label(task: Task, campaign: Campaign) -> str:
@@ -351,6 +424,9 @@ class EarnService:
         view_confirm_delay_seconds: int = DEFAULT_VIEW_CONFIRM_DELAY_SECONDS,
         view_confirm_secret: str | None = None,
         clock: Clock | None = None,
+        reaction_updates_enabled: bool = True,
+        web_app_enabled: bool = False,
+        web_app_bot_token_configured: bool = False,
     ) -> None:
         if not (
             MIN_VIEW_CONFIRM_DELAY_SECONDS
@@ -363,6 +439,9 @@ class EarnService:
         self.view_confirm_delay_seconds = view_confirm_delay_seconds
         self.view_confirm_secret = view_confirm_secret
         self.clock = clock or DatabaseClock()
+        self.reaction_updates_enabled = reaction_updates_enabled
+        self.web_app_enabled = web_app_enabled
+        self.web_app_bot_token_configured = web_app_bot_token_configured
 
     async def _get_user(self, user_id: int) -> User:
         user = await self.session.get(User, user_id)
@@ -447,6 +526,54 @@ class EarnService:
                     func.lower(Campaign.target_url).op("~")(_POST_URL_SQL_PATTERN),
                     Campaign.verification_mode == VerifierMode.TIMED_CONFIRMATION,
                     Task.verifier_mode == VerifierMode.TIMED_CONFIRMATION,
+                ]
+            )
+        elif category == "reaction":
+            # The target must be a concrete post. Automatic mode is offered only
+            # when this deployment actually requests personal reaction updates.
+            target_message = func.coalesce(Task.target_message_id, Campaign.target_message_id)
+            conditions.extend(
+                [
+                    func.coalesce(Task.target_chat_id, Campaign.target_chat_id).is_not(None),
+                    # A concrete message may be stored, or resolved from a public
+                    # post URL at event time. Both are valid reaction targets.
+                    or_(
+                        target_message.is_not(None),
+                        func.lower(Campaign.target_url).op("~")(_POST_URL_SQL_PATTERN),
+                    ),
+                    Task.verifier_mode.in_([VerifierMode.AUTOMATIC, VerifierMode.MANUAL]),
+                ]
+            )
+            if not self.reaction_updates_enabled:
+                conditions.append(Task.verifier_mode == VerifierMode.MANUAL)
+        elif category == "bot_action":
+            # No third-party bot integration is implemented, so only the
+            # explicitly declared manual screenshot flow is listed.
+            conditions.extend(
+                [
+                    Task.verifier_mode == VerifierMode.MANUAL,
+                    or_(
+                        Task.target_bot_username.is_not(None),
+                        Campaign.target_url.is_not(None),
+                    ),
+                ]
+            )
+        elif category == "web_app":
+            conditions.append(func.coalesce(Task.web_app_url, Campaign.target_url).is_not(None))
+            if self.web_app_enabled and self.web_app_bot_token_configured:
+                conditions.append(
+                    Task.verifier_mode.in_([VerifierMode.MANUAL, VerifierMode.WEB_APP])
+                )
+            else:
+                conditions.append(Task.verifier_mode == VerifierMode.MANUAL)
+        elif category == "premium_boost":
+            conditions.extend(
+                [
+                    func.coalesce(Task.target_chat_id, Campaign.target_chat_id).is_not(None),
+                    Task.verifier_mode.in_([VerifierMode.AUTOMATIC, VerifierMode.MANUAL]),
+                    # Premium is an eligibility requirement, never proof of a
+                    # boost. The actual boost is checked separately.
+                    true() if user.is_premium else false(),
                 ]
             )
         else:
@@ -541,6 +668,9 @@ class EarnService:
                 )
             ).scalars():
                 attempts.setdefault(attempt.task_id, attempt)
+        submissions = await self._latest_submission_statuses(
+            [attempt.id for attempt in attempts.values()]
+        )
         current = await self.clock.now(self.session)
         cards = tuple(
             self._card(
@@ -549,6 +679,7 @@ class EarnService:
                 countries.get(campaign.id, []),
                 attempts.get(task.id),
                 current,
+                submissions.get(attempts[task.id].id) if task.id in attempts else None,
             )
             for task, campaign in rows
         )
@@ -561,14 +692,11 @@ class EarnService:
         )
 
     async def counts(self, user_id: int) -> EarnCounts:
-        channel = await self.list_page(user_id, "channel", page=1, page_size=1)
-        group = await self.list_page(user_id, "group", page=1, page_size=1)
-        view_post = await self.list_page(user_id, "view_post", page=1, page_size=1)
-        return EarnCounts(
-            channel=channel.total,
-            group=group.total,
-            view_post=view_post.total,
-        )
+        totals = {
+            category: (await self.list_page(user_id, category, page=1, page_size=1)).total
+            for category in CATEGORY_TASK_TYPES
+        }
+        return EarnCounts(**totals)
 
     def _card(
         self,
@@ -577,20 +705,47 @@ class EarnService:
         countries: list[str],
         attempt: TaskAttempt | None,
         now: datetime,
+        submission_status: str | None = None,
     ) -> EarnTaskCard:
         category = category_for(task.task_type)
         reward = reward_for(campaign.gross_cost_per_completion, campaign.fee_rate_bps)
         is_view_post = category == "view_post"
-        target_url = (
-            safe_post_url(campaign.target_url)
-            if is_view_post
-            else safe_target_url(campaign.target_url)
-        )
-        target_ready = not is_view_post or (
-            target_url is not None
-            and campaign.verification_mode is VerifierMode.TIMED_CONFIRMATION
-            and task.verifier_mode is VerifierMode.TIMED_CONFIRMATION
-        )
+        target_url = category_target_url(task, campaign, category)
+        target_ready = True
+        if is_view_post:
+            target_ready = (
+                target_url is not None
+                and campaign.verification_mode is VerifierMode.TIMED_CONFIRMATION
+                and task.verifier_mode is VerifierMode.TIMED_CONFIRMATION
+            )
+        elif category == "reaction":
+            try:
+                requirement_from_config(task.verifier_config)
+            except ReactionConfigError:
+                target_ready = False
+            if task.verifier_mode is VerifierMode.AUTOMATIC and not self.reaction_updates_enabled:
+                target_ready = False
+            if task.verifier_mode not in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}:
+                target_ready = False
+            if (campaign.target_message_id or task.target_message_id) is None and post_message_id(
+                campaign.target_url
+            ) is None:
+                target_ready = False
+        elif category == "bot_action":
+            target_ready = task.verifier_mode is VerifierMode.MANUAL and target_url is not None
+        elif category == "web_app":
+            target_ready = target_url is not None and task.verifier_mode in {
+                VerifierMode.MANUAL,
+                VerifierMode.WEB_APP,
+            }
+            if task.verifier_mode is VerifierMode.WEB_APP:
+                target_ready = (
+                    target_ready and self.web_app_enabled and self.web_app_bot_token_configured
+                )
+        elif category == "premium_boost":
+            target_ready = (
+                campaign.target_chat_id or task.target_chat_id
+            ) is not None and task.verifier_mode in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}
         view_delay = None
         view_remaining = None
         if is_view_post:
@@ -621,6 +776,11 @@ class EarnService:
             and attempt is None
             and target_ready
         )
+        web_app_nonce = None
+        if attempt is not None and category == "web_app":
+            state = (attempt.verifier_payload or {}).get("web_app")
+            if isinstance(state, dict) and isinstance(state.get("nonce"), str):
+                web_app_nonce = state["nonce"]
         return EarnTaskCard(
             task_id=task.id,
             campaign_id=campaign.id,
@@ -644,7 +804,30 @@ class EarnService:
             attempt_nonce=str(attempt.nonce) if attempt is not None else None,
             attempt_user_id=attempt.user_id if attempt is not None else None,
             attempt_expires_at=attempt.expires_at if attempt is not None else None,
+            verifier_mode=task.verifier_mode.value,
+            target_bot_username=task.target_bot_username,
+            web_app_nonce=web_app_nonce,
+            attempt_status=attempt.status.value if attempt is not None else None,
+            submission_status=submission_status,
         )
+
+    async def _latest_submission_statuses(self, attempt_ids: list[int]) -> dict[int, str]:
+        if not attempt_ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(
+                    TaskSubmission.attempt_id,
+                    TaskSubmission.review_status,
+                )
+                .where(TaskSubmission.attempt_id.in_(attempt_ids))
+                .order_by(TaskSubmission.attempt_id, TaskSubmission.sequence_no.desc())
+            )
+        ).all()
+        latest: dict[int, str] = {}
+        for attempt_id, status in rows:
+            latest.setdefault(attempt_id, status.value)
+        return latest
 
     async def get_card(self, user_id: int, task_id: int) -> EarnTaskCard:
         user = await self._get_user(user_id)
@@ -658,11 +841,7 @@ class EarnService:
         if row is None:
             raise TaskNotFoundError()
         task, campaign = row
-        if task.task_type not in {
-            TaskType.SUBSCRIBE_CHANNEL,
-            TaskType.SUBSCRIBE_GROUP,
-            TaskType.VIEW_POST,
-        }:
+        if task.task_type not in set(CATEGORY_TASK_TYPES.values()):
             raise TaskNotAvailableError()
         attempt = await self.load_active_attempt(user.id, task.id)
         countries = list(
@@ -674,8 +853,18 @@ class EarnService:
                 )
             ).scalars()
         )
+        submissions = await self._latest_submission_statuses(
+            [attempt.id] if attempt is not None else []
+        )
         current = await self.clock.now(self.session)
-        return self._card(task, campaign, countries, attempt, current)
+        return self._card(
+            task,
+            campaign,
+            countries,
+            attempt,
+            current,
+            submissions.get(attempt.id) if attempt is not None else None,
+        )
 
     async def _validate_common(
         self,
@@ -750,6 +939,47 @@ class EarnService:
             if declared is not None and expected is not None and declared != expected:
                 raise TaskNotAvailableError("post url and message id disagree")
             return chat_id
+        if category == "reaction":
+            if chat_id is None:
+                raise TaskNotAvailableError("target chat is missing")
+            if (campaign.target_message_id or task.target_message_id) is None and post_message_id(
+                campaign.target_url
+            ) is None:
+                raise TaskNotAvailableError("target message is missing")
+            try:
+                requirement_from_config(task.verifier_config)
+            except ReactionConfigError as exc:
+                raise TaskNotAvailableError("reaction configuration is invalid") from exc
+            if task.verifier_mode not in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}:
+                raise TaskNotAvailableError("reaction mode is not supported")
+            if task.verifier_mode is VerifierMode.AUTOMATIC and not self.reaction_updates_enabled:
+                raise TaskNotAvailableError("reaction updates are not requested by this deployment")
+            return chat_id
+        if category == "bot_action":
+            if task.verifier_mode is not VerifierMode.MANUAL:
+                raise TaskNotAvailableError("bot action integration is not supported")
+            if category_target_url(task, campaign, category) is None:
+                raise TaskNotAvailableError("bot target is missing")
+            return None
+        if category == "web_app":
+            if category_target_url(task, campaign, category) is None:
+                raise TaskNotAvailableError("web app url is invalid")
+            if task.verifier_mode is VerifierMode.WEB_APP:
+                if not self.web_app_enabled:
+                    raise TaskNotAvailableError("web app confirmation is not enabled")
+                if not self.web_app_bot_token_configured:
+                    raise TaskNotAvailableError("web app signature secret is not configured")
+            elif task.verifier_mode is not VerifierMode.MANUAL:
+                raise TaskNotAvailableError("web app mode is not supported")
+            return None
+        if category == "premium_boost":
+            if chat_id is None:
+                raise TaskNotAvailableError("target chat is missing")
+            if not user.is_premium:
+                raise UserNotEligibleError("premium is required")
+            if task.verifier_mode not in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}:
+                raise TaskNotAvailableError("boost mode is not supported")
+            return chat_id
         if chat_id is None:
             raise TaskNotAvailableError("target chat is missing")
         return chat_id
@@ -776,7 +1006,7 @@ class EarnService:
             user, task, campaign, category, current, check_capacity=True
         )
         message_id = campaign.target_message_id or task.target_message_id
-        if category == "view_post" and message_id is None:
+        if category in {"view_post", "reaction"} and message_id is None:
             message_id = post_message_id(campaign.target_url)
         return StartContext(
             task_id=task.id,
@@ -785,17 +1015,14 @@ class EarnService:
             category=category,
             chat_id=chat_id,
             title=_target_label(task, campaign),
-            target_url=(
-                safe_post_url(campaign.target_url)
-                if category == "view_post"
-                else safe_target_url(campaign.target_url)
-            ),
+            target_url=category_target_url(task, campaign, category),
             gross_points=campaign.gross_cost_per_completion,
             fee_rate_bps=campaign.fee_rate_bps,
             target_message_id=message_id,
             view_delay_seconds=(
                 self._view_delay_seconds(task) if category == "view_post" else None
             ),
+            verifier_mode=task.verifier_mode.value,
         )
 
     async def _has_completion(self, user_id: int, task_id: int) -> bool:
@@ -845,12 +1072,17 @@ class EarnService:
             raise AttemptNotActiveError(f"attempt is {attempt.status.value}")
         category = category_for(task.task_type)
         chat_id = campaign.target_chat_id or task.target_chat_id
-        if chat_id is None and category != "view_post":
+        if chat_id is None and category in CHAT_CATEGORIES:
             raise TaskNotAvailableError("target chat is missing")
         view_delay = None
         if category == "view_post":
             snapshot = (attempt.verifier_payload or {}).get("required_delay_seconds")
             view_delay = int(snapshot) if snapshot is not None else None
+        web_app_nonce = None
+        if category == "web_app":
+            state = (attempt.verifier_payload or {}).get("web_app")
+            if isinstance(state, dict) and isinstance(state.get("nonce"), str):
+                web_app_nonce = state["nonce"]
         return AttemptContext(
             attempt_id=attempt.id,
             task_id=task.id,
@@ -859,15 +1091,14 @@ class EarnService:
             category=category,
             chat_id=chat_id,
             title=_target_label(task, campaign),
-            target_url=(
-                safe_post_url(campaign.target_url)
-                if category == "view_post"
-                else safe_target_url(campaign.target_url)
-            ),
+            target_url=category_target_url(task, campaign, category),
             expires_at=attempt.expires_at,
             status=attempt.status.value,
             confirm_after=attempt.confirm_after,
             view_delay_seconds=view_delay,
+            verifier_mode=task.verifier_mode.value,
+            target_bot_username=task.target_bot_username,
+            web_app_nonce=web_app_nonce,
         )
 
     async def _create_attempt_escrow(self) -> WalletAccount:
@@ -930,6 +1161,7 @@ class EarnService:
             user, task, campaign, category, current, check_capacity=True
         )
         confirm_after = None
+        web_app_nonce = None
         payload: dict[str, object] = {
             "verifier": task.task_type.value,
             "target_chat_id": chat_id,
@@ -953,6 +1185,41 @@ class EarnService:
                     ),
                 }
             )
+        elif category == "reaction":
+            requirement = requirement_from_config(task.verifier_config)
+            payload.update(
+                {
+                    "method": (
+                        "message_reaction"
+                        if task.verifier_mode is VerifierMode.AUTOMATIC
+                        else "manual_review"
+                    ),
+                    "target_message_id": (
+                        campaign.target_message_id
+                        or task.target_message_id
+                        or post_message_id(campaign.target_url)
+                    ),
+                    "reaction_requirement": requirement.as_payload(),
+                }
+            )
+        elif category == "premium_boost":
+            payload["method"] = (
+                "get_user_chat_boosts"
+                if task.verifier_mode is VerifierMode.AUTOMATIC
+                else "manual_review"
+            )
+        elif category == "bot_action":
+            payload["method"] = "manual_review"
+        elif category == "web_app":
+            if task.verifier_mode is VerifierMode.WEB_APP:
+                web_app_nonce = new_web_app_nonce()
+                payload["method"] = "web_app_init_data"
+                payload["web_app"] = {
+                    "nonce": web_app_nonce,
+                    "issued_at_epoch": int(current.timestamp()),
+                }
+            else:
+                payload["method"] = "manual_review"
 
         escrow = await self._create_attempt_escrow()
         attempt = TaskAttempt(
@@ -1012,6 +1279,7 @@ class EarnService:
             task_id=task.id,
             expires_at=attempt.expires_at,
             already_active=False,
+            web_app_nonce=web_app_nonce,
         )
 
     async def hide_task(self, user_id: int, task_id: int) -> bool:

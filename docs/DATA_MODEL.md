@@ -1,9 +1,9 @@
 # PR Point — Data Model (Phase 0)
 
-**Status:** Approved design — implemented through Phase 2  
-**Date:** 19 November 2026  
+**Status:** Approved design — implemented through Phase 6 for the Earn flows  
+**Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, and reconciliation are implemented and tested against PostgreSQL 18.7. Campaign, cheque, Stars, task-execution, and referral *workflows* are not implemented; only their schema exists. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
+**Implementation state (30 November 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, reconciliation, all seven Earn task types, `task_attempts`, `task_submissions`, and `task_completions` are implemented and tested against PostgreSQL 18.7. No Phase 6 migration was required. Campaign creation/funding, cheque, Stars, retention, and full moderation escalation *workflows* are not implemented; their schema exists. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
 
 > This is the logical and physical baseline for implementation. Field names may be adjusted only if the invariants, indexes, constraints, and deletion policies in this document are preserved and the change is recorded in `docs/DECISIONS.md`.
 
@@ -847,6 +847,8 @@ CHECK ((status = 'reversed') = (reversal_transaction_id IS NOT NULL))
 ```
 
 `attempt_id` is `NOT NULL` and `UNIQUE`: a completion always references exactly one attempt, and an attempt has at most one completion. Attempts that never settle have no completion row; they are not forced to create one.
+
+Phase 6 uses the existing schema without a migration. Manual approvals populate the previously nullable `submission_id` so the completion is traceable to the reviewed `task_submissions` row. Reaction, Web App, and Premium Boost configuration/results live in the existing `tasks.verifier_config` and `task_attempts.verifier_payload` JSONB fields; no new columns or tables were added.
 
 Fee-policy timing:
 

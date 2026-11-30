@@ -285,6 +285,63 @@ Phase 5 implements `view_post` end to end for public Telegram posts; every other
 - **Retention** — advertiser-requested retention is displayed honestly as information and is **not** enforced or held in Phase 5. No multi-day hold, no false claim of verification.
 - **Secrets** — only public post URLs are rendered; invite links, `/c/` links, nonces, tokens, and the HMAC secret are never logged or exposed as page content.
 
+### 5.5 Phase 6 delivered behaviour (reaction, bot action, Web App, Premium Boost)
+
+Phase 6 implements the remaining four task types with explicit capability gates and honest fallbacks. Every attempt still follows Start → reserve → verify → settle/release, and every completion/release uses the Phase 4 atomic settlement path.
+
+**Common catalogue and card rules**
+
+- Earn now has separate **Reactions**, **Bot actions**, **Web Apps**, and **Premium boosts** entries with real eligible counts and category-specific empty states.
+- Only tasks whose declared verification mode is actually available in this deployment are listed. An automatic task is hidden and rejected by preflight when its capability is missing; it is never silently converted to manual.
+- A manual task's card shows the manual-review verification label, a "Send screenshot" action while the attempt is active, and a pending-review notice after evidence is submitted.
+- Opening a card still reserves nothing. Start is the only action that creates an attempt and reserves the gross amount.
+
+**Reaction**
+
+- Automatic mode requires `message_reaction` in `TELEGRAM_ALLOWED_UPDATES` and the bot to be an administrator in the target chat. If either is missing, automatic reaction tasks are hidden and Start is rejected with a localized explanation.
+- The advertiser may configure "any enabled reaction" or up to eight specific reactions in `verifier_config.allowed_reactions`. Invalid configuration is rejected by preflight and cannot start.
+- Only personal `MessageReactionUpdated` events with a real `user` are considered. Anonymous `actor_chat` updates and aggregate `message_reaction_count` updates never settle.
+- The service validates target chat, target message (stored id or public post URL), current attempt ownership, and a non-empty `new_reaction` containing an allowed reaction. A removed reaction, an empty update, an unknown reaction, a mismatch, or an event for a settled attempt never credits.
+- Duplicate and out-of-order updates are harmless because settlement is idempotent per attempt.
+- If personal updates are unavailable, the task must be declared manual before funding; manual mode uses the screenshot review flow.
+
+**Bot action**
+
+- The only delivered verification is screenshot + manual review. No third-party bot token is accepted, no private chat history is read, and opening a link or launching a bot is not treated as proof.
+- The performer opens the destination bot, completes the instructions, and uploads one screenshot or document. The submission is stored with `pending_review`; the reservation stays held.
+- The campaign owner (or an admin/moderator) approves or rejects. Approval settles once; rejection requires a reason and releases once. Duplicate review actions are idempotent.
+- Review buttons remain usable for up to the maximum attempt TTL (24 hours), so an owner is not forced to decide within the short navigation window. An expired attempt is released instead of settled.
+- Automatic bot-action verification remains unimplemented because no authenticated destination integration exists in this phase.
+
+**Web App**
+
+- The server validates Telegram `initData` with HMAC-SHA256, compares the hash in constant time, and checks `auth_date` against the PostgreSQL clock (5-minute maximum age, 60-second future skew).
+- The service then validates the Telegram user, attempt ownership, task type/mode, task id, stored single-use nonce, nonce issue time, 15-minute TTL, attempt status, expiry, and replay state.
+- A valid `initData` proves Telegram identity and payload integrity, not that an arbitrary business action occurred. The recorded verifier result therefore sets `business_action_attested=false`.
+- Automatic confirmation requires a live server-side integrator that calls `WebAppService.confirm`. No such endpoint is deployed in this phase, so `WEB_APP_ENABLED` defaults to `false`; automatic Web App tasks are hidden, and only explicitly declared manual Web App tasks are listed.
+- Client-supplied `user_id`, `is_completed`, `points`, or task result is never trusted.
+
+**Premium Boost**
+
+- Premium status (`users.is_premium`) is an eligibility filter only. It never proves a boost.
+- Automatic mode calls `getUserChatBoosts(chat_id, user_id)` only after the bot's administrator status is confirmed. A positive boost settles; an empty result means "no active boost" and keeps the attempt open for retry.
+- Permission, missing-chat, rate-limit, network, server, and unknown API errors are classified and never settle. They do not silently switch the task to manual.
+- Manual mode never calls the API; it uses the screenshot review flow.
+
+**Manual evidence and review**
+
+- Evidence is stored as a `task_submissions` row with `pending_review`, the Telegram `file_id`/`file_unique_id`, task/attempt/user ids, timestamp, and an optional bounded caption.
+- Only the campaign owner or an admin/moderator can review. The performer cannot approve their own evidence.
+- Approval passes the `submission_id` into settlement so the completion is linked to the reviewed evidence. Rejection releases the reservation exactly once with a reason code.
+- `needs_resubmission`, automatic escalation/expiry, and a full moderator queue are not implemented in this phase.
+
+**Still out of scope**
+
+- No Phase 7 advertiser wizard, My Campaigns, funding UI, or dashboard.
+- No multi-day retention hold.
+- No production Mini App completion endpoint.
+- No automatic bot-action integration.
+
 ---
 
 ## 6. Advertise module requirements

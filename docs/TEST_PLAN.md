@@ -485,7 +485,7 @@ File generation alone is not completion.
 - [x] CI commands and staging e2e plan.
 - [x] Separate test DB/Redis and privacy rules.
 - [x] Definition of done.
-- [x] Phase 1–3 tests implemented; later-phase tests not started.
+- [x] Phase 1–6 tests implemented; later-phase tests not started. Live Telegram and Mini App checks remain a manual staging task.
 
 ---
 
@@ -589,3 +589,56 @@ The freshness follow-up moved the freshness boundary into `ViewPostService.confi
 13. Exercise Start/confirm rapidly; confirm the configured Redis limits fail closed with a retry message.
 14. Edit a copied callback token or attempt id, use another Telegram account, and replay an old message after 15 minutes; confirm each is rejected without a completion or ledger transaction. The stale replay must be rejected by the application service's database-clock freshness check, not only by the handler's early check.
 15. Remove `VIEW_CONFIRM_SECRET`; confirm view-post Start is refused and an existing confirmation fails closed.
+
+---
+
+## 17. Phase 6 executed test record and staging checklist
+
+### 17.1 Executed Phase 6 record (29 November 2026)
+
+Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`. The suite used SQLAlchemy's supported pure-Python fallback because local application-control policy blocks the unsigned C-extension DLLs; native `asyncpg`, `pydantic-core`, and `greenlet` extensions loaded normally. This is a host test-environment workaround, not a deployment change.
+
+| Layer | Tests | Result |
+|---|---|---|
+| Unit — reaction normalization, allowed sets, removed/anonymous/mismatch handling | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — reaction personal update settles once; duplicate/out-of-order is idempotent | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — reaction target resolved from a public post URL when no message id is stored | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — automatic reaction tasks hidden/rejected when `message_reaction` is not requested | `tests/test_phase6_verifiers.py` | passed |
+| Unit — `initData` HMAC, duplicate keys, malformed payload, non-ASCII hash, user/auth_date parsing | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — Web App valid `initData` settles once; wrong user/task/nonce, stale/future auth_date, tampered hash, and replay rejected | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — Premium Boost pass settles; no boost stays open; permission/API failure never settles or downgrades; `is_premium` alone does not pass | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — manual screenshot submission holds the reserve; owner approval settles once with `submission_id`; rejection releases once | `tests/test_phase6_verifiers.py` | passed |
+| Unit — review callback remains valid for the 24-hour attempt TTL and rejects foreign actors | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — duplicate review is idempotent; automatic tasks are never downgraded; rollback leaves the reservation intact | `tests/test_phase6_verifiers.py` | passed |
+| Mocked-Telegram handler flow — Start, screenshot prompt, upload, owner review, localized screens | `tests/test_phase6_verifiers.py` | passed |
+| Config — allowed-update validation, fail-closed Web App default, freshness/nonce bounds | `tests/test_config.py` | passed |
+| Locale completeness and placeholder parity | `tests/test_locales.py` | 17 passed |
+| Full suite | `pytest -q` | **256 passed** (74.23 s final run) |
+| Concurrency subset | `concurr`/`race`/`duplicate`/`parallel` across Earn, ledger, users, view-post, and Phase 6 suites | 23 passed, repeated 4 times |
+| Ruff | `ruff check .`, `ruff format --check .` | passed; 109 files formatted |
+| Babel | `pybabel compile` (ru, en) | catalogs compiled |
+| Alembic | `alembic upgrade head`, `alembic check` | passed; no new upgrade operations |
+| uv | `uv lock --check`, `uv sync --frozen --all-extras` | passed |
+| Live Telegram | reaction delivery, `getUserChatBoosts`, Mini App `initData` | **not executed — no token, controlled chats, or Mini App endpoint** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+Mocked Telegram responses are **not** counted as live verification.
+
+### 17.2 Manual staging checklist for Phase 6 (not executed)
+
+1. Create a controlled test bot and a public test channel; add the bot as an administrator and enable `message_reaction` in the deployed update list.
+2. Seed one funded automatic `reaction` task with a specific allowed reaction and one manual `reaction` task; confirm the catalogue counts and the automatic/manual labels in RU and EN.
+3. Start the automatic reaction task, react with an allowed reaction from a second account, and confirm exactly one completion and ledger transaction. Remove the reaction first on another attempt and confirm no credit.
+4. React with a non-allowed reaction, then with the allowed one; confirm only the matching event settles.
+5. Remove `message_reaction` from `TELEGRAM_ALLOWED_UPDATES`; restart and confirm automatic reaction tasks disappear and Start is refused with a clear message, while manual reaction tasks remain.
+6. Seed a funded manual `bot_action` task; Start, upload a screenshot, confirm `pending_review` and a held reservation, then approve as owner and confirm one settlement linked to the submission.
+7. Reject a second submission with each reason code and confirm one release, no completion, and an idempotent repeat.
+8. Seed a funded automatic `premium_boost` task in a channel where the bot is an administrator. Check with a non-boosting Premium account (no credit, attempt open), then boost and check again (one credit).
+9. Repeat the boost check with a non-Premium account and confirm the task is not listed; confirm `is_premium` alone never settles.
+10. Remove the bot's admin rights and confirm the boost check fails closed without settlement or silent manual fallback.
+11. Seed a funded manual `web_app` task; Start, upload a screenshot, and complete owner review. Confirm `WEB_APP_ENABLED=false` hides automatic Web App tasks.
+12. With a controlled Mini App endpoint and `WEB_APP_ENABLED=true`, submit valid `initData`; confirm one settlement. Repeat the same nonce, alter the hash, use a stale `auth_date`, use another user, and use another attempt; confirm each is rejected without a ledger transaction.
+13. Confirm no raw `initData`, bot token, nonce, or screenshot URL appears in logs or user-facing errors.
+14. Exercise Start, screenshot upload, boost check, and review rapidly; confirm the configured Redis limits fail closed.
+15. Switch RU/EN during active attempts; confirm all four task types keep the same amounts and settle/release once.
+16. Confirm Phase 7 screens (campaign wizard, My Campaigns, funding UI) are absent.

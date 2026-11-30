@@ -21,6 +21,7 @@ from pr_point.bot.callbacks import (
     nav_callback,
     report_reason_callback,
     report_skip_callback,
+    submission_review_callback,
     task_action_callback,
     view_confirm_callback,
 )
@@ -181,6 +182,10 @@ def render_earn_home(
     group: int,
     country: str | None,
     view_post: int = 0,
+    reaction: int = 0,
+    bot_action: int = 0,
+    web_app: int = 0,
+    premium_boost: int = 0,
 ) -> str:
     lines = [
         translate("earn.title", locale=locale),
@@ -190,6 +195,10 @@ def render_earn_home(
             channel=channel,
             group=group,
             view_post=view_post,
+            reaction=reaction,
+            bot_action=bot_action,
+            web_app=web_app,
+            premium_boost=premium_boost,
         ),
     ]
     if country is None:
@@ -211,6 +220,10 @@ def earn_home_keyboard(
     channel: int,
     group: int,
     view_post: int = 0,
+    reaction: int = 0,
+    bot_action: int = 0,
+    web_app: int = 0,
+    premium_boost: int = 0,
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -228,6 +241,28 @@ def earn_home_keyboard(
                 InlineKeyboardButton(
                     text=translate("earn.button.view_posts", locale=locale, count=view_post),
                     callback_data=earn_page_callback("view_post", 1, telegram_id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("earn.button.reactions", locale=locale, count=reaction),
+                    callback_data=earn_page_callback("reaction", 1, telegram_id).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.bot_actions", locale=locale, count=bot_action),
+                    callback_data=earn_page_callback("bot_action", 1, telegram_id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("earn.button.web_apps", locale=locale, count=web_app),
+                    callback_data=earn_page_callback("web_app", 1, telegram_id).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate(
+                        "earn.button.premium_boosts", locale=locale, count=premium_boost
+                    ),
+                    callback_data=earn_page_callback("premium_boost", 1, telegram_id).pack(),
                 )
             ],
             [
@@ -353,7 +388,9 @@ def render_task_card(card: EarnTaskCard, locale: str) -> str:
         translate("earn.card.instructions", locale=locale, instructions=card.instructions),
         translate("earn.card.reward", locale=locale, reward=card.reward_points),
         translate(
-            f"earn.card.verification.{card.category}",
+            "earn.card.verification.manual"
+            if card.verifier_mode == "manual"
+            else f"earn.card.verification.{card.category}",
             locale=locale,
         ),
         retention,
@@ -387,11 +424,26 @@ def render_task_card(card: EarnTaskCard, locale: str) -> str:
                 lines.append(translate("earn.card.view.ready", locale=locale))
     if card.premium_only:
         lines.append(translate("earn.card.targeting.premium", locale=locale))
+    if card.category == "premium_boost":
+        lines.append(translate("earn.card.boost.disclaimer", locale=locale))
+    elif card.category == "bot_action":
+        lines.append(translate("earn.card.bot_action.disclaimer", locale=locale))
+    elif card.category == "web_app":
+        lines.append(translate("earn.card.web_app.disclaimer", locale=locale))
+    elif card.category == "reaction":
+        lines.append(translate("earn.card.reaction.disclaimer", locale=locale))
     if card.existing_attempt_id is not None:
-        active_key = (
-            "earn.card.active_attempt.view_post" if is_view_post else "earn.card.active_attempt"
-        )
-        lines.append(translate(active_key, locale=locale))
+        if card.submission_status == "pending_review":
+            lines.append(translate("earn.card.submission.pending", locale=locale))
+        elif card.submission_status == "escalated":
+            lines.append(translate("earn.card.submission.escalated", locale=locale))
+        elif card.attempt_status == "submitted":
+            lines.append(translate("earn.card.submission.pending", locale=locale))
+        else:
+            active_key = (
+                "earn.card.active_attempt.view_post" if is_view_post else "earn.card.active_attempt"
+            )
+            lines.append(translate(active_key, locale=locale))
     elif card.can_start:
         hint_key = "earn.card.start_hint.view_post" if is_view_post else "earn.card.start_hint"
         lines.append(translate(hint_key, locale=locale))
@@ -447,7 +499,7 @@ def task_keyboard(
                     )
                 ]
             )
-        elif card.category != "view_post":
+        elif card.category in {"channel", "group"}:
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -463,6 +515,49 @@ def task_keyboard(
                     )
                 ]
             )
+        elif card.verifier_mode == "manual":
+            if card.attempt_status == "submitted":
+                pass
+            else:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=translate("earn.button.send_screenshot", locale=locale),
+                            callback_data=task_action_callback(
+                                "submit",
+                                card.task_id,
+                                card.category,
+                                page,
+                                telegram_id,
+                                issued=issued,
+                            ).pack(),
+                        )
+                    ]
+                )
+        elif card.category == "premium_boost":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=translate("earn.button.check_boost", locale=locale),
+                        callback_data=task_action_callback(
+                            "check",
+                            card.task_id,
+                            card.category,
+                            page,
+                            telegram_id,
+                            issued=issued,
+                        ).pack(),
+                    )
+                ]
+            )
+        elif card.category == "reaction":
+            # Reaction completion arrives as a server update. There is no safe
+            # client-side "check" that could prove a reaction.
+            pass
+        elif card.category == "web_app":
+            # Automatic Web App confirmation is delivered by the Mini App
+            # backend, not by a callback button.
+            pass
     elif card.can_start:
         rows.append(
             [
@@ -614,3 +709,123 @@ def report_comment_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMark
 
 def render_report_submitted(locale: str) -> str:
     return translate("earn.report.submitted", locale=locale)
+
+
+def render_submission_review(
+    locale: str,
+    *,
+    submission_id: int,
+    task_id: int,
+    performer: str,
+) -> str:
+    return translate(
+        "review.submission.new",
+        locale=locale,
+        submission_id=submission_id,
+        task_id=task_id,
+        performer=performer,
+    )
+
+
+def submission_review_keyboard(
+    submission_id: int,
+    reviewer_telegram_id: int,
+    locale: str,
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("review.button.approve", locale=locale),
+                    callback_data=submission_review_callback(
+                        "approve", submission_id, reviewer_telegram_id, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("review.button.reject", locale=locale),
+                    callback_data=submission_review_callback(
+                        "reasons",
+                        submission_id,
+                        reviewer_telegram_id,
+                        issued=issued,
+                    ).pack(),
+                ),
+            ]
+        ]
+    )
+
+
+def submission_reject_keyboard(
+    submission_id: int,
+    reviewer_telegram_id: int,
+    locale: str,
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=translate(f"review.reason.{reason}", locale=locale),
+                callback_data=submission_review_callback(
+                    "reject",
+                    submission_id,
+                    reviewer_telegram_id,
+                    reason=reason,
+                    issued=issued,
+                ).pack(),
+            )
+        ]
+        for reason in (
+            "not_completed",
+            "wrong_target",
+            "unreadable",
+            "duplicate_evidence",
+            "policy_violation",
+            "other",
+        )
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_submission_decision(
+    locale: str,
+    *,
+    approved: bool,
+    submission_id: int,
+    reward: int = 0,
+) -> str:
+    if approved:
+        return translate(
+            "review.result.approved",
+            locale=locale,
+            submission_id=submission_id,
+            reward=reward,
+        )
+    return translate("review.result.rejected", locale=locale, submission_id=submission_id)
+
+
+def screenshot_prompt_keyboard(
+    locale: str,
+    telegram_id: int,
+    *,
+    task_id: int,
+    category: str,
+    page: int,
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=task_action_callback(
+                        "view", task_id, category, page, telegram_id, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                ),
+            ]
+        ]
+    )

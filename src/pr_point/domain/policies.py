@@ -18,3 +18,19 @@ MAX_VIEW_CONFIRM_DELAY_SECONDS = 300
 # authoritative database clock before any financial or lifecycle mutation.
 STALE_CALLBACK_SECONDS = 900
 MAX_CALLBACK_FUTURE_SKEW_SECONDS = 60
+
+# Telegram Mini App ``initData`` is accepted for a short window and its nonce
+# is single use. Both limits are enforced against the authoritative database
+# clock, never a client-supplied timestamp.
+WEB_APP_AUTH_MAX_AGE_SECONDS = 300
+WEB_APP_AUTH_MAX_FUTURE_SKEW_SECONDS = 60
+WEB_APP_NONCE_TTL_SECONDS = 900
+
+# Bounds for advertiser-selected reaction sets and manual evidence captions.
+MAX_ALLOWED_REACTIONS = 8
+MAX_MANUAL_CAPTION_LENGTH = 500
+
+# Manual evidence is reviewed while the attempt is still active. The attempt
+# TTL is at most 24 hours, so review buttons must remain usable for that long;
+# the review service still rejects an attempt that has already expired.
+SUBMISSION_REVIEW_CALLBACK_SECONDS = 24 * 60 * 60

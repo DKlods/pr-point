@@ -147,7 +147,7 @@ msgid "earn.title"
 msgstr "💰 Earn"
 
 msgid "earn.home.summary"
-msgstr "Available tasks: channels — {channel}, groups — {group}, posts — {view_post}."
+msgstr "Available tasks: channels — {channel}, groups — {group}, posts — {view_post}, reactions — {reaction}, bot actions — {bot_action}, Web Apps — {web_app}, boosts — {premium_boost}."
 
 msgid "earn.home.country_missing"
 msgstr "No country selected. Choose one to see matching tasks."
@@ -544,3 +544,162 @@ msgstr "A completion was recorded for campaign task #{task_id}."
 
 msgid "notify.bot_lost_admin"
 msgstr "Campaign #{campaign_id}: the bot lost administrator rights in chat {chat_id}. The campaign was paused."
+
+msgid "earn.button.reactions"
+msgstr "👍 Reactions ({count})"
+
+msgid "earn.button.bot_actions"
+msgstr "🤖 Bot actions ({count})"
+
+msgid "earn.button.web_apps"
+msgstr "📱 Web Apps ({count})"
+
+msgid "earn.button.premium_boosts"
+msgstr "🚀 Boosts ({count})"
+
+msgid "earn.button.send_screenshot"
+msgstr "Send screenshot"
+
+msgid "earn.button.check_boost"
+msgstr "Check boost"
+
+msgid "earn.category.reaction"
+msgstr "Reaction"
+
+msgid "earn.category.bot_action"
+msgstr "Bot action"
+
+msgid "earn.category.web_app"
+msgstr "Web App"
+
+msgid "earn.category.premium_boost"
+msgstr "Premium boost"
+
+msgid "earn.list.title.reaction"
+msgstr "👍 Reaction tasks"
+
+msgid "earn.list.title.bot_action"
+msgstr "🤖 Bot-action tasks"
+
+msgid "earn.list.title.web_app"
+msgstr "📱 Web App tasks"
+
+msgid "earn.list.title.premium_boost"
+msgstr "🚀 Boost tasks"
+
+msgid "earn.list.empty.reaction"
+msgstr "No matching reaction tasks yet."
+
+msgid "earn.list.empty.bot_action"
+msgstr "No matching bot-action tasks yet."
+
+msgid "earn.list.empty.web_app"
+msgstr "No matching Web App tasks yet."
+
+msgid "earn.list.empty.premium_boost"
+msgstr "No matching boost tasks yet."
+
+msgid "earn.card.verification.reaction"
+msgstr "Verification: Telegram reaction update. A removed reaction does not count."
+
+msgid "earn.card.verification.bot_action"
+msgstr "Verification: screenshot reviewed by the campaign owner."
+
+msgid "earn.card.verification.web_app"
+msgstr "Verification: server-side Telegram Web App confirmation."
+
+msgid "earn.card.verification.premium_boost"
+msgstr "Verification: getUserChatBoosts checks the actual boost, not only Premium status."
+
+msgid "earn.card.verification.manual"
+msgstr "Verification: screenshot reviewed manually by the campaign owner."
+
+msgid "earn.card.reaction.disclaimer"
+msgstr "React after starting. Only a currently present reaction counts; removing the reaction is never accepted as completion."
+
+msgid "earn.card.bot_action.disclaimer"
+msgstr "PR Point does not read private chats in other bots. Completion is confirmed only by your screenshot."
+
+msgid "earn.card.web_app.disclaimer"
+msgstr "Open the Mini App and follow its conditions. A client-side “completed” flag is never accepted."
+
+msgid "earn.card.boost.disclaimer"
+msgstr "Telegram Premium is required to boost. Having Premium alone is not proof of a boost."
+
+msgid "earn.card.submission.pending"
+msgstr "Screenshot received. It is waiting for owner review."
+
+msgid "earn.card.submission.escalated"
+msgstr "Screenshot escalated. A moderator will review it."
+
+msgid "earn.error.reaction_updates_disabled"
+msgstr "Automatic reaction verification is unavailable. Ask the advertiser to publish this task in manual mode."
+
+msgid "earn.verify.bot_not_admin"
+msgstr "The bot is not an administrator in the target chat, so this task cannot be verified."
+
+msgid "earn.verify.reaction_waiting"
+msgstr "React in the target post. The reward is credited automatically after Telegram delivers the update."
+
+msgid "earn.verify.manual_pending"
+msgstr "Your screenshot is already waiting for review."
+
+msgid "earn.verify.manual_send"
+msgstr "Open the task card and send a screenshot to finish this task."
+
+msgid "earn.verify.web_app_waiting"
+msgstr "Open the Mini App. Completion is recorded by the Web App backend, not by a button here."
+
+msgid "earn.verify.no_boost"
+msgstr "No active boost was found for your account in this channel."
+
+msgid "earn.screenshot.prompt"
+msgstr "Send one screenshot as a photo or document. Caption is optional (up to {max_length} characters)."
+
+msgid "earn.screenshot.pending"
+msgstr "Screenshot submitted. The reservation stays held until the campaign owner reviews it."
+
+msgid "review.submission.new"
+msgstr "New submission #{submission_id} for task #{task_id} from user {performer}. Review it:"
+
+msgid "review.button.approve"
+msgstr "✅ Approve"
+
+msgid "review.button.reject"
+msgstr "❌ Reject"
+
+msgid "review.result.approved"
+msgstr "Submission #{submission_id} approved. {reward} Points credited to the performer."
+
+msgid "review.result.rejected"
+msgstr "Submission #{submission_id} rejected. The reservation was released."
+
+msgid "review.result.already"
+msgstr "This submission was already reviewed."
+
+msgid "review.error.forbidden"
+msgstr "You are not allowed to review this submission."
+
+msgid "review.error.unavailable"
+msgstr "The review could not be completed. Try again later."
+
+msgid "review.reason.prompt"
+msgstr "Choose a rejection reason:"
+
+msgid "review.reason.not_completed"
+msgstr "Task was not completed"
+
+msgid "review.reason.wrong_target"
+msgstr "Wrong target"
+
+msgid "review.reason.unreadable"
+msgstr "Screenshot is unreadable"
+
+msgid "review.reason.duplicate_evidence"
+msgstr "Duplicate evidence"
+
+msgid "review.reason.policy_violation"
+msgstr "Policy violation"
+
+msgid "review.reason.other"
+msgstr "Other reason"

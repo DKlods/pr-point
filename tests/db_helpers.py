@@ -246,24 +246,46 @@ async def make_campaign_task(
     target_url: str | None = None,
     message_id: int = 123,
     verifier_config: dict[str, object] | None = None,
+    verifier_mode: VerifierMode | None = None,
+    target_bot_username: str | None = None,
+    web_app_url: str | None = None,
     fund: bool = True,
 ) -> tuple[Campaign, Task]:
     """Create a funded active campaign and its single manual task."""
-    is_view_post = task_type is TaskType.VIEW_POST
+    defaults = {
+        TaskType.VIEW_POST: VerifierMode.TIMED_CONFIRMATION,
+        TaskType.BOT_ACTION: VerifierMode.MANUAL,
+        TaskType.REACTION: VerifierMode.AUTOMATIC,
+        TaskType.WEB_APP: VerifierMode.MANUAL,
+        TaskType.PREMIUM_BOOST: VerifierMode.AUTOMATIC,
+    }
+    mode = verifier_mode or defaults.get(task_type, VerifierMode.AUTOMATIC)
+    if task_type is TaskType.REACTION:
+        target_type = CampaignTargetType.CHANNEL
+    elif task_type is TaskType.BOT_ACTION:
+        target_type = CampaignTargetType.BOT
+    elif task_type is TaskType.WEB_APP:
+        target_type = CampaignTargetType.WEB_APP
+    elif task_type is TaskType.SUBSCRIBE_GROUP:
+        target_type = CampaignTargetType.GROUP
+    elif task_type is TaskType.VIEW_POST:
+        target_type = CampaignTargetType.POST
+    else:
+        target_type = CampaignTargetType.CHANNEL
     if target_url is None:
-        target_url = (
-            f"https://t.me/test_channel/{message_id}"
-            if is_view_post
-            else "https://t.me/test_channel"
-        )
-    target_type = (
-        CampaignTargetType.GROUP
-        if task_type is TaskType.SUBSCRIBE_GROUP
-        else CampaignTargetType.POST
-        if is_view_post
-        else CampaignTargetType.CHANNEL
-    )
-    verification_mode = VerifierMode.TIMED_CONFIRMATION if is_view_post else VerifierMode.AUTOMATIC
+        if task_type is TaskType.VIEW_POST or task_type is TaskType.REACTION:
+            target_url = f"https://t.me/test_channel/{message_id}"
+        elif task_type is TaskType.BOT_ACTION:
+            target_url = "https://t.me/test_action_bot"
+        elif task_type is TaskType.WEB_APP:
+            target_url = "https://example.com/mini-app"
+        else:
+            target_url = "https://t.me/test_channel"
+    if target_bot_username is None and task_type is TaskType.BOT_ACTION:
+        target_bot_username = "test_action_bot"
+    if web_app_url is None and task_type is TaskType.WEB_APP:
+        web_app_url = target_url
+    needs_message = task_type in {TaskType.VIEW_POST, TaskType.REACTION}
     budget = gross * max_completions
     campaign = Campaign(
         owner_id=owner.id,
@@ -271,9 +293,9 @@ async def make_campaign_task(
         task_type=task_type,
         target_type=target_type,
         target_chat_id=chat_id,
-        target_message_id=message_id if is_view_post else None,
+        target_message_id=message_id if needs_message else None,
         target_url=target_url,
-        verification_mode=verification_mode,
+        verification_mode=mode,
         budget_total=budget,
         gross_cost_per_completion=gross,
         max_completions=max_completions,
@@ -295,8 +317,10 @@ async def make_campaign_task(
         source_kind=TaskSourceKind.MANUAL,
         task_type=task_type,
         target_chat_id=chat_id,
-        target_message_id=message_id if is_view_post else None,
-        verifier_mode=verification_mode,
+        target_message_id=message_id if needs_message else None,
+        target_bot_username=target_bot_username,
+        web_app_url=web_app_url,
+        verifier_mode=mode,
         verifier_config=dict(verifier_config or {}),
         instructions="Follow the target.",
         content_locale="ru",

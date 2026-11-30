@@ -1,9 +1,9 @@
 # PR Point — Economy and Ledger (Phase 0)
 
-**Status:** Approved design — ledger implemented through Phase 2  
-**Date:** 19 November 2026  
+**Status:** Approved design — ledger implemented through Phase 2; Earn settlement implemented through Phase 6  
+**Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, and reconciliation are implemented and tested against PostgreSQL 18.7. Campaign, cheque, Stars, and task-settlement workflows that use these rules are not implemented yet; their schema exists.
+**Implementation state (30 November 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, and campaign reservation/settlement/release for all seven Earn task types are implemented and tested against PostgreSQL 18.7. Campaign creation/funding, cheque, Stars, and the multi-day retention hold are not implemented yet; their schema exists.
 
 ---
 

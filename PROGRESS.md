@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 5 complete with correction pass — awaiting owner review
-**Last updated:** 25 November 2026
+**Current phase:** Phase 6 complete — awaiting owner review
+**Last updated:** 29 November 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Later task types, the campaign creation UI, and the multi-day retention hold remain unimplemented and are labelled or disclosed accordingly. Phase 6 has not started.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 has not started.
 
 ---
 
@@ -19,7 +19,7 @@
 | **Phase 3** | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | **Complete — review pending** |
 | **Phase 4** | Channel/group subscription Earn workflows, `getChatMember`, attempts/escrow, settlement/release, permission-loss pause, hide/report, rate limits | **Complete — review pending** |
 | **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
-| Phase 6 | Reaction, bot action, Web App, Boost verifiers and capability checks | Not started |
+| **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — review pending** |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | Not started |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Not started |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | Not started |
@@ -552,6 +552,66 @@ The local Windows application-control policy blocks the unsigned SQLAlchemy C-ex
 
 **Still out of scope:** retention hold, live Telegram verification, and all Phase 6+ work.
 
+### 3.9 Phase 6 implementation (29 November 2026)
+
+**Starting HEAD:** `34597b9` (`fix: enforce view callback freshness in the service`). One additive commit follows; no history was rewritten.
+
+**Delivered task types**
+
+- **`reaction`** — separate Earn category with real counts, cards, and a declared verification mode. Automatic mode is offered only when this deployment requests `message_reaction` in `TELEGRAM_ALLOWED_UPDATES`; otherwise automatic tasks are hidden and rejected by preflight, never silently converted to manual. The handler accepts only personal `MessageReactionUpdated` events with a real `user`, rejects anonymous/`actor_chat` and aggregate `message_reaction_count` updates, requires a non-empty `new_reaction` that matches the configured set, resolves the target message from `target_message_id` or the public post URL, finds the active attempt by Telegram user, and delegates to the shared idempotent settlement service. Removal, unknown, mismatched, duplicate, and out-of-order events never credit twice. Manual mode uses the screenshot review flow.
+- **`bot_action`** — manual screenshot evidence only in this phase. No third-party bot token, private-chat reading, link click, or launch is treated as proof. The card opens the destination bot; Start reserves the amount; the performer uploads a photo or document; the submission stays `pending_review` and the reservation remains held. Owner/moderator approval settles once; rejection releases once with a mandatory reason.
+- **`web_app`** — server-side `initData` validation with Telegram's documented HMAC-SHA256 scheme, constant-time comparison, bounded `auth_date` against the PostgreSQL clock, Telegram user/attempt/task ownership checks, a single-use nonce stored on the attempt, nonce TTL, and replay rejection. A valid `initData` proves identity and payload integrity, not an arbitrary business action; the service records `business_action_attested=false`. Automatic confirmation requires a live server-side integrator that calls `WebAppService.confirm`. Because no such endpoint is deployed in this phase, `WEB_APP_ENABLED` defaults to `false`, automatic Web App tasks are hidden, and only explicitly declared manual Web App tasks are listed.
+- **`premium_boost`** — `getUserChatBoosts(chat_id, user_id)` is called only for automatic tasks after the handler confirms the bot is an administrator. `is_premium` is an eligibility filter and never proof of a boost. Empty results mean "no active boost"; permission, missing-chat, rate-limit, network, server, and unknown errors are classified and never settle. Manual mode never calls the API.
+
+**Shared changes**
+
+- Added `application/reactions.py`, `application/reaction_service.py`, `application/premium_boost.py`, `application/web_app.py`, `application/submissions.py`, and `application/nonces.py`.
+- Extended `EarnService` with the four categories, capability flags, eligibility/preflight validation, URL resolution, submission status on cards, and Web App nonce issuance at attempt creation.
+- Extended the bot with the four category screens, type-specific Start checks, manual screenshot FSM, owner review callbacks/keyboards, reaction routers, and boost checks.
+- `SettlementService.settle_attempt` accepts an optional `submission_id` and stores it on `TaskCompletion`; the ledger, fee, referral, release, and idempotency paths are unchanged.
+- Added `TELEGRAM_ALLOWED_UPDATES`, `WEB_APP_ENABLED`, Web App freshness/nonce settings, screenshot rate limit, and manual caption bound. `WEB_APP_ENABLED` and automatic Web App confirmation are fail-closed by default.
+- Upgraded aiogram from `3.32.0` (Bot API 10.4) to `3.34.0` (Bot API 10.5). `get_me()` now returns `BotFullInfo`; the fields used by `app.py` remain compatible. `uv lock --check` and a frozen sync passed.
+- Added RU/EN strings for every new category, card, button, screenshot, submission, review, and error state; recompiled both `.mo` catalogs.
+
+**Schema and migrations**
+
+- No Phase 6 migration was needed. The initial migration already contains the four task-type enum values, `task_submissions`, submission statuses, `task_completions.submission_id`, and the required indexes/constraints.
+- `alembic upgrade head` and `alembic check` both passed; `alembic check` reported no new upgrade operations.
+
+**Verification (executed 29 November 2026, Python 3.14.10, PostgreSQL 18.7, Redis 8.10.3)**
+
+| Check | Result |
+|---|---|
+| `uv lock --check` | passed |
+| `uv sync --frozen --all-extras` | passed |
+| `ruff check .` | passed |
+| `ruff format --check .` | 109 files already formatted |
+| `pybabel compile` (ru, en) | passed |
+| Locale placeholder/completeness suite | 17 passed |
+| `alembic upgrade head` | passed |
+| `alembic check` | no new upgrade operations |
+| Full `pytest -q` | **256 passed** (74.23 s final run) |
+| Concurrency subset (`concurr`/`race`/`duplicate`/`parallel`) | 23 passed, repeated 4 times |
+| Live Telegram reaction/boost/Web App interaction | **not executed — no bot token, controlled public test chat, or Mini App endpoint** |
+| GitHub Actions CI | **not executed locally; no CI pass is claimed** |
+
+**New regression coverage**
+
+- Reaction: personal-only matching, removal/anonymous/mismatch rejection, URL-derived message id, URL-only listing, duplicate/out-of-order idempotency, exactly-once completion and ledger posting.
+- Manual submissions: pending review holds the reservation, approval settles once with `submission_id`, rejection releases once, duplicate review is idempotent, automatic tasks are never downgraded, rollback leaves the reservation intact, and the review callback window covers the maximum attempt TTL while still rejecting foreign actors.
+- Web App: valid HMAC accepted; tampered hash, non-ASCII hash (a validation failure, not an exception), stale/future `auth_date`, wrong user, wrong nonce, replayed nonce, and non-Web-App attempts rejected.
+- Premium Boost: pass settles, no-boost stays open, permission/API failures never settle or downgrade, `is_premium` alone does not pass.
+- Handler flow: screenshot upload creates a `pending_review` submission, owner approval settles, and the localized screens render.
+
+**Limitations carried into Phase 7**
+
+- No live Telegram capability test was possible; `message_reaction` delivery, `getUserChatBoosts` permissions, and Mini App signature validation remain documented but not observed against a real bot.
+- `bot_action` has no automatic integration; only manual review exists.
+- Automatic Web App confirmation has no deployed Mini App endpoint. `WEB_APP_ENABLED=false` is the safe default.
+- `needs_resubmission`, automatic escalation/expiry of submissions, and the full moderator queue are not implemented.
+- The multi-day retention hold is still not implemented.
+- No Phase 7 work was started: no campaign wizard, My Campaigns, funding UI, or advertiser dashboard.
+
 ---
 
 ## 4. Verified technical baseline
@@ -561,7 +621,7 @@ Runtime verification was performed in Docker, not on the host interpreter.
 | Component | Version |
 |---|---|
 | Python | 3.14.10 |
-| aiogram | 3.32.0 (Bot API 10.4) |
+| aiogram | 3.34.0 (Bot API 10.5) |
 | PostgreSQL | 18.7 |
 | Redis server | 8.10.3 |
 | redis-py | 7.4.1 |
@@ -588,7 +648,7 @@ Evidence:
 
 Key compatibility constraints:
 
-- aiogram 3.32.0 requires `pydantic<2.15`; 2.14.3 is the newest compatible.
+- aiogram 3.34.0 requires `pydantic<2.15`; 2.14.3 is the newest compatible.
 - aiogram's `redis` extra requires `redis<8`; install aiogram core + `redis==7.4.1`.
 - FastAPI 0.165.0 pulls `opentelemetry-api`; accepted.
 

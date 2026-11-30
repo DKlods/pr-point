@@ -1,9 +1,9 @@
 # PR Point — State Flows and Sequence Diagrams (Phase 0)
 
-**Status:** Approved design — ledger implemented through Phase 2  
-**Date:** 19 November 2026  
+**Status:** Approved design — ledger implemented through Phase 2; Earn task flows implemented through Phase 6  
+**Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** Ledger, wallet, attempt/cheque/referral account rules and triggers are implemented. Attempt, campaign, cheque, Stars, and referral UI/service state machines are not implemented yet; the tables for them exist. `campaign_status_events` is deferred (ADR-063).
+**Implementation state (30 November 2026):** Ledger, wallet, attempt/cheque/referral account rules and triggers are implemented. The Earn attempt flow is implemented for channel, group, view-post, reaction, bot-action, Web App, and Premium Boost tasks, including exactly-once settlement/release and manual submission review. Campaign creation/funding, cheque, Stars, retention, and full moderation escalation state machines are not implemented yet; their tables exist. `campaign_status_events` is deferred (ADR-063).
 
 > Every transition below must be implemented as an explicit, tested application-service operation. No handler may flip a status directly in SQL. Guards and side effects are part of the contract.
 
@@ -273,6 +273,8 @@ stateDiagram-v2
 | `needs_resubmission` | — | Terminal for this row | New row with next `sequence_no` |
 
 Only one `pending_review`/`escalated` submission per attempt.
+
+**Phase 6 delivered subset:** `pending_review → approved` and `pending_review → rejected` are implemented, including owner/moderator authorization and mandatory rejection reasons. `escalate()` exists at the service layer but has no bot entry point yet. `needs_resubmission`, automatic 24-hour escalation, and policy-driven expiry are not implemented. A duplicate decision returns the stored terminal status without moving money again.
 
 ---
 
@@ -726,6 +728,8 @@ sequenceDiagram
 
 `message_reaction_count` is never used to identify a performer.
 
+**Phase 6 delivered:** automatic mode is available only when `message_reaction` is in `TELEGRAM_ALLOWED_UPDATES`; otherwise automatic tasks are hidden and rejected by preflight. The handler accepts only personal updates with a real `user`, rejects anonymous and aggregate updates, requires a non-empty `new_reaction` matching the configured set, and settles through the shared idempotent service. Manual mode uses the screenshot review flow.
+
 ### 13.5 `bot_action`
 
 ```mermaid
@@ -762,6 +766,8 @@ sequenceDiagram
     end
 ```
 
+**Phase 6 delivered:** only the manual branch exists. No destination integration, encrypted key, or callback endpoint is implemented. Start reserves, the performer uploads a screenshot or document, the submission stays `pending_review`, and owner/moderator approval settles once or rejection releases once.
+
 ### 13.6 `web_app`
 
 ```mermaid
@@ -793,6 +799,8 @@ sequenceDiagram
 ```
 
 If the external Mini App cannot send a trusted completion, the task must be declared manual before funding.
+
+**Phase 6 delivered:** `WebAppService` implements HMAC-SHA256 validation, `auth_date` bounds against the PostgreSQL clock, user/attempt/task/nonce/TTL/replay checks, and single-use nonce consumption. It does not implement the Mini App itself or an HTTP endpoint that calls it. `WEB_APP_ENABLED` therefore defaults to `false`; automatic Web App tasks are hidden, and only explicitly declared manual tasks are listed.
 
 ### 13.7 `premium_boost`
 
@@ -840,6 +848,16 @@ sequenceDiagram
 ```
 
 Premium status alone never settles a boost task.
+
+**Phase 6 delivered:** automatic mode calls `getUserChatBoosts` only after the handler confirms the bot is an administrator. `is_premium` is an eligibility filter only. A positive boost settles; an empty result keeps the attempt open; permission, missing-chat, rate-limit, network, server, and unknown errors never settle and never switch the task to manual. Manual mode never calls the API.
+
+### 13.8 Phase 6 settlement and review notes
+
+- All four task types use the same `SettlementService.settle_attempt` and `release_attempt` paths, the same attempt escrow, fee snapshot, referral rules, and idempotency keys.
+- `settle_attempt` now accepts an optional `submission_id`; manual approvals write it to `task_completions.submission_id`. No other financial rule changed.
+- A manual submission moves the attempt to `submitted` and keeps the reservation. Approval settles; rejection sets the attempt to `failed` and releases. A second review of the same submission returns the stored terminal status instead of posting again.
+- Web App nonce consumption is written to `task_attempts.verifier_payload.web_app` before settlement. A replayed nonce is rejected; a settled attempt returns the existing completion rather than crediting again.
+- Reaction events do not require a client callback. They are handled from the personal update, with duplicate/out-of-order safety supplied by settlement idempotency.
 
 ---
 

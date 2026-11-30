@@ -10,6 +10,7 @@ from pr_point.bot.callbacks import (
     NavCallback,
     ReportReasonCallback,
     ReportSkipCallback,
+    SubmissionReviewCallback,
     TaskActionCallback,
     ViewConfirmCallback,
 )
@@ -23,10 +24,15 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     start_router.message.register(start.handle_start, CommandStart())
 
     earn_router = Router(name="earn")
+    earn_router.message_reaction.register(earn.handle_message_reaction)
+    earn_router.message_reaction_count.register(earn.handle_message_reaction_count)
     earn_router.my_chat_member.register(earn.handle_my_chat_member)
     earn_router.callback_query.register(earn.handle_earn_page, EarnPageCallback.filter())
     earn_router.callback_query.register(earn.handle_task_action, TaskActionCallback.filter())
     earn_router.callback_query.register(earn.handle_view_confirm, ViewConfirmCallback.filter())
+    earn_router.callback_query.register(
+        earn.handle_submission_review, SubmissionReviewCallback.filter()
+    )
     earn_router.callback_query.register(earn.handle_country_select, CountrySelectCallback.filter())
     earn_router.callback_query.register(earn.handle_report_reason, ReportReasonCallback.filter())
     earn_router.callback_query.register(earn.handle_report_skip, ReportSkipCallback.filter())
@@ -34,6 +40,9 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     # handler from swallowing ordinary chat while no report is in progress.
     earn_router.message.register(
         earn.handle_report_comment, StateFilter(earn.EarnStates.waiting_report_comment)
+    )
+    earn_router.message.register(
+        earn.handle_screenshot, StateFilter(earn.EarnStates.waiting_screenshot)
     )
 
     menu_router = Router(name="menu")

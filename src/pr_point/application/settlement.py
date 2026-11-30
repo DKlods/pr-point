@@ -86,6 +86,7 @@ class SettlementService:
         *,
         user_id: int,
         verifier_result: dict[str, object],
+        submission_id: int | None = None,
     ) -> SettlementOutcome:
         attempt = await self._lock_attempt(attempt_id)
         if attempt is None:
@@ -217,6 +218,7 @@ class SettlementService:
             task_id=task.id,
             user_id=user.id,
             attempt_id=attempt.id,
+            submission_id=submission_id,
             verifier_type=task.task_type,
             verifier_result=verifier_result,
             gross_cost=gross,

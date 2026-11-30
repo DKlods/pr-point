@@ -143,3 +143,30 @@ def test_view_confirm_secret_has_a_minimum_length_and_stays_secret() -> None:
     assert settings.view_confirm_secret_value == secret
     assert settings.safe_summary()["view_confirm_secret_set"] is True
     assert secret not in repr(settings.safe_summary())
+
+
+def test_phase6_defaults_are_fail_closed() -> None:
+    settings = make_settings()
+    assert "message_reaction" in settings.allowed_updates_list
+    assert settings.reaction_updates_enabled
+    assert settings.web_app_enabled is False
+    assert settings.web_app_auth_max_age_seconds == 300
+    assert settings.web_app_nonce_ttl_seconds == 900
+    assert settings.rate_limit_screenshot_per_hour == 10
+    assert settings.manual_caption_max_length == 500
+
+
+def test_allowed_updates_reject_unknown_or_missing_core_types() -> None:
+    assert make_settings(
+        telegram_allowed_updates="message,callback_query,message_reaction"
+    ).reaction_updates_enabled
+    disabled = make_settings(telegram_allowed_updates="message,callback_query")
+    assert not disabled.reaction_updates_enabled
+    for value in (
+        "message,callback_query,not_a_real_update",
+        "message",
+        "callback_query",
+        "",
+    ):
+        with pytest.raises(ValidationError):
+            make_settings(telegram_allowed_updates=value)
