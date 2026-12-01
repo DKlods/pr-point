@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from pr_point.application.outbox import process_due_notifications
 from pr_point.application.settlement import expire_due_attempts
 from pr_point.bot.app import build_bot
+from pr_point.bot.screens import submission_review_keyboard_from_params
 from pr_point.core.config import ConfigurationError
 from pr_point.core.shutdown import install_stop_handlers
 from pr_point.infrastructure.db import Database
@@ -50,7 +51,12 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
 
         try:
             bot = build_bot(settings, settings.require_bot_token())
-            sender = BotNotificationSender(bot)
+            sender = BotNotificationSender(
+                bot,
+                markup_builder=lambda notification: submission_review_keyboard_from_params(
+                    notification.params or {}, notification.locale
+                ),
+            )
         except ConfigurationError:
             logger.warning("worker.notifications_disabled reason=bot_token_missing")
 

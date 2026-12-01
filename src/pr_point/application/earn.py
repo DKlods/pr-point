@@ -427,6 +427,7 @@ class EarnService:
         reaction_updates_enabled: bool = True,
         web_app_enabled: bool = False,
         web_app_bot_token_configured: bool = False,
+        web_app_attestation_configured: bool = False,
     ) -> None:
         if not (
             MIN_VIEW_CONFIRM_DELAY_SECONDS
@@ -442,6 +443,7 @@ class EarnService:
         self.reaction_updates_enabled = reaction_updates_enabled
         self.web_app_enabled = web_app_enabled
         self.web_app_bot_token_configured = web_app_bot_token_configured
+        self.web_app_attestation_configured = web_app_attestation_configured
 
     async def _get_user(self, user_id: int) -> User:
         user = await self.session.get(User, user_id)
@@ -560,7 +562,11 @@ class EarnService:
             )
         elif category == "web_app":
             conditions.append(func.coalesce(Task.web_app_url, Campaign.target_url).is_not(None))
-            if self.web_app_enabled and self.web_app_bot_token_configured:
+            if (
+                self.web_app_enabled
+                and self.web_app_bot_token_configured
+                and self.web_app_attestation_configured
+            ):
                 conditions.append(
                     Task.verifier_mode.in_([VerifierMode.MANUAL, VerifierMode.WEB_APP])
                 )
@@ -740,7 +746,10 @@ class EarnService:
             }
             if task.verifier_mode is VerifierMode.WEB_APP:
                 target_ready = (
-                    target_ready and self.web_app_enabled and self.web_app_bot_token_configured
+                    target_ready
+                    and self.web_app_enabled
+                    and self.web_app_bot_token_configured
+                    and self.web_app_attestation_configured
                 )
         elif category == "premium_boost":
             target_ready = (
@@ -969,6 +978,8 @@ class EarnService:
                     raise TaskNotAvailableError("web app confirmation is not enabled")
                 if not self.web_app_bot_token_configured:
                     raise TaskNotAvailableError("web app signature secret is not configured")
+                if not self.web_app_attestation_configured:
+                    raise TaskNotAvailableError("web app attestation is not configured")
             elif task.verifier_mode is not VerifierMode.MANUAL:
                 raise TaskNotAvailableError("web app mode is not supported")
             return None

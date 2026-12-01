@@ -11,6 +11,7 @@ screenshot is the only evidence this module stores.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
+from pr_point.application.outbox import enqueue_notification
 from pr_point.application.settlement import (
     ReleaseOutcome,
     SettlementOutcome,
@@ -33,6 +35,8 @@ from pr_point.domain.enums import (
 from pr_point.infrastructure.db.models.campaign import Campaign, Task
 from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt, TaskSubmission
+
+logger = logging.getLogger(__name__)
 
 MANUAL_TASK_TYPES = frozenset(
     {TaskType.REACTION, TaskType.BOT_ACTION, TaskType.WEB_APP, TaskType.PREMIUM_BOOST}
@@ -97,6 +101,13 @@ class ReviewOutcome:
     duplicate: bool = False
 
 
+def _performer_label(user: User) -> str:
+    if user.username:
+        return f"@{user.username}"
+    name = " ".join(part for part in (user.first_name, user.last_name) if part).strip()
+    return name or str(user.telegram_id)
+
+
 class SubmissionService:
     def __init__(self, session: AsyncSession, *, clock: Clock | None = None) -> None:
         self.session = session
@@ -130,7 +141,7 @@ class SubmissionService:
         ).one_or_none()
         if row is None:
             raise SubmissionError("task_not_found")
-        task, _campaign = row
+        task, campaign = row
         if task.task_type not in MANUAL_TASK_TYPES:
             raise SubmissionNotAllowedError("task_type_does_not_support_manual_evidence")
         if task.verifier_mode is not VerifierMode.MANUAL:
@@ -207,6 +218,38 @@ class SubmissionService:
         attempt.status = AttemptStatus.SUBMITTED
         attempt.submitted_at = current
         await self.session.flush()
+
+        # The durable notification is inserted in the same transaction as the
+        # submission. Delivery is retried by the existing outbox worker.
+        owner = await self.session.get(User, campaign.owner_id)
+        performer = await self.session.get(User, user_id)
+        if owner is not None and performer is not None:
+            await enqueue_notification(
+                self.session,
+                event_type="submission.pending_review",
+                template_key="review.submission.new",
+                idempotency_key=f"submission_review:{submission.id}",
+                locale=owner.locale,
+                recipient_user_id=owner.id,
+                telegram_chat_id=owner.telegram_id,
+                params={
+                    "notification_kind": "submission_review",
+                    "submission_id": submission.id,
+                    "task_id": submission.task_id,
+                    "performer": _performer_label(performer),
+                    "media_type": submission.media_type,
+                    "file_id": submission.telegram_file_id,
+                    "reviewer_telegram_id": owner.telegram_id,
+                },
+            )
+        else:
+            logger.warning(
+                "submission.review_notification_skipped submission_id=%s "
+                "owner_missing=%s performer_missing=%s",
+                submission.id,
+                owner is None,
+                performer is None,
+            )
         return SubmissionOutcome(
             status=SubmissionStatus.PENDING_REVIEW.value,
             submission_id=submission.id,

@@ -150,10 +150,29 @@ def test_phase6_defaults_are_fail_closed() -> None:
     assert "message_reaction" in settings.allowed_updates_list
     assert settings.reaction_updates_enabled
     assert settings.web_app_enabled is False
+    assert settings.web_app_attestation_secret is None
+    assert settings.web_app_attestation_configured is False
     assert settings.web_app_auth_max_age_seconds == 300
     assert settings.web_app_nonce_ttl_seconds == 900
+    assert settings.web_app_attestation_ttl_seconds == 300
     assert settings.rate_limit_screenshot_per_hour == 10
     assert settings.manual_caption_max_length == 500
+
+
+def test_web_app_enabled_requires_attestation_secret() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(web_app_enabled=True)
+    with pytest.raises(ValidationError):
+        make_settings(web_app_attestation_secret="too-short")
+    secret = "x" * 32
+    settings = make_settings(
+        web_app_enabled=True,
+        web_app_attestation_secret=secret,
+    )
+    assert settings.web_app_attestation_configured is True
+    assert settings.web_app_attestation_secret_value == secret
+    assert settings.safe_summary()["web_app_attestation_secret_set"] is True
+    assert secret not in repr(settings.safe_summary())
 
 
 def test_allowed_updates_reject_unknown_or_missing_core_types() -> None:

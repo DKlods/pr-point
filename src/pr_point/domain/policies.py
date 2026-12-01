@@ -26,6 +26,12 @@ WEB_APP_AUTH_MAX_AGE_SECONDS = 300
 WEB_APP_AUTH_MAX_FUTURE_SKEW_SECONDS = 60
 WEB_APP_NONCE_TTL_SECONDS = 900
 
+# A trusted server-to-server completion attestation is short lived and signed
+# with the integration secret. The Mini App client never produces or signs it.
+WEB_APP_ATTESTATION_TTL_SECONDS = 300
+WEB_APP_ATTESTATION_MAX_FUTURE_SKEW_SECONDS = 60
+MAX_WEB_APP_ATTESTATION_LENGTH = 4096
+
 # Bounds for advertiser-selected reaction sets and manual evidence captions.
 MAX_ALLOWED_REACTIONS = 8
 MAX_MANUAL_CAPTION_LENGTH = 500

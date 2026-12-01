@@ -70,19 +70,16 @@ from pr_point.bot.screens import (
     render_report_reasons,
     render_report_submitted,
     render_submission_decision,
-    render_submission_review,
     render_task_card,
     report_comment_keyboard,
     report_reasons_keyboard,
     screenshot_prompt_keyboard,
     submission_reject_keyboard,
-    submission_review_keyboard,
     task_keyboard,
 )
 from pr_point.core.config import Settings
 from pr_point.core.i18n import translate
 from pr_point.domain.enums import AttemptStatus
-from pr_point.infrastructure.db.models.campaign import Campaign, Task
 from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.rate_limit import DisabledRateLimiter, RateLimitResult
@@ -265,6 +262,7 @@ def _earn_service(session: AsyncSession, settings: Settings | None = None) -> Ea
         reaction_updates_enabled=config.reaction_updates_enabled,
         web_app_enabled=config.web_app_enabled,
         web_app_bot_token_configured=config.bot_token_value is not None,
+        web_app_attestation_configured=config.web_app_attestation_configured,
     )
 
 
@@ -1468,7 +1466,10 @@ async def handle_message_reaction(
     """
     if session_factory is None:
         return
-    parsed = ReactionEvent.from_aiogram(event)
+    parsed = ReactionEvent.from_aiogram(
+        event,
+        update_id=getattr(event_update, "update_id", None),
+    )
     try:
         async with UnitOfWork(session_factory) as uow:
             result = await ReactionService(uow.session).handle(parsed)
@@ -1503,45 +1504,6 @@ async def handle_message_reaction_count(
     )
 
 
-async def _notify_owner_of_submission(
-    session_factory: async_sessionmaker[AsyncSession],
-    bot,
-    *,
-    task_id: int,
-    submission_id: int,
-    performer,
-) -> None:
-    if bot is None:
-        return
-    async with session_factory() as session:
-        stored_task = await session.get(Task, task_id)
-        if stored_task is None:
-            return
-        campaign = await session.get(Campaign, stored_task.campaign_id)
-        if campaign is None:
-            return
-        owner = await session.get(User, campaign.owner_id)
-        if owner is None:
-            return
-        owner_locale = owner.locale
-        owner_telegram_id = owner.telegram_id
-    with contextlib.suppress(Exception):
-        await bot.send_message(
-            owner_telegram_id,
-            render_submission_review(
-                owner_locale,
-                submission_id=submission_id,
-                task_id=task_id,
-                performer=performer,
-            ),
-            reply_markup=submission_review_keyboard(
-                submission_id,
-                owner_telegram_id,
-                owner_locale,
-            ),
-        )
-
-
 async def handle_screenshot(
     message: Message,
     state: FSMContext,
@@ -1550,7 +1512,6 @@ async def handle_screenshot(
     locale: str = "ru",
     rate_limiter=None,
     settings: Settings | None = None,
-    bot=None,
 ) -> None:
     """Store one screenshot as manual evidence and keep the reservation held."""
     if user is None or session_factory is None:
@@ -1629,14 +1590,6 @@ async def handle_screenshot(
     else:
         text = translate("earn.screenshot.pending", locale=locale)
     await message.answer(text, reply_markup=build_main_menu(locale))
-    if outcome.submission_id is not None and not outcome.duplicate:
-        await _notify_owner_of_submission(
-            session_factory,
-            bot,
-            task_id=int(task_id),
-            submission_id=outcome.submission_id,
-            performer=user.telegram_id,
-        )
 
 
 async def handle_submission_review(

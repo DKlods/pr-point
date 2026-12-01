@@ -756,6 +756,24 @@ def submission_review_keyboard(
     )
 
 
+def submission_review_keyboard_from_params(
+    params: dict[str, object],
+    locale: str,
+) -> InlineKeyboardMarkup | None:
+    """Rebuild review controls for an outbox-delivered submission notice."""
+    submission_id = params.get("submission_id")
+    reviewer_telegram_id = params.get("reviewer_telegram_id")
+    if isinstance(submission_id, bool) or not isinstance(submission_id, int) or submission_id <= 0:
+        return None
+    if (
+        isinstance(reviewer_telegram_id, bool)
+        or not isinstance(reviewer_telegram_id, int)
+        or reviewer_telegram_id <= 0
+    ):
+        return None
+    return submission_review_keyboard(submission_id, reviewer_telegram_id, locale)
+
+
 def submission_reject_keyboard(
     submission_id: int,
     reviewer_telegram_id: int,

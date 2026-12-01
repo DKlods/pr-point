@@ -3,7 +3,7 @@
 **Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (30 November 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, and fail-closed Premium Boost checks. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
+**Implementation state (1 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, and fail-closed Premium Boost checks. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
 
 ---
 
@@ -403,7 +403,9 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - The bot also confirms it is an administrator in the target chat before Start creates an automatic reaction attempt.
 - Only personal updates with a real `user` are accepted. Anonymous `actor_chat` and aggregate `message_reaction_count` updates never settle.
 - The event must carry a non-empty `new_reaction` that matches the configured set. Removal, mismatch, unknown, duplicate, and out-of-order events never produce a second reward.
-- Target chat/message, attempt ownership, active status, and expiry are validated before settlement.
+- The event's Telegram `date` must be at or after the persisted `TaskAttempt.started_at` second. Telegram reports whole seconds, so the same-second window is accepted explicitly; a naive, missing, or non-datetime timestamp fails closed. `Update.update_id` must be a positive integer.
+- The active attempt row is locked with `SELECT ... FOR UPDATE`. A bounded watermark (`last_update_id`, `last_event_at`, `last_outcome`) is stored in `verifier_payload` for matched, removed, and mismatched events before returning. A lower or equal `update_id` cannot settle, even after a newer removal.
+- Target chat/message, attempt ownership, active status, and expiry are validated before settlement. Settlement still runs only through `SettlementService`.
 
 ### 15.2 Manual submission authorization
 
@@ -414,6 +416,7 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Review callbacks are valid for up to 24 hours (the maximum attempt TTL), not the 15-minute navigation window, so an owner can act after seeing the notification. Authorization and attempt-expiry checks remain authoritative; a stale button cannot bypass them.
 - Rejection requires one of the fixed reason codes. Notes and captions are length-bounded.
 - Approval passes the `submission_id` into settlement so the completion is traceable to the reviewed evidence.
+- The submission transaction inserts a durable `notification_outbox` row with localized submission/task/performer context, the approve/reject keyboard, and the photo/document reference. The existing outbox worker delivers it with retry/dead-letter handling. The file reference is never written to captions, messages, or logs. On media failure, the submission id and error type are logged and the same prompt is delivered as text; a text failure remains retryable in the outbox rather than being silently dropped.
 
 ### 15.3 Web App `initData` and nonce
 
@@ -422,10 +425,10 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - `auth_date` is checked against the PostgreSQL clock: 300 seconds maximum age and 60 seconds future skew by default.
 - The Telegram user must match the attempt owner. The attempt must belong to a `WEB_APP` task in `WEB_APP` mode.
 - The nonce is random, bound to one attempt, compared in constant time, single-use, and expires after 15 minutes. Consumption is persisted before settlement.
-- A settled attempt returns the existing completion instead of crediting again.
-- `initData` is treated as identity/integrity only; the verifier result explicitly records that no business action was attested.
-- `WEB_APP_ENABLED` defaults to `false` because no production integrator endpoint exists. Automatic Web App tasks are hidden and rejected by preflight.
-- Raw `initData`, the bot token, and nonces are never logged.
+- A settled attempt returns the existing completion instead of crediting again, but only after a valid attestation for that attempt.
+- `initData` is treated as identity/integrity only. Every successful response additionally requires an HMAC-SHA256 attestation signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, `completed` result, issue/expiry window, and unique event id. It is verified against the PostgreSQL clock before nonce consumption, status branches, or settlement. The verifier result records `business_action_attested=true` only after that check.
+- `WEB_APP_ENABLED` defaults to `false` because no production integrator endpoint exists. Automatic Web App tasks are hidden and rejected by preflight unless enabled, the bot token is configured, and the attestation secret is configured.
+- Raw `initData`, the bot token, nonces, and the attestation secret are never logged. `safe_summary()` reports only whether the secret is set.
 
 ### 15.4 Premium Boost
 
@@ -448,3 +451,11 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Full test suite: **256 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (74.23 s final run).
 - Concurrency subset: 23 passed, repeated four times.
 - Live Telegram and Mini App security tests were **not executed**; no bot token, controlled chats, or Mini App endpoint were available. No CI pass is claimed.
+
+### 15.7 Phase 6 correction pass (1 December 2026)
+
+- `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
+- Full suite: **269 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (84.49 s).
+- The two Phase 6 concurrency tests passed on real PostgreSQL three consecutive times.
+- New security regressions cover stale/same-second reaction timestamps, missing or invalid order data, durable removal/mismatch watermarks across sessions, durable outbox review-media delivery and text fallback, and attestation binding/tampering/expiry/missing-secret failures before nonce consumption.
+- Live Telegram media forwarding, reaction delivery, and server attestation remain **not executed**; no bot token, controlled chat, or integrator endpoint was available. No CI pass is claimed.

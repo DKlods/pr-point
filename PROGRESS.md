@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 6 complete — awaiting owner review
-**Last updated:** 29 November 2026
+**Current phase:** Phase 6 complete — correction pass applied
+**Last updated:** 1 December 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 has not started.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 has not started.
 
 ---
 
@@ -19,7 +19,7 @@
 | **Phase 3** | Users, `/start`, language, navigation, referral binding, ReplyKeyboard action registry, basic account | **Complete — review pending** |
 | **Phase 4** | Channel/group subscription Earn workflows, `getChatMember`, attempts/escrow, settlement/release, permission-loss pause, hide/report, rate limits | **Complete — review pending** |
 | **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
-| **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — review pending** |
+| **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — correction pass applied** |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | Not started |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Not started |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | Not started |
@@ -611,6 +611,47 @@ The local Windows application-control policy blocks the unsigned SQLAlchemy C-ex
 - `needs_resubmission`, automatic escalation/expiry of submissions, and the full moderator queue are not implemented.
 - The multi-day retention hold is still not implemented.
 - No Phase 7 work was started: no campaign wizard, My Campaigns, funding UI, or advertiser dashboard.
+
+### 3.10 Phase 6 correction pass (1 December 2026)
+
+**Starting HEAD:** `49da3c513663c4b9db74b19d4dd518ffd979ab5e` (`feat: implement phase 6 task verifiers`). One additive commit follows; no history was rewritten and no force-push was used.
+
+**Review gaps closed**
+
+- **Reaction freshness and ordering.** `ReactionEvent` now carries `Update.update_id` and a validated event `date`. An event is credited only when its Telegram second is at or after the persisted `TaskAttempt.started_at` second; the explicit same-second policy handles Telegram's whole-second precision without trusting a client clock. Missing, naive, non-datetime, or non-positive order data fails closed. The service row-locks the active attempt (`SELECT ... FOR UPDATE`, `populate_existing`) and stores a bounded durable watermark in `task_attempts.verifier_payload["reaction"]` (`last_update_id`, `last_event_at`, `last_outcome`). Removals and mismatches advance that watermark before returning, so a replay of an older matching event cannot settle. Settlement still goes only through `SettlementService`; anonymous `actor_chat` and aggregate `message_reaction_count` updates remain excluded.
+- **Reviewer evidence delivery.** `SubmissionService.submit_manual_evidence()` now inserts a durable `notification_outbox` row in the same transaction as the submission, addressed to the campaign owner with localized submission/task/performer context, the approve/reject keyboard, and the Telegram photo/document reference. The existing outbox worker delivers it through `BotNotificationSender`, so retries and dead-lettering reuse the established notification architecture. The sender calls `send_photo`/`send_document`; the file reference is never printed in captions, messages, or logs. A media failure is logged by submission id and error type, then falls back to the same review prompt as text so the notice is not lost. Owner/admin/moderator authorization, mandatory rejection reasons, and exactly-once settlement/release are unchanged.
+- **Web App action attestation.** `WebAppService.confirm()` no longer settles from `initData` plus a nonce. Every successful response requires an HMAC-SHA256 attestation signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, result, issue/expiry window, and unique event id. The token is validated against the PostgreSQL clock before any nonce consumption, status branch, or settlement. `business_action_attested` is now recorded only when that attestation verifies. `WEB_APP_ENABLED` remains `false`; automatic Web App tasks are listed/startable only when enabled, the bot token is configured, and the attestation secret is configured. Manual Web App tasks keep working.
+- **Configuration and docs.** Added `WEB_APP_ATTESTATION_SECRET` and `WEB_APP_ATTESTATION_TTL_SECONDS` with a 32-character minimum and a startup failure when `WEB_APP_ENABLED=true` without a secret. Updated `.env.example`, ADR-075/076/078/080, security, Telegram-limitations, test-plan, and progress records.
+
+**Verification (executed 1 December 2026, Python 3.14.10, PostgreSQL 18.7, Redis 8.10.3)**
+
+| Check | Result |
+|---|---|
+| `uv lock --check` | passed |
+| `uv sync --frozen --all-extras` | passed |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed |
+| `pybabel compile` (ru, en) | passed |
+| `alembic upgrade head` | passed |
+| `alembic check` | no new upgrade operations |
+| Full `pytest -q` | **269 passed** (84.49 s) |
+| Phase 6 + notifications + config targeted suite | 58 passed |
+| Concurrency subset on real PostgreSQL, repeated 3 times | 2 passed each run |
+| Live Telegram reaction/boost/Web App interaction | **not executed — no bot token, controlled public test chat, or Mini App endpoint** |
+| GitHub Actions CI | **not executed locally; no CI pass is claimed** |
+
+**New regression coverage**
+
+- Real PostgreSQL: pre-start reaction rejected; same-second reaction accepted by explicit policy; missing/naive timestamp and missing/non-positive `update_id` fail closed with the attempt untouched; removal and mismatch persist the ordering watermark and block a late older matching event; the watermark survives a new session.
+- Real PostgreSQL: submission writes a durable outbox row in the same transaction; both photo and document evidence are delivered as media with owner chat id, submission/task/performer context, and two review buttons; the row becomes `sent`; media failure falls back to text without leaking the file reference. Sender unit tests cover media, fallback, and the required review markup.
+- Real PostgreSQL: missing, tampered, wrong-attempt, wrong-task, wrong-user, wrong-nonce, wrong-result, expired, future-dated, and over-long-TTL attestations are rejected before nonce consumption; the untouched attempt still settles once with a correctly bound attestation; a missing attestation secret fails closed.
+- Config: `WEB_APP_ENABLED=true` without a 32+ character attestation secret is rejected; the secret is redacted from `safe_summary()`.
+
+**Limitations**
+
+- No live Telegram capability test was possible; reaction delivery, media forwarding, `getUserChatBoosts`, and Mini App attestation remain implemented and covered by mocked-Telegram tests against real PostgreSQL/Redis, but not observed against a live bot.
+- No production Mini App or server-to-server attestation endpoint is deployed. `WEB_APP_ENABLED=false` remains the safe default.
+- No Phase 7 work was started.
 
 ---
 

@@ -24,6 +24,7 @@ from pr_point.application.earn import (
     TaskNotAvailableError,
     UserNotEligibleError,
 )
+from pr_point.application.outbox import process_due_notifications
 from pr_point.application.premium_boost import (
     BoostVerificationStatus,
     BoostVerifier,
@@ -40,8 +41,10 @@ from pr_point.application.submissions import (
 )
 from pr_point.application.web_app import (
     InitDataError,
+    WebAppAttestationError,
     WebAppNonceError,
     WebAppService,
+    create_web_app_attestation,
     encode_web_app_nonce,
     validate_init_data,
 )
@@ -51,14 +54,17 @@ from pr_point.bot.callbacks import (
     task_action_callback,
 )
 from pr_point.bot.handlers.earn import (
+    handle_message_reaction,
     handle_screenshot,
     handle_submission_review,
     handle_task_action,
 )
+from pr_point.bot.screens import submission_review_keyboard_from_params
 from pr_point.core.config import Settings
 from pr_point.domain.enums import (
     AttemptStatus,
     CampaignStatus,
+    OutboxStatus,
     SubmissionStatus,
     TaskType,
     VerifierMode,
@@ -67,12 +73,14 @@ from pr_point.domain.enums import (
 )
 from pr_point.infrastructure.db.models.campaign import Campaign
 from pr_point.infrastructure.db.models.identity import User
+from pr_point.infrastructure.db.models.platform_tables import NotificationOutbox
 from pr_point.infrastructure.db.models.task_execution import (
     TaskAttempt,
     TaskCompletion,
     TaskSubmission,
 )
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+from pr_point.infrastructure.notifications import BotNotificationSender
 from pr_point.infrastructure.rate_limit import DisabledRateLimiter
 from pr_point.infrastructure.telegram import (
     ChatBoostState,
@@ -82,6 +90,7 @@ from pr_point.infrastructure.telegram import (
 )
 
 WEB_APP_TOKEN = "123456:test-web-app-token"
+ATTESTATION_SECRET = "test-only-attestation-secret-with-32-chars"
 WORK_CHAT = -1001234567890
 
 
@@ -186,6 +195,54 @@ class FakeUploadMessage(FakeMessage):
         self.photo = [SimpleNamespace(file_id="photo-id", file_unique_id="photo-unique")]
         self.document = None
         self.caption = "evidence"
+
+
+class FakeReviewBot:
+    """Record reviewer notifications; media calls fail when configured to."""
+
+    def __init__(self, *, fail_media: bool = False, fail_text: bool = False) -> None:
+        self.fail_media = fail_media
+        self.fail_text = fail_text
+        self.photos: list[dict[str, object]] = []
+        self.documents: list[dict[str, object]] = []
+        self.messages: list[tuple[int, str]] = []
+
+    async def send_photo(
+        self, chat_id: int, photo: str, caption: str, reply_markup=None, **_
+    ) -> None:
+        if self.fail_media:
+            raise RuntimeError("photo rejected")
+        self.photos.append(
+            {"chat_id": chat_id, "photo": photo, "caption": caption, "reply_markup": reply_markup}
+        )
+
+    async def send_document(
+        self, chat_id: int, document: str, caption: str, reply_markup=None, **_
+    ) -> None:
+        if self.fail_media:
+            raise RuntimeError("document rejected")
+        self.documents.append(
+            {
+                "chat_id": chat_id,
+                "document": document,
+                "caption": caption,
+                "reply_markup": reply_markup,
+            }
+        )
+
+    async def send_message(self, chat_id: int, text: str, reply_markup=None, **_) -> None:
+        if self.fail_text:
+            raise RuntimeError("text rejected")
+        self.messages.append((chat_id, text))
+
+
+def review_sender(bot: FakeReviewBot) -> BotNotificationSender:
+    return BotNotificationSender(
+        bot,
+        markup_builder=lambda notification: submission_review_keyboard_from_params(
+            notification.params or {}, notification.locale
+        ),
+    )
 
 
 class FakeState:
@@ -309,6 +366,8 @@ async def test_reaction_ignores_removal_anonymous_and_settles_once(
         actor_chat_id=None,
         old_reactions=(),
         new_reactions=("👍",),
+        occurred_at=t0,
+        update_id=102,
     )
 
     # A removed reaction is never accepted, even when an attempt is active.
@@ -321,9 +380,16 @@ async def test_reaction_ignores_removal_anonymous_and_settles_once(
                 actor_chat_id=None,
                 old_reactions=("👍",),
                 new_reactions=(),
+                occurred_at=t0,
+                update_id=100,
             )
         )
     assert removed.status == "ignored_removed"
+    async with session_factory() as session:
+        attempt_after_removal = await session.get(TaskAttempt, attempt_id)
+    assert attempt_after_removal is not None
+    assert attempt_after_removal.verifier_payload["reaction"]["last_update_id"] == 100
+    assert attempt_after_removal.verifier_payload["reaction"]["last_outcome"] == "removed"
 
     # Anonymous and aggregate actors are ignored.
     async with UnitOfWork(session_factory) as uow:
@@ -334,12 +400,15 @@ async def test_reaction_ignores_removal_anonymous_and_settles_once(
                 user_id=None,
                 actor_chat_id=-100999,
                 new_reactions=("👍",),
+                occurred_at=t0,
+                update_id=101,
             )
         )
     assert anonymous.status == "ignored_anonymous"
     assert await _count(session_factory, TaskCompletion) == 0
 
-    # A non-matching reaction does not complete the task.
+    # A non-matching reaction does not complete the task, but still advances the
+    # durable ordering watermark.
     async with UnitOfWork(session_factory) as uow:
         mismatch = await ReactionService(uow.session, clock=FixedClock(t0)).handle(
             ReactionEvent(
@@ -348,9 +417,16 @@ async def test_reaction_ignores_removal_anonymous_and_settles_once(
                 user_id=worker_telegram_id,
                 actor_chat_id=None,
                 new_reactions=("🔥",),
+                occurred_at=t0,
+                update_id=101,
             )
         )
     assert mismatch.status == "ignored_reaction_mismatch"
+    async with session_factory() as session:
+        attempt_after_mismatch = await session.get(TaskAttempt, attempt_id)
+    assert attempt_after_mismatch is not None
+    assert attempt_after_mismatch.verifier_payload["reaction"]["last_update_id"] == 101
+    assert attempt_after_mismatch.verifier_payload["reaction"]["last_outcome"] == "mismatch"
 
     async with UnitOfWork(session_factory) as uow:
         result = await ReactionService(uow.session, clock=FixedClock(t0)).handle(event)
@@ -362,6 +438,8 @@ async def test_reaction_ignores_removal_anonymous_and_settles_once(
         completion = (await session.execute(select(TaskCompletion))).scalar_one()
         submission_count = await _count(session_factory, TaskSubmission)
     assert attempt is not None and attempt.status is AttemptStatus.SETTLED
+    assert attempt.verifier_payload["reaction"]["last_update_id"] == 102
+    assert attempt.verifier_payload["reaction"]["last_outcome"] == "matched"
     assert completion.attempt_id == attempt_id
     assert completion.submission_id is None
     assert submission_count == 0
@@ -433,9 +511,283 @@ async def test_reaction_matches_url_derived_message_id(clean_db, session_factory
                 user_id=worker_telegram_id,
                 actor_chat_id=None,
                 new_reactions=("🔥",),
+                occurred_at=t0,
+                update_id=7,
             )
         )
     assert result.settled_attempt_ids == (started.attempt_id,)
+
+
+async def test_reaction_requires_fresh_events_and_second_precision(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30311)
+        worker = await make_user(session, 30312)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.REACTION,
+            verifier_config={"allowed_reactions": ["👍"]},
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session, reaction_updates_enabled=True, clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_id)
+
+    # An event from the second before Start is rejected even with a high id.
+    async with UnitOfWork(session_factory) as uow:
+        stale = await ReactionService(uow.session, clock=FixedClock(t0)).handle(
+            ReactionEvent(
+                chat_id=WORK_CHAT,
+                message_id=123,
+                user_id=worker_telegram_id,
+                actor_chat_id=None,
+                new_reactions=("👍",),
+                occurred_at=t0 - timedelta(seconds=1),
+                update_id=800,
+            )
+        )
+    assert stale.status == "ignored_stale_event"
+    assert not stale.settled
+    assert await _count(session_factory, TaskCompletion) == 0
+
+    # Telegram reports whole seconds while started_at has microseconds. A
+    # reaction in the same wall-clock second is accepted by explicit policy.
+    async with UnitOfWork(session_factory) as uow:
+        accepted = await ReactionService(uow.session, clock=FixedClock(t0)).handle(
+            ReactionEvent(
+                chat_id=WORK_CHAT,
+                message_id=123,
+                user_id=worker_telegram_id,
+                actor_chat_id=None,
+                new_reactions=("👍",),
+                occurred_at=t0.replace(microsecond=0),
+                update_id=801,
+            )
+        )
+    assert accepted.settled_attempt_ids == (started.attempt_id,)
+    assert await _count(session_factory, TaskCompletion) == 1
+
+
+async def test_reaction_fails_closed_on_missing_or_invalid_order_data(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30321)
+        worker = await make_user(session, 30322)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.REACTION,
+            verifier_config={"allowed_reactions": ["👍"]},
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session, reaction_updates_enabled=True, clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_id)
+
+    async def handle(**overrides: object):
+        values = {
+            "chat_id": WORK_CHAT,
+            "message_id": 123,
+            "user_id": worker_telegram_id,
+            "actor_chat_id": None,
+            "new_reactions": ("👍",),
+            "occurred_at": t0,
+            "update_id": 1,
+        }
+        values.update(overrides)
+        async with UnitOfWork(session_factory) as uow:
+            return await ReactionService(uow.session, clock=FixedClock(t0)).handle(
+                ReactionEvent(**values)
+            )
+
+    for overrides in (
+        {"update_id": None},
+        {"occurred_at": None},
+        {"occurred_at": t0.replace(tzinfo=None)},
+        {"update_id": 0},
+    ):
+        result = await handle(**overrides)
+        assert result.status == "ignored_unverifiable_event"
+        assert not result.settled
+
+    assert await _count(session_factory, TaskCompletion) == 0
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+    assert attempt is not None
+    assert attempt.status is AttemptStatus.STARTED
+    assert "reaction" not in (attempt.verifier_payload or {})
+
+
+async def test_reaction_removal_watermark_blocks_late_matching_event(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30331)
+        worker = await make_user(session, 30332)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.REACTION,
+            verifier_config={"allowed_reactions": ["👍"]},
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session, reaction_updates_enabled=True, clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_id)
+
+    async def handle(*, new_reactions: tuple[str, ...], update_id: int):
+        async with UnitOfWork(session_factory) as uow:
+            return await ReactionService(uow.session, clock=FixedClock(t0)).handle(
+                ReactionEvent(
+                    chat_id=WORK_CHAT,
+                    message_id=123,
+                    user_id=worker_telegram_id,
+                    actor_chat_id=None,
+                    new_reactions=new_reactions,
+                    occurred_at=t0,
+                    update_id=update_id,
+                )
+            )
+
+    removed = await handle(new_reactions=(), update_id=20)
+    assert removed.status == "ignored_removed"
+
+    # A matching event that occurred before the removal cannot revive the
+    # attempt: the durable watermark is already 20.
+    late = await handle(new_reactions=("👍",), update_id=19)
+    assert late.status == "ignored_out_of_order"
+    assert not late.settled
+    assert await _count(session_factory, TaskCompletion) == 0
+
+    # A genuinely newer matching event settles normally.
+    newer = await handle(new_reactions=("👍",), update_id=21)
+    assert newer.settled_attempt_ids == (started.attempt_id,)
+
+
+async def test_reaction_order_watermark_is_durable_across_sessions(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30341)
+        worker = await make_user(session, 30342)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.REACTION,
+            verifier_config={"allowed_reactions": ["👍"]},
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    async with UnitOfWork(session_factory) as uow:
+        await EarnService(
+            uow.session, reaction_updates_enabled=True, clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_id)
+
+    async with UnitOfWork(session_factory) as uow:
+        await ReactionService(uow.session, clock=FixedClock(t0)).handle(
+            ReactionEvent(
+                chat_id=WORK_CHAT,
+                message_id=123,
+                user_id=worker_telegram_id,
+                actor_chat_id=None,
+                new_reactions=("🔥",),
+                occurred_at=t0,
+                update_id=500,
+            )
+        )
+
+    # A fresh session reads the persisted watermark and rejects the older event.
+    async with UnitOfWork(session_factory) as uow:
+        result = await ReactionService(
+            uow.session, clock=FixedClock(t0 + timedelta(seconds=1))
+        ).handle(
+            ReactionEvent(
+                chat_id=WORK_CHAT,
+                message_id=123,
+                user_id=worker_telegram_id,
+                actor_chat_id=None,
+                new_reactions=("👍",),
+                occurred_at=t0 + timedelta(seconds=1),
+                update_id=499,
+            )
+        )
+    assert result.status == "ignored_out_of_order"
+    assert await _count(session_factory, TaskCompletion) == 0
+
+
+async def test_reaction_handler_propagates_update_id(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30351)
+        worker = await make_user(session, 30352)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.REACTION,
+            verifier_config={"allowed_reactions": ["👍"]},
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session, reaction_updates_enabled=True, clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_id)
+
+    reaction = SimpleNamespace(
+        chat=SimpleNamespace(id=WORK_CHAT),
+        message_id=123,
+        user=SimpleNamespace(id=worker_telegram_id),
+        actor_chat=None,
+        old_reaction=[],
+        new_reaction=[SimpleNamespace(emoji="👍")],
+        date=t0,
+    )
+    await handle_message_reaction(
+        reaction,
+        session_factory=session_factory,
+        event_update=SimpleNamespace(update_id=42),
+    )
+    assert await _count(session_factory, TaskCompletion) == 1
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+    assert attempt is not None
+    assert attempt.verifier_payload["reaction"]["last_update_id"] == 42
+
+    # The same update replayed with a lower envelope id cannot credit again.
+    await handle_message_reaction(
+        reaction,
+        session_factory=session_factory,
+        event_update=SimpleNamespace(update_id=41),
+    )
+    assert await _count(session_factory, TaskCompletion) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +1165,145 @@ async def test_screenshot_and_owner_review_handler_flow(clean_db, session_factor
     assert await _count(session_factory, TaskAttempt) == 1
 
 
+async def test_manual_evidence_photo_and_document_are_delivered_to_reviewer(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30521)
+        worker = await make_user(session, 30522)
+        _, photo_task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.BOT_ACTION,
+            gross=100,
+            fee_bps=1000,
+            max_completions=1,
+        )
+        _, document_task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.BOT_ACTION,
+            gross=100,
+            fee_bps=1000,
+            max_completions=1,
+        )
+        photo_task_id = photo_task.id
+        document_task_id = document_task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        owner_telegram_id = owner.telegram_id
+        await session.commit()
+
+    settings = Settings(_env_file=None)
+    async with UnitOfWork(session_factory) as uow:
+        await EarnService(uow.session).create_attempt(worker_id, photo_task_id)
+
+    state = FakeState({"task_id": photo_task_id, "category": "bot_action", "page": 1})
+    bot = FakeReviewBot()
+    upload = FakeUploadMessage(worker_telegram_id)
+    await handle_screenshot(
+        upload,
+        state,
+        user=worker,
+        session_factory=session_factory,
+        locale="en",
+        rate_limiter=DisabledRateLimiter(),
+        settings=settings,
+    )
+    # The handler only enqueues the durable outbox row; delivery is the worker's
+    # existing responsibility.
+    assert not bot.photos
+    assert not bot.messages
+    async with session_factory() as session:
+        queued = (await session.execute(select(NotificationOutbox))).scalars().all()
+    assert len(queued) == 1
+    assert queued[0].status is OutboxStatus.PENDING
+    assert await process_due_notifications(session_factory, review_sender(bot)) == 1
+    assert len(bot.photos) == 1
+    photo = bot.photos[0]
+    assert photo["chat_id"] == owner_telegram_id
+    assert photo["photo"] == "photo-id"
+    assert f"#{photo_task_id}" in str(photo["caption"])
+    assert str(worker_telegram_id) in str(photo["caption"])
+    assert photo["reply_markup"] is not None
+    assert len(photo["reply_markup"].inline_keyboard[0]) == 2
+    assert not bot.messages
+
+    # A document submission is forwarded as a document, not as text.
+    async with UnitOfWork(session_factory) as uow:
+        await EarnService(uow.session).create_attempt(worker_id, document_task_id)
+    state = FakeState({"task_id": document_task_id, "category": "bot_action", "page": 1})
+    document_upload = FakeUploadMessage(worker_telegram_id)
+    document_upload.photo = None
+    document_upload.document = SimpleNamespace(file_id="doc-id", file_unique_id="doc-unique")
+    document_upload.caption = "document evidence"
+    await handle_screenshot(
+        document_upload,
+        state,
+        user=worker,
+        session_factory=session_factory,
+        locale="en",
+        rate_limiter=DisabledRateLimiter(),
+        settings=settings,
+    )
+    assert not bot.documents
+    assert await process_due_notifications(session_factory, review_sender(bot)) == 1
+    assert len(bot.documents) == 1
+    document = bot.documents[0]
+    assert document["chat_id"] == owner_telegram_id
+    assert document["document"] == "doc-id"
+    assert f"#{document_task_id}" in str(document["caption"])
+    assert document["reply_markup"] is not None
+
+
+async def test_manual_evidence_delivery_failure_falls_back_to_review_text(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30531)
+        worker = await make_user(session, 30532)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.BOT_ACTION,
+            gross=100,
+            fee_bps=1000,
+            max_completions=1,
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        owner_telegram_id = owner.telegram_id
+        await session.commit()
+
+    async with UnitOfWork(session_factory) as uow:
+        await EarnService(uow.session).create_attempt(worker_id, task_id)
+    state = FakeState({"task_id": task_id, "category": "bot_action", "page": 1})
+    bot = FakeReviewBot(fail_media=True)
+    upload = FakeUploadMessage(worker_telegram_id)
+    await handle_screenshot(
+        upload,
+        state,
+        user=worker,
+        session_factory=session_factory,
+        locale="en",
+        rate_limiter=DisabledRateLimiter(),
+        settings=Settings(_env_file=None),
+    )
+    assert not bot.photos
+    assert not bot.messages
+    assert await process_due_notifications(session_factory, review_sender(bot)) == 1
+    assert not bot.photos
+    assert len(bot.messages) == 1
+    chat_id, text = bot.messages[0]
+    assert chat_id == owner_telegram_id
+    assert f"#{task_id}" in text
+    assert "photo-id" not in text
+    async with session_factory() as session:
+        sent = (await session.execute(select(NotificationOutbox))).scalar_one()
+    assert sent.status is OutboxStatus.SENT
+
+
 async def test_manual_rejection_releases_once_and_automatic_task_is_not_downgraded(
     clean_db, session_factory
 ) -> None:
@@ -1087,7 +1578,20 @@ async def test_web_app_listing_requires_enabled_integrator(clean_db, session_fac
 
     async with session_factory() as session:
         enabled = EarnService(session, web_app_enabled=True, web_app_bot_token_configured=True)
-        assert (await enabled.list_page(worker_id, "web_app")).total == 2
+        # initData only proves identity; without a server attestation secret the
+        # automatic task stays hidden and cannot be started.
+        assert (await enabled.list_page(worker_id, "web_app")).total == 1
+        with pytest.raises(TaskNotAvailableError):
+            await enabled.preflight(worker_id, automatic_id)
+
+    async with session_factory() as session:
+        attested = EarnService(
+            session,
+            web_app_enabled=True,
+            web_app_bot_token_configured=True,
+            web_app_attestation_configured=True,
+        )
+        assert (await attested.list_page(worker_id, "web_app")).total == 2
 
 
 async def test_web_app_confirmation_is_bound_and_single_use(clean_db, session_factory) -> None:
@@ -1114,6 +1618,7 @@ async def test_web_app_confirmation_is_bound_and_single_use(clean_db, session_fa
             uow.session,
             web_app_enabled=True,
             web_app_bot_token_configured=True,
+            web_app_attestation_configured=True,
             clock=FixedClock(t0),
         ).create_attempt(worker_id, task_id)
     assert started.web_app_nonce is not None
@@ -1156,15 +1661,51 @@ async def test_web_app_confirmation_is_bound_and_single_use(clean_db, session_fa
                 nonce=encode_web_app_nonce(attempt.id, "wrong"),
             )
 
+    # initData alone can never settle: a trusted server attestation is required.
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(WebAppAttestationError):
+            await WebAppService(
+                uow.session,
+                bot_token=WEB_APP_TOKEN,
+                attestation_secret=ATTESTATION_SECRET,
+                clock=FixedClock(t0 + timedelta(seconds=60)),
+            ).confirm(
+                init_data=_init_data(
+                    telegram_id=worker_telegram_id,
+                    auth_date=t0_epoch + 60,
+                ),
+                nonce=encoded,
+            )
+    assert await _count(session_factory, TaskCompletion) == 0
+    async with session_factory() as session:
+        attempt_after_refusal = await session.get(TaskAttempt, started.attempt_id)
+    assert attempt_after_refusal is not None
+    assert attempt_after_refusal.verifier_payload["web_app"].get("used_at") is None
+
+    attestation = create_web_app_attestation(
+        ATTESTATION_SECRET,
+        attempt_id=attempt.id,
+        task_id=task_id,
+        telegram_user_id=worker_telegram_id,
+        nonce=started.web_app_nonce,
+        event_id="evt-success",
+        issued_at=t0 + timedelta(seconds=55),
+        expires_at=t0 + timedelta(seconds=120),
+    )
+
     async with UnitOfWork(session_factory) as uow:
         result = await WebAppService(
-            uow.session, bot_token=WEB_APP_TOKEN, clock=FixedClock(t0 + timedelta(seconds=60))
+            uow.session,
+            bot_token=WEB_APP_TOKEN,
+            attestation_secret=ATTESTATION_SECRET,
+            clock=FixedClock(t0 + timedelta(seconds=60)),
         ).confirm(
             init_data=_init_data(
                 telegram_id=worker_telegram_id,
                 auth_date=t0_epoch + 60,
             ),
             nonce=encoded,
+            attestation=attestation,
             expected_user_id=worker_telegram_id,
             task_id=task_id,
         )
@@ -1176,17 +1717,176 @@ async def test_web_app_confirmation_is_bound_and_single_use(clean_db, session_fa
         completion = (await session.execute(select(TaskCompletion))).scalar_one()
     assert attempt is not None and attempt.status is AttemptStatus.SETTLED
     assert completion.submission_id is None
+    assert attempt.verifier_payload["web_app"]["used_at"] is not None
 
     # Replaying the same initData/nonce cannot create a second completion.
     async with UnitOfWork(session_factory) as uow:
         replay = await WebAppService(
-            uow.session, bot_token=WEB_APP_TOKEN, clock=FixedClock(t0 + timedelta(seconds=90))
+            uow.session,
+            bot_token=WEB_APP_TOKEN,
+            attestation_secret=ATTESTATION_SECRET,
+            clock=FixedClock(t0 + timedelta(seconds=90)),
         ).confirm(
             init_data=_init_data(telegram_id=worker_telegram_id, auth_date=t0_epoch + 90),
             nonce=encoded,
+            attestation=attestation,
         )
     assert replay.settlement.duplicate
     assert await _count(session_factory, TaskCompletion) == 1
+
+
+async def test_web_app_attestation_binding_expiry_and_tampering(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30911)
+        worker = await make_user(session, 30912)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.WEB_APP,
+            gross=100,
+            fee_bps=1000,
+            verifier_mode=VerifierMode.WEB_APP,
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    t0_epoch = int(t0.timestamp())
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session,
+            web_app_enabled=True,
+            web_app_bot_token_configured=True,
+            web_app_attestation_configured=True,
+            clock=FixedClock(t0),
+        ).create_attempt(worker_id, task_id)
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+    assert attempt is not None and started.web_app_nonce is not None
+    encoded = encode_web_app_nonce(attempt.id, started.web_app_nonce)
+
+    def attestation(**overrides: object) -> str:
+        values: dict[str, object] = {
+            "attempt_id": attempt.id,
+            "task_id": task_id,
+            "telegram_user_id": worker_telegram_id,
+            "nonce": started.web_app_nonce,
+            "event_id": "evt-binding",
+            "issued_at": t0 - timedelta(seconds=10),
+            "expires_at": t0 + timedelta(seconds=100),
+            "result": "completed",
+        }
+        values.update(overrides)
+        return create_web_app_attestation(ATTESTATION_SECRET, **values)
+
+    valid = attestation()
+    tampered_signature = valid[:-1] + ("a" if valid[-1] != "a" else "b")
+
+    cases = {
+        "wrong signature": tampered_signature,
+        "wrong attempt": attestation(attempt_id=attempt.id + 1),
+        "wrong task": attestation(task_id=task_id + 1),
+        "wrong user": attestation(telegram_user_id=worker_telegram_id + 1),
+        "wrong nonce": attestation(nonce="some-other-nonce"),
+        "wrong result": attestation(result="failed"),
+        "expired": attestation(
+            issued_at=t0 - timedelta(seconds=400),
+            expires_at=t0 - timedelta(seconds=100),
+        ),
+        "from future": attestation(
+            issued_at=t0 + timedelta(seconds=120),
+            expires_at=t0 + timedelta(seconds=200),
+        ),
+        "ttl too long": attestation(
+            issued_at=t0,
+            expires_at=t0 + timedelta(seconds=400),
+        ),
+    }
+
+    for label, bad in cases.items():
+        async with UnitOfWork(session_factory) as uow:
+            with pytest.raises(WebAppAttestationError):
+                await WebAppService(
+                    uow.session,
+                    bot_token=WEB_APP_TOKEN,
+                    attestation_secret=ATTESTATION_SECRET,
+                    clock=FixedClock(t0),
+                ).confirm(
+                    init_data=_init_data(
+                        telegram_id=worker_telegram_id,
+                        auth_date=t0_epoch,
+                    ),
+                    nonce=encoded,
+                    attestation=bad,
+                )
+        assert await _count(session_factory, TaskCompletion) == 0, label
+
+    async with session_factory() as session:
+        unchanged = await session.get(TaskAttempt, attempt.id)
+    assert unchanged is not None
+    assert unchanged.status is AttemptStatus.STARTED
+    assert unchanged.verifier_payload["web_app"].get("used_at") is None
+
+    # The untouched attempt is still settleable with a correctly bound token.
+    async with UnitOfWork(session_factory) as uow:
+        result = await WebAppService(
+            uow.session,
+            bot_token=WEB_APP_TOKEN,
+            attestation_secret=ATTESTATION_SECRET,
+            clock=FixedClock(t0),
+        ).confirm(
+            init_data=_init_data(telegram_id=worker_telegram_id, auth_date=t0_epoch),
+            nonce=encoded,
+            attestation=valid,
+        )
+    assert result.settlement.reward_points == 90
+    assert await _count(session_factory, TaskCompletion) == 1
+
+
+async def test_web_app_attestation_requires_configured_secret(clean_db, session_factory) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30921)
+        worker = await make_user(session, 30922)
+        _, task = await make_campaign_task(
+            session,
+            owner=owner,
+            task_type=TaskType.WEB_APP,
+            verifier_mode=VerifierMode.WEB_APP,
+        )
+        task_id = task.id
+        worker_id = worker.id
+        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    t0 = datetime.now(UTC)
+    t0_epoch = int(t0.timestamp())
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(
+            uow.session,
+            web_app_enabled=True,
+            web_app_bot_token_configured=True,
+            web_app_attestation_configured=True,
+            clock=FixedClock(t0),
+        ).create_attempt(worker_id, task_id)
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+    assert attempt is not None and started.web_app_nonce is not None
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(WebAppAttestationError):
+            await WebAppService(
+                uow.session,
+                bot_token=WEB_APP_TOKEN,
+                attestation_secret=None,
+                clock=FixedClock(t0),
+            ).confirm(
+                init_data=_init_data(telegram_id=worker_telegram_id, auth_date=t0_epoch),
+                nonce=encode_web_app_nonce(attempt.id, started.web_app_nonce),
+                attestation="wa1a.anything.anything",
+            )
+    assert await _count(session_factory, TaskCompletion) == 0
 
 
 async def test_web_app_nonce_expiry_and_manual_fallback(clean_db, session_factory) -> None:
@@ -1218,6 +1918,7 @@ async def test_web_app_nonce_expiry_and_manual_fallback(clean_db, session_factor
             uow.session,
             web_app_enabled=True,
             web_app_bot_token_configured=True,
+            web_app_attestation_configured=True,
             clock=FixedClock(t0),
         ).create_attempt(worker_id, automatic_id)
     async with session_factory() as session:
@@ -1228,13 +1929,26 @@ async def test_web_app_nonce_expiry_and_manual_fallback(clean_db, session_factor
     async with UnitOfWork(session_factory) as uow:
         with pytest.raises(WebAppNonceError):
             await WebAppService(
-                uow.session, bot_token=WEB_APP_TOKEN, clock=FixedClock(t0 + timedelta(seconds=901))
+                uow.session,
+                bot_token=WEB_APP_TOKEN,
+                attestation_secret=ATTESTATION_SECRET,
+                clock=FixedClock(t0 + timedelta(seconds=901)),
             ).confirm(
                 init_data=_init_data(
                     telegram_id=worker_telegram_id,
                     auth_date=t0_epoch + 901,
                 ),
                 nonce=encoded,
+                attestation=create_web_app_attestation(
+                    ATTESTATION_SECRET,
+                    attempt_id=attempt.id,
+                    task_id=automatic_id,
+                    telegram_user_id=worker_telegram_id,
+                    nonce=started.web_app_nonce,
+                    event_id="evt-expired-nonce",
+                    issued_at=t0 + timedelta(seconds=900),
+                    expires_at=t0 + timedelta(seconds=960),
+                ),
             )
     assert await _count(session_factory, TaskCompletion) == 0
 
@@ -1287,6 +2001,8 @@ async def test_concurrent_duplicate_reaction_updates_settle_once(clean_db, sessi
         user_id=worker_telegram_id,
         actor_chat_id=None,
         new_reactions=("👍",),
+        occurred_at=t0,
+        update_id=1,
     )
 
     async def handle() -> object:

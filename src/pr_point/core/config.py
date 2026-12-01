@@ -19,6 +19,7 @@ from pr_point.domain.policies import (
     MAX_MANUAL_CAPTION_LENGTH,
     MAX_VIEW_CONFIRM_DELAY_SECONDS,
     MIN_VIEW_CONFIRM_DELAY_SECONDS,
+    WEB_APP_ATTESTATION_TTL_SECONDS,
     WEB_APP_AUTH_MAX_AGE_SECONDS,
     WEB_APP_NONCE_TTL_SECONDS,
 )
@@ -121,10 +122,18 @@ class Settings(BaseSettings):
     # the explicitly declared manual review flow.
     web_app_enabled: bool = False
 
+    # Server-to-server completion attestation secret. It authenticates the
+    # integrator, never the Mini App client. Automatic Web App confirmation is
+    # rejected until this is configured.
+    web_app_attestation_secret: SecretStr | None = None
+
     # Phase 6 verification policy. Mini App initData is short lived; its nonce
     # is single use. Both are checked against the PostgreSQL clock.
     web_app_auth_max_age_seconds: int = Field(default=WEB_APP_AUTH_MAX_AGE_SECONDS, ge=60, le=900)
     web_app_nonce_ttl_seconds: int = Field(default=WEB_APP_NONCE_TTL_SECONDS, ge=60, le=3600)
+    web_app_attestation_ttl_seconds: int = Field(
+        default=WEB_APP_ATTESTATION_TTL_SECONDS, ge=30, le=900
+    )
     manual_caption_max_length: int = Field(default=MAX_MANUAL_CAPTION_LENGTH, ge=0, le=2000)
 
     @field_validator("log_level")
@@ -165,6 +174,16 @@ class Settings(BaseSettings):
             raise ValueError("VIEW_CONFIRM_SECRET must be at least 32 characters")
         return value
 
+    @field_validator("web_app_attestation_secret")
+    @classmethod
+    def _validate_web_app_attestation_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return value
+        secret = value.get_secret_value()
+        if len(secret) < 32:
+            raise ValueError("WEB_APP_ATTESTATION_SECRET must be at least 32 characters")
+        return value
+
     @field_validator("telegram_allowed_updates")
     @classmethod
     def _validate_allowed_updates(cls, value: str) -> str:
@@ -203,6 +222,8 @@ class Settings(BaseSettings):
             raise ValueError("DEFAULT_LOCALE must be listed in SUPPORTED_LOCALES")
         if self.environment == "production" and self.view_confirm_secret is None:
             raise ValueError("VIEW_CONFIRM_SECRET is required in production")
+        if self.web_app_enabled and self.web_app_attestation_secret is None:
+            raise ValueError("WEB_APP_ATTESTATION_SECRET is required when WEB_APP_ENABLED is true")
         return self
 
     @property
@@ -222,6 +243,17 @@ class Settings(BaseSettings):
         if self.bot_token is None:
             return None
         return self.bot_token.get_secret_value()
+
+    @property
+    def web_app_attestation_secret_value(self) -> str | None:
+        """Return the integrator secret for attestation checks, never for logs."""
+        if self.web_app_attestation_secret is None:
+            return None
+        return self.web_app_attestation_secret.get_secret_value()
+
+    @property
+    def web_app_attestation_configured(self) -> bool:
+        return self.web_app_attestation_secret is not None
 
     @property
     def allowed_updates_list(self) -> tuple[str, ...]:
@@ -254,6 +286,7 @@ class Settings(BaseSettings):
             "environment": self.environment,
             "bot_token_set": self.bot_token is not None,
             "view_confirm_secret_set": self.view_confirm_secret is not None,
+            "web_app_attestation_secret_set": self.web_app_attestation_secret is not None,
             "database_dsn": redact_dsn(self.database_url.get_secret_value()),
             "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),
             "log_level": self.log_level,

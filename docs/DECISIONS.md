@@ -456,15 +456,17 @@
 
 ### ADR-075 — Phase 6 automatic modes are capability-gated, never silently downgraded
 
-**Decision:** Each Phase 6 task declares `verifier_mode` explicitly. Automatic mode is listed and startable only when the deployment capability exists: `message_reaction` in `TELEGRAM_ALLOWED_UPDATES` for reactions, `WEB_APP_ENABLED` plus a configured bot token for automatic Web Apps, and live bot-admin status for boost checks. If the capability is missing, the automatic task is hidden and preflight rejects it. Manual mode is a separate declared mode and is never selected implicitly.  
+**Decision:** Each Phase 6 task declares `verifier_mode` explicitly. Automatic mode is listed and startable only when the deployment capability exists: `message_reaction` in `TELEGRAM_ALLOWED_UPDATES` for reactions, `WEB_APP_ENABLED` plus a configured bot token and `WEB_APP_ATTESTATION_SECRET` for automatic Web Apps, and live bot-admin status for boost checks. If the capability is missing, the automatic task is hidden and preflight rejects it. Manual mode is a separate declared mode and is never selected implicitly.
 **Why:** A silent downgrade would charge the advertiser for a different verification method than the one promised and would make the UI claim automation that cannot happen.  
 **Consequences:** Some tasks may be absent from the catalogue until the deployment is configured correctly. The error is localized and actionable. Invalid JSON configuration is rejected by preflight rather than filtered out of the catalogue query, because JSONB validation happens in Python.
 
-### ADR-076 — Reaction verification uses personal updates only
+### ADR-076 — Reaction verification requires a personal, fresh, ordered update
 
-**Decision:** Accept only `MessageReactionUpdated` events with a real `user` and a non-empty `new_reaction` containing an allowed reaction. Reject anonymous `actor_chat` updates, aggregate `message_reaction_count` updates, removals, unknown reactions, and mismatches. Resolve the target message from `target_message_id` or a public post URL. Find the active attempt by Telegram user and settle through the shared idempotent service.  
-**Why:** Aggregate and anonymous updates do not identify a performer, and `old_reaction` is not proof that the reaction is still present. Settlement idempotency makes duplicate and out-of-order delivery harmless without a second financial mechanism.  
-**Consequences:** Reaction tasks cannot complete from a client-side "check" button. If personal updates are unavailable, the task must be manual.
+**Decision:** Accept only `MessageReactionUpdated` events with a real `user`, a non-empty `new_reaction` containing an allowed reaction, a usable event `date`, and a positive `Update.update_id`. Reject anonymous `actor_chat` updates, aggregate `message_reaction_count` updates, removals, unknown reactions, and mismatches. Resolve the target message from `target_message_id` or a public post URL. Before crediting, row-lock the active attempt and require the event's Telegram second to be at or after the attempt's persisted `started_at` second. Telegram reports whole seconds, so the same-second window is accepted explicitly; a naive, missing, or non-datetime timestamp fails closed. Record a bounded per-attempt watermark (`last_update_id`, `last_event_at`, `last_outcome`) in `verifier_payload` for matched, removed, and mismatched events before returning. An event with a lower or equal `update_id` than the stored watermark can never settle. Settle only through the shared idempotent settlement service.
+
+**Why:** Aggregate and anonymous updates do not identify a performer, and `old_reaction` is not proof that the reaction is still present. A reaction that predates Start cannot prove the task action, and Telegram can deliver duplicates or older updates after a newer removal. The watermark makes that ordering durable without adding a second financial mechanism or a new table.
+
+**Consequences:** Reaction tasks cannot complete from a client-side "check" button. A reaction in the same wall-clock second as Start is accepted by documented policy; the residual ambiguity is bounded to one second and further constrained by `update_id`. If personal updates are unavailable, the task must be manual.
 
 ### ADR-077 — `bot_action` is manual-only in Phase 6
 
@@ -472,11 +474,13 @@
 **Why:** The Bot API cannot observe another bot's private chat or button presses without that bot's authenticated cooperation. Claiming otherwise would be dishonest and unverifiable.  
 **Consequences:** Automatic bot-action tasks are rejected as unsupported. A future integration must add a documented, authenticated server-to-server callback with scoped secrets.
 
-### ADR-078 — Automatic Web App confirmation is disabled by default
+### ADR-078 — Automatic Web App confirmation requires a trusted action attestation
 
-**Decision:** Implement `WebAppService` with documented HMAC validation, constant-time comparison, PostgreSQL-clock `auth_date` bounds, user/attempt/task/nonce/TTL/replay checks, and single-use nonce consumption. Do not deploy a Mini App or an HTTP completion endpoint in Phase 6. Default `WEB_APP_ENABLED=false`. Treat valid `initData` as identity/integrity only, not proof of an arbitrary business action.  
-**Why:** A signed `initData` proves who opened the Mini App and that the payload was not modified. It does not prove that the external business action occurred. Without a trusted integrator, automatic settlement would be a false claim.  
-**Consequences:** Automatic Web App tasks are hidden until an integrator exists. Manual Web App tasks remain available and use screenshot review. The verifier result records `business_action_attested=false`.
+**Decision:** Implement `WebAppService` with documented HMAC validation, constant-time comparison, PostgreSQL-clock `auth_date` bounds, user/attempt/task/nonce/TTL/replay checks, and single-use nonce consumption. Default `WEB_APP_ENABLED=false`. Treat valid `initData` as identity/integrity only, never as proof of a business action. Automatic settlement additionally requires an HMAC-SHA256 attestation from a server-side integrator, signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, `completed` result, issue/expiry window, and a unique event id. Verify it against the PostgreSQL clock before consuming the nonce or entering any settlement/release branch. Do not deploy a Mini App or an HTTP completion endpoint in Phase 6.
+
+**Why:** A signed `initData` proves who opened the Mini App and that the payload was not modified. It does not prove that the external business action occurred. The client can forward an attestation but cannot mint one without the server secret. Without a trusted integrator and secret, automatic settlement would be a false claim.
+
+**Consequences:** Automatic Web App tasks are hidden and rejected by preflight unless `WEB_APP_ENABLED=true`, a bot token is configured, and `WEB_APP_ATTESTATION_SECRET` is present. Manual Web App tasks remain available and use screenshot review. The verifier result records `business_action_attested=true` only after a valid attestation; replayed settled attempts also require it. A missing, malformed, expired, future-dated, over-long-TTL, tampered, or context-mismatched attestation fails closed without consuming the nonce or posting ledger entries.
 
 ### ADR-079 — Premium Boost separates eligibility from proof
 
@@ -486,8 +490,10 @@
 
 ### ADR-080 — Manual evidence holds the reservation until review
 
-**Decision:** Store screenshot/document evidence as `task_submissions` with `pending_review`, keep the attempt in `submitted`, and hold the reservation. Allow only the campaign owner, admin, or moderator to approve or reject. Approval settles once and links `task_completions.submission_id`; rejection requires a reason code and releases once. Duplicate review returns the stored terminal status.  
-**Why:** The reservation is the advertiser's funded commitment and must not be released or paid before the declared reviewer decides. Linking the completion to the reviewed submission preserves an audit trail.  
+**Decision:** Store screenshot/document evidence as `task_submissions` with `pending_review`, keep the attempt in `submitted`, and hold the reservation. Insert a `notification_outbox` row in the same transaction, addressed to the campaign owner, with localized submission/task/performer context, the actual Telegram photo/document reference, and approve/reject controls. The existing worker delivers and retries it; never put the Telegram file reference in captions, messages, or logs. On media delivery failure, log the submission id and error type and fall back to the same review prompt as text rather than dropping the notification silently; text failure remains retryable in the outbox. Allow only the campaign owner, admin, or moderator to approve or reject. Approval settles once and links `task_completions.submission_id`; rejection requires a reason code and releases once. Duplicate review returns the stored terminal status.
+
+**Why:** The reservation is the advertiser's funded commitment and must not be released or paid before the declared reviewer decides. Linking the completion to the reviewed submission preserves an audit trail, and sending the evidence itself lets the reviewer make an informed decision without a separate lookup.
+
 **Consequences:** A pending review can hold budget until the attempt expires or a reviewer acts. Review callbacks use a 24-hour freshness window (the maximum attempt TTL) rather than the 15-minute navigation window, so a reviewer can act after seeing the notification; the service still rejects expired attempts and unauthorized reviewers. `needs_resubmission`, automatic escalation, and a full moderator queue remain later work.
 
 ---

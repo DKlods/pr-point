@@ -380,6 +380,8 @@ No real bot token or controlled test chat was available. Live Telegram view-post
 - Only personal `MessageReactionUpdated` updates with a real `user` are accepted. `actor_chat` updates are anonymous and ignored. `MessageReactionCountUpdated` is registered only to log that it is ignored; it never settles anything.
 - A reaction removal arrives as an empty `new_reaction`. It never settles, even when `old_reaction` contained an allowed value.
 - Telegram can deliver duplicate or out-of-order updates. Settlement uses `task_attempt_settlement:{attempt_id}` and returns the existing completion, so no second reward is posted.
+- The update's Telegram `date` must not precede the attempt's persisted `started_at` at Telegram's whole-second precision. A same-second event is accepted by explicit policy because sub-second ordering is unavailable; a missing, naive, or non-datetime value fails closed.
+- A durable per-attempt watermark (`last_update_id`, `last_event_at`, `last_outcome`) is written for matched, removed, and mismatched events while the attempt is active. A later event with a lower or equal `Update.update_id` cannot settle, even after a newer removal.
 - The target message is resolved from `target_message_id` or from a public `t.me/<username>/<message_id>` post URL at event time. The bot does not invent a `getChatHistory` call.
 
 ### 10.2 Bot actions
@@ -394,9 +396,9 @@ No real bot token or controlled test chat was available. Live Telegram view-post
 - HMAC-SHA256 validation follows Telegram's documented scheme: `secret_key = HMAC_SHA256(key=b"WebAppData", msg=bot_token)`, then `HMAC_SHA256(key=secret_key, msg=data_check_string)`. Only `hash` is excluded; the comparison is constant time.
 - `auth_date` is bounded against the PostgreSQL clock: maximum age 300 seconds, permitted future skew 60 seconds. The value is not trusted as a client clock.
 - The service validates the Telegram user, attempt ownership, task type, task id, declared Web App mode, stored nonce, nonce issue time, 15-minute nonce TTL, attempt status, expiry, and replay state.
-- The nonce is stored in `task_attempts.verifier_payload.web_app` and marked used before settlement. A replay is rejected; a settled attempt returns the existing completion.
-- `initData` proves identity and payload integrity, not an arbitrary business action. The result records `business_action_attested=false`.
-- No production Mini App or HTTP endpoint is deployed in Phase 6. `WEB_APP_ENABLED` defaults to `false`; automatic Web App tasks are hidden and rejected by preflight. Only explicitly declared manual tasks are listed.
+- The nonce is stored in `task_attempts.verifier_payload.web_app` and marked used before settlement. A replay is rejected; a settled attempt returns the existing completion only with a valid attestation.
+- `initData` proves identity and payload integrity, not an arbitrary business action. Automatic settlement additionally requires an HMAC-SHA256 attestation signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, `completed` result, issue/expiry window, and unique event id. It is verified against the PostgreSQL clock before nonce consumption. The result records `business_action_attested=true` only after that check.
+- No production Mini App or HTTP endpoint is deployed in Phase 6. `WEB_APP_ENABLED` defaults to `false`; automatic Web App tasks are hidden and rejected by preflight unless enabled, the bot token is configured, and the attestation secret is configured. Only explicitly declared manual tasks are listed.
 - Live Mini App validation was not executed because no Mini App endpoint or bot token was available.
 
 ### 10.4 Premium Boost
@@ -411,6 +413,7 @@ No real bot token or controlled test chat was available. Live Telegram view-post
 ### 10.5 Manual evidence
 
 - A screenshot or document is stored as a `task_submissions` row with `pending_review`, `file_id`, `file_unique_id`, task/attempt/user ids, timestamp, and an optional bounded caption.
+- The submission transaction writes a `notification_outbox` row for the owner with localized submission/task/performer context and approve/reject buttons. The existing worker delivers the actual photo/document and retries failures. The file reference is never printed in captions, messages, or logs. If the media send fails, the submission id and error type are logged and the same prompt is sent as text; a text failure stays queued for retry rather than being dropped.
 - The reservation stays held until the owner or an admin/moderator approves or rejects. The performer cannot review their own evidence.
 - Rejection requires a reason code. Approval settles once and links `task_completions.submission_id`; rejection releases once.
 - Screenshots are not cryptographic proof and are never described as such.
