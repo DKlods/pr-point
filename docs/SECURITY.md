@@ -416,7 +416,7 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Review callbacks are valid for up to 24 hours (the maximum attempt TTL), not the 15-minute navigation window, so an owner can act after seeing the notification. Authorization and attempt-expiry checks remain authoritative; a stale button cannot bypass them.
 - Rejection requires one of the fixed reason codes. Notes and captions are length-bounded.
 - Approval passes the `submission_id` into settlement so the completion is traceable to the reviewed evidence.
-- The submission transaction inserts a durable `notification_outbox` row with localized submission/task/performer context, the approve/reject keyboard, and the photo/document reference. The existing outbox worker delivers it with retry/dead-letter handling. The file reference is never written to captions, messages, or logs. On media failure, the submission id and error type are logged and the same prompt is delivered as text; a text failure remains retryable in the outbox rather than being silently dropped.
+- The submission transaction inserts a durable `notification_outbox` row with localized submission/task/performer context, the approve/reject keyboard, and the photo/document reference. The existing outbox worker delivers it with retry/dead-letter handling. The file reference is never written to captions, messages, or logs. The approve/reject keyboard is attached only to a successfully delivered photo/document. On media failure, the submission id and error type are logged and the original notification fails, staying in the outbox retry/dead-letter path; it is never marked delivered and never downgraded to a text-only prompt with decision controls. A missing or invalid file reference fails closed the same way.
 
 ### 15.3 Web App `initData` and nonce
 
@@ -426,7 +426,7 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - The Telegram user must match the attempt owner. The attempt must belong to a `WEB_APP` task in `WEB_APP` mode.
 - The nonce is random, bound to one attempt, compared in constant time, single-use, and expires after 15 minutes. Consumption is persisted before settlement.
 - A settled attempt returns the existing completion instead of crediting again, but only after a valid attestation for that attempt.
-- `initData` is treated as identity/integrity only. Every successful response additionally requires an HMAC-SHA256 attestation signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, `completed` result, issue/expiry window, and unique event id. It is verified against the PostgreSQL clock before nonce consumption, status branches, or settlement. The verifier result records `business_action_attested=true` only after that check.
+- `initData` is treated as identity/integrity only. Every successful response additionally requires an HMAC-SHA256 attestation signed with `WEB_APP_ATTESTATION_SECRET` and bound to the attempt, task, Telegram user, nonce, `completed` result, issue/expiry window, and unique event id. It is verified against the PostgreSQL clock before nonce consumption, status branches, or settlement. Expiry is inclusive: a token is rejected when the current PostgreSQL second equals `expires_at`. The verifier result records `business_action_attested=true` only after that check.
 - `WEB_APP_ENABLED` defaults to `false` because no production integrator endpoint exists. Automatic Web App tasks are hidden and rejected by preflight unless enabled, the bot token is configured, and the attestation secret is configured.
 - Raw `initData`, the bot token, nonces, and the attestation secret are never logged. `safe_summary()` reports only whether the secret is set.
 
@@ -457,5 +457,12 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
 - Full suite: **269 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (84.49 s).
 - The two Phase 6 concurrency tests passed on real PostgreSQL three consecutive times.
-- New security regressions cover stale/same-second reaction timestamps, missing or invalid order data, durable removal/mismatch watermarks across sessions, durable outbox review-media delivery and text fallback, and attestation binding/tampering/expiry/missing-secret failures before nonce consumption.
+- New security regressions cover stale/same-second reaction timestamps, missing or invalid order data, durable removal/mismatch watermarks across sessions, durable outbox review-media delivery with fail-closed retry and no text-only approval, and attestation binding/tampering/expiry/missing-secret failures before nonce consumption.
+- Live Telegram media forwarding, reaction delivery, and server attestation remain **not executed**; no bot token, controlled chat, or integrator endpoint was available. No CI pass is claimed.
+
+### 15.8 Phase 6 final hardening (1 December 2026)
+
+- A review notification no longer falls back to text with Approve/Reject controls. The keyboard is attached only to a successfully delivered photo/document. A media failure or missing/invalid reference raises a delivery error, leaves the original outbox row `failed`, and keeps it eligible for retry/dead-letter; the row is not marked `sent` and the submission stays `pending_review` with its reservation held.
+- `WEB_APP_ATTESTATION` expiry is inclusive: a token is rejected when `expires_at` equals the current PostgreSQL second. The new regression exercises that exact boundary.
+- Verification: `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed. Full suite: **272 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (87.82 s). The two Phase 6 concurrency tests passed three consecutive times.
 - Live Telegram media forwarding, reaction delivery, and server attestation remain **not executed**; no bot token, controlled chat, or integrator endpoint was available. No CI pass is claimed.

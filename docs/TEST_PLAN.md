@@ -637,17 +637,19 @@ Mocked Telegram responses are **not** counted as live verification.
 9. Repeat the boost check with a non-Premium account and confirm the task is not listed; confirm `is_premium` alone never settles.
 10. Remove the bot's admin rights and confirm the boost check fails closed without settlement or silent manual fallback.
 11. Seed a funded manual `web_app` task; Start, upload a screenshot, and complete owner review. Confirm `WEB_APP_ENABLED=false` hides automatic Web App tasks.
-12. With a controlled Mini App endpoint and `WEB_APP_ENABLED=true` plus a 32+ character `WEB_APP_ATTESTATION_SECRET`, submit valid `initData` and a correctly bound attestation; confirm one settlement. Repeat with the same nonce, alter the attestation signature or payload, use a stale/future `auth_date`, an expired/over-long-TTL attestation, another user, another attempt, another nonce, and a non-`completed` result; confirm each is rejected without nonce consumption, completion, or a ledger transaction.
+12. With a controlled Mini App endpoint and `WEB_APP_ENABLED=true` plus a 32+ character `WEB_APP_ATTESTATION_SECRET`, submit valid `initData` and a correctly bound attestation; confirm one settlement. Repeat with the same nonce, alter the attestation signature or payload, use a stale/future `auth_date`, an expired/over-long-TTL attestation, an attestation whose `expires_at` equals the current PostgreSQL second, another user, another attempt, another nonce, and a non-`completed` result; confirm each is rejected without nonce consumption, completion, or a ledger transaction.
 13. Confirm no raw `initData`, bot token, nonce, attestation secret, or screenshot file reference appears in logs or user-facing errors.
 14. Exercise Start, screenshot upload, boost check, and review rapidly; confirm the configured Redis limits fail closed.
 15. Switch RU/EN during active attempts; confirm all four task types keep the same amounts and settle/release once.
 16. Confirm Phase 7 screens (campaign wizard, My Campaigns, funding UI) are absent.
 17. Start a reaction task, react once, remove the reaction, and then replay the earlier add update (or its `update_id`) with a lower id; confirm no credit. Confirm a reaction in the same second as Start behaves as documented.
-18. Submit a photo and a document; confirm the submission transaction writes one `notification_outbox` row and the worker delivers the actual media with submission/task/performer context and both review buttons. Confirm the row becomes `sent`. Simulate a media send failure and confirm the same prompt arrives as text without a file reference; confirm a text failure remains retryable rather than being dropped.
+18. Submit a photo and a document; confirm the submission transaction writes one `notification_outbox` row and the worker delivers the actual media with submission/task/performer context and both review buttons. Confirm the row becomes `sent`. Simulate a media send failure and confirm the original row becomes `failed`, no text prompt or review controls are sent, the submission stays `pending_review` with its reservation held, and a later successful retry marks the same row `sent`. Separately confirm a missing/invalid file reference fails closed with no message.
 19. Remove `WEB_APP_ATTESTATION_SECRET` while `WEB_APP_ENABLED=true`; confirm startup fails. With the flag false or the secret absent, confirm automatic Web App tasks are hidden and Start is refused while manual Web App tasks still work.
 20. Confirm the owner, an admin/moderator, and a stranger receive the expected review authorization; a rejection still requires a reason and settles/releases exactly once.
 
 ### 17.3 Phase 6 correction pass executed record (1 December 2026)
+
+This record covers the intermediate correction commit. The final hardening behavior, including fail-closed media delivery, is recorded in 17.4.
 
 Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`; real `asyncpg` and `greenlet`; the host application-control policy blocked the `pybabel.exe` launcher, so the equivalent Babel `main()` entry point ran through the same interpreter. This is a host launcher workaround, not a product change.
 
@@ -658,10 +660,33 @@ Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:1
 | Real PostgreSQL — removal/mismatch persist the ordering watermark; a later older matching event cannot settle; a newer one can | `tests/test_phase6_verifiers.py` | passed |
 | Real PostgreSQL — watermark is read back in a new session | `tests/test_phase6_verifiers.py` | passed |
 | Real PostgreSQL — submission writes a durable outbox row; photo and document evidence delivered as media with context and review controls; row becomes `sent` | `tests/test_phase6_verifiers.py` | passed |
-| Real PostgreSQL — media failure falls back to text without leaking the file reference; text failure stays retryable | `tests/test_phase6_verifiers.py`, `tests/test_notifications.py` | passed |
+| Real PostgreSQL — intermediate behavior: media failure fell back to text without leaking the file reference (superseded by 17.4 fail-closed behavior) | `tests/test_phase6_verifiers.py`, `tests/test_notifications.py` | passed at that commit |
 | Real PostgreSQL — missing/tampered/wrong-context/expired/future/over-long-TTL attestations rejected before nonce consumption; valid attestation settles once | `tests/test_phase6_verifiers.py` | passed |
 | Config — attestation secret required when enabled, 32-character floor, secret redacted | `tests/test_config.py` | passed |
 | Full suite | `pytest -q` | **269 passed** (84.49 s) |
+| Concurrency subset (Phase 6 duplicate reaction and duplicate approval) | real PostgreSQL, 3 consecutive runs | 2 passed each run |
+| Ruff | `ruff check .`, `ruff format --check .` | passed |
+| Babel | compile (ru, en) | catalogs compiled |
+| Alembic | `alembic upgrade head`, `alembic check` | passed; no new upgrade operations |
+| uv | `uv lock --check`, `uv sync --frozen --all-extras` | passed |
+| Live Telegram | reaction delivery, media forwarding, `getUserChatBoosts`, attestation endpoint | **not executed — no token, controlled chats, or integrator** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+Mocked Telegram responses are **not** counted as live verification.
+
+### 17.4 Phase 6 final hardening executed record (1 December 2026)
+
+Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:15432`; Redis 8.10.3 on `127.0.0.1:16379`; Docker Desktop was started to restore the compose services. Babel ran through the module entry point because the host policy blocks the `pybabel.exe` launcher.
+
+| Layer | Tests | Result |
+|---|---|---|
+| Real PostgreSQL — review-media failure leaves the original outbox row `failed` with `attempts=1`; no text or controls are sent; submission stays `pending_review` and escrow stays held | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — a later retry with successful media marks the same row `sent` and delivers two review buttons | `tests/test_phase6_verifiers.py` | passed |
+| Real PostgreSQL — missing media reference fails closed at the outbox: row `failed`, no message, no media | `tests/test_phase6_verifiers.py` | passed |
+| Sender — media failure raises `NotificationDeliveryError` and never falls back to text; missing/empty/non-string reference and review-without-media fail closed | `tests/test_notifications.py` | passed |
+| Real PostgreSQL — attestation rejected at the exact expiration second; existing binding, tampering, TTL, and replay checks unchanged | `tests/test_phase6_verifiers.py` | passed |
+| Full suite | `pytest -q` | **272 passed** (87.82 s) |
+| Phase 6 + notifications targeted suite | `pytest tests/test_notifications.py tests/test_phase6_verifiers.py -q` | 37 passed |
 | Concurrency subset (Phase 6 duplicate reaction and duplicate approval) | real PostgreSQL, 3 consecutive runs | 2 passed each run |
 | Ruff | `ruff check .`, `ruff format --check .` | passed |
 | Babel | compile (ru, en) | catalogs compiled |

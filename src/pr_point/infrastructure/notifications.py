@@ -2,6 +2,11 @@
 
 The worker only sends rows that were committed by a business transaction. A
 send failure updates retry metadata; it never touches money or task state.
+
+Evidence-based review is fail-closed: an Approve/Reject keyboard is attached
+only to a successfully delivered photo/document. If the media cannot be sent,
+the notification fails and stays in the existing outbox retry/dead-letter path
+instead of degrading into a text-only prompt that could be approved blindly.
 """
 
 from __future__ import annotations
@@ -50,7 +55,33 @@ class BotNotificationSender:
             raise NotificationDeliveryError(
                 f"missing notification template: {notification.template_key}"
             )
-        if params.get("notification_kind") == SUBMISSION_REVIEW_KIND:
+
+        is_review = params.get("notification_kind") == SUBMISSION_REVIEW_KIND
+        media_type = params.get("media_type")
+
+        if media_type is None:
+            if is_review:
+                # Review requires the evidence itself. Never fall back to a
+                # text prompt with decision controls.
+                raise NotificationDeliveryError(
+                    "submission review notification requires media evidence"
+                )
+            await self._send_text(notification, text)
+            return
+
+        if not isinstance(media_type, str) or media_type not in MEDIA_TYPES:
+            raise NotificationDeliveryError(f"unsupported notification media type: {media_type!r}")
+
+        file_id = params.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            # Do not log the reference. A missing reference is a permanent
+            # delivery failure, so the row is retried/dead-lettered rather than
+            # presented for approval without evidence.
+            logger.warning("notification.media_reference_missing id=%s", notification.id)
+            raise NotificationDeliveryError("notification media reference is missing")
+
+        reply_markup = None
+        if is_review:
             if self._markup_builder is None:
                 raise NotificationDeliveryError("submission review markup is not configured")
             try:
@@ -59,19 +90,7 @@ class BotNotificationSender:
                 raise NotificationDeliveryError("submission review markup failed") from exc
             if reply_markup is None:
                 raise NotificationDeliveryError("submission review markup is missing")
-        else:
-            reply_markup = None
 
-        media_type = params.get("media_type")
-        if media_type not in MEDIA_TYPES:
-            await self._send_text(notification, text, reply_markup)
-            return
-
-        file_id = params.get("file_id")
-        if not isinstance(file_id, str) or not file_id:
-            logger.warning("notification.media_reference_missing id=%s", notification.id)
-            await self._send_text(notification, text, reply_markup)
-            return
         try:
             if media_type == "photo":
                 await self._bot.send_photo(
@@ -88,23 +107,22 @@ class BotNotificationSender:
                     reply_markup=reply_markup,
                 )
         except Exception as exc:
-            # Never log the file reference. Fall back to the same prompt as text
-            # so a bad media reference cannot lose the review request.
+            # Never log the file reference. Re-raising keeps the original row in
+            # the outbox retry path; it is never marked SENT without the media.
             logger.warning(
                 "notification.media_delivery_failed id=%s media_type=%s error=%s",
                 notification.id,
                 media_type,
                 type(exc).__name__,
             )
-            await self._send_text(notification, text, reply_markup)
+            raise NotificationDeliveryError("notification media delivery failed") from exc
 
-    async def _send_text(self, notification: NotificationOutbox, text: str, reply_markup) -> None:
+    async def _send_text(self, notification: NotificationOutbox, text: str) -> None:
         try:
             await self._bot.send_message(
                 chat_id=notification.telegram_chat_id,
                 text=text,
                 disable_web_page_preview=True,
-                reply_markup=reply_markup,
             )
         except TelegramAPIError as exc:
             raise NotificationDeliveryError(str(exc)) from exc

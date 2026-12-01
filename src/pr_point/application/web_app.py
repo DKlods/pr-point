@@ -372,7 +372,7 @@ def verify_web_app_attestation(
         raise WebAppAttestationError("web_app_attestation_ttl_invalid")
     if claims.issued_at > now_epoch + future_skew_seconds:
         raise WebAppAttestationError("web_app_attestation_from_future")
-    if claims.expires_at < now_epoch:
+    if claims.expires_at <= now_epoch:
         raise WebAppAttestationError("web_app_attestation_expired")
     if claims.result != ATTESTATION_RESULT_COMPLETED:
         raise WebAppAttestationError("web_app_attestation_result_invalid")

@@ -19,14 +19,14 @@ class FakeBot:
     def __init__(self, *, fail_media: bool = False, fail_text: bool = False) -> None:
         self.fail_media = fail_media
         self.fail_text = fail_text
-        self.messages: list[tuple[int, str]] = []
+        self.messages: list[dict[str, object]] = []
         self.photos: list[dict[str, object]] = []
         self.documents: list[dict[str, object]] = []
 
     async def send_message(self, chat_id: int, text: str, **kwargs) -> None:
         if self.fail_text:
             raise RuntimeError("text rejected")
-        self.messages.append((chat_id, text))
+        self.messages.append({"chat_id": chat_id, "text": text, **kwargs})
 
     async def send_photo(self, chat_id: int, photo: str, **kwargs) -> None:
         if self.fail_media:
@@ -45,7 +45,7 @@ def notification(
     template_key: str = "notify.task.settled",
     event_type: str = "task.settled",
     params: dict[str, object] | None = None,
-):
+) -> NotificationOutbox:
     return NotificationOutbox(
         event_type=event_type,
         telegram_chat_id=7001,
@@ -59,20 +59,26 @@ def notification(
     )
 
 
-def review_notification(*, media_type: str = "photo") -> NotificationOutbox:
+def review_notification(
+    *,
+    media_type: str = "photo",
+    file_id: object = "secret-file-reference",
+) -> NotificationOutbox:
+    params: dict[str, object] = {
+        "notification_kind": "submission_review",
+        "submission_id": 9,
+        "task_id": 5,
+        "performer": "@worker",
+        "media_type": media_type,
+        "reviewer_telegram_id": 7001,
+    }
+    if file_id is not None:
+        params["file_id"] = file_id
     return notification(
         event_type="submission.pending_review",
         template_key="review.submission.new",
         locale="en",
-        params={
-            "notification_kind": "submission_review",
-            "submission_id": 9,
-            "task_id": 5,
-            "performer": "@worker",
-            "media_type": media_type,
-            "file_id": "secret-file-reference",
-            "reviewer_telegram_id": 7001,
-        },
+        params=params,
     )
 
 
@@ -88,10 +94,12 @@ def review_sender(bot: FakeBot) -> BotNotificationSender:
 async def test_sender_renders_localized_template() -> None:
     bot = FakeBot()
     await BotNotificationSender(bot).send(notification(locale="ru"))
-    assert bot.messages == [(7001, "Задание #5 засчитано. Начислено 90 баллов, комиссия 10.")]
+    assert [(m["chat_id"], m["text"]) for m in bot.messages] == [
+        (7001, "Задание #5 засчитано. Начислено 90 баллов, комиссия 10.")
+    ]
 
     await BotNotificationSender(bot).send(notification(locale="en"))
-    assert bot.messages[-1] == (
+    assert (bot.messages[-1]["chat_id"], bot.messages[-1]["text"]) == (
         7001,
         "Task #5 credited. 90 Points paid, fee 10.",
     )
@@ -117,6 +125,7 @@ async def test_sender_delivers_media_with_review_controls() -> None:
     assert photo["photo"] == "secret-file-reference"
     assert "New submission #9" in str(photo["caption"])
     assert photo["reply_markup"].inline_keyboard[0]
+    assert not bot.messages
 
     await review_sender(bot).send(review_notification(media_type="document"))
     assert len(bot.documents) == 1
@@ -125,15 +134,30 @@ async def test_sender_delivers_media_with_review_controls() -> None:
     assert document["reply_markup"].inline_keyboard[0]
 
 
-async def test_media_failure_falls_back_to_review_text_without_leaking_reference() -> None:
+async def test_media_failure_never_falls_back_to_text_review() -> None:
     bot = FakeBot(fail_media=True)
-    await review_sender(bot).send(review_notification())
+    with pytest.raises(NotificationDeliveryError):
+        await review_sender(bot).send(review_notification())
     assert not bot.photos
-    assert len(bot.messages) == 1
-    chat_id, text = bot.messages[0]
-    assert chat_id == 7001
-    assert "New submission #9" in text
-    assert "secret-file-reference" not in text
+    assert not bot.documents
+    assert not bot.messages
+
+
+async def test_missing_media_reference_fails_closed() -> None:
+    for file_id in (None, "", 42):
+        bot = FakeBot()
+        with pytest.raises(NotificationDeliveryError):
+            await review_sender(bot).send(review_notification(file_id=file_id))
+        assert not bot.photos
+        assert not bot.documents
+        assert not bot.messages
+
+
+async def test_review_without_media_type_fails_closed() -> None:
+    bot = FakeBot()
+    with pytest.raises(NotificationDeliveryError):
+        await review_sender(bot).send(review_notification(media_type=None))
+    assert not bot.messages
 
 
 async def test_review_media_requires_a_markup_builder() -> None:

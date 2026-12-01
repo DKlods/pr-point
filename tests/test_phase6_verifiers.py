@@ -24,7 +24,7 @@ from pr_point.application.earn import (
     TaskNotAvailableError,
     UserNotEligibleError,
 )
-from pr_point.application.outbox import process_due_notifications
+from pr_point.application.outbox import enqueue_notification, process_due_notifications
 from pr_point.application.premium_boost import (
     BoostVerificationStatus,
     BoostVerifier,
@@ -1256,7 +1256,7 @@ async def test_manual_evidence_photo_and_document_are_delivered_to_reviewer(
     assert document["reply_markup"] is not None
 
 
-async def test_manual_evidence_delivery_failure_falls_back_to_review_text(
+async def test_manual_evidence_media_failure_stays_retryable_without_text_approval(
     clean_db, session_factory
 ) -> None:
     async with session_factory() as session:
@@ -1272,36 +1272,124 @@ async def test_manual_evidence_delivery_failure_falls_back_to_review_text(
         )
         task_id = task.id
         worker_id = worker.id
-        worker_telegram_id = worker.telegram_id
+        await session.commit()
+
+    async with UnitOfWork(session_factory) as uow:
+        started = await EarnService(uow.session).create_attempt(worker_id, task_id)
+        submitted = await SubmissionService(uow.session).submit_manual_evidence(
+            user_id=worker_id,
+            task_id=task_id,
+            media_type="photo",
+            file_id="photo-id",
+            file_unique_id="photo-unique",
+            caption="done",
+        )
+    assert started.attempt_id is not None
+    assert submitted.submission_id is not None
+
+    # A failed delivery must not change the submission or release the money.
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.ATTEMPT,
+            owner_id=started.attempt_id,
+            account_type=WalletAccountType.ATTEMPT_ESCROW,
+        )
+        == 100
+    )
+    async with session_factory() as session:
+        attempt = await session.get(TaskAttempt, started.attempt_id)
+        submission = await session.get(TaskSubmission, submitted.submission_id)
+    assert attempt is not None and attempt.status is AttemptStatus.SUBMITTED
+    assert submission is not None and submission.review_status is SubmissionStatus.PENDING_REVIEW
+
+    failing_bot = FakeReviewBot(fail_media=True)
+    first_attempt = datetime.now(UTC)
+    assert (
+        await process_due_notifications(
+            session_factory, review_sender(failing_bot), now=first_attempt
+        )
+        == 0
+    )
+    # No photo, no document, and critically no text-only prompt with controls.
+    assert not failing_bot.photos
+    assert not failing_bot.documents
+    assert not failing_bot.messages
+
+    async with session_factory() as session:
+        failed = (await session.execute(select(NotificationOutbox))).scalar_one()
+        assert failed.status is OutboxStatus.FAILED
+        assert failed.attempts == 1
+        assert failed.next_attempt_at > first_attempt
+        failed_id = failed.id
+
+    # The reservation is still held while the notification is retryable.
+    assert (
+        await _balance(
+            session_factory,
+            owner_type=WalletOwnerType.ATTEMPT,
+            owner_id=started.attempt_id,
+            account_type=WalletAccountType.ATTEMPT_ESCROW,
+        )
+        == 100
+    )
+
+    successful_bot = FakeReviewBot()
+    retry_at = first_attempt + timedelta(seconds=61)
+    assert (
+        await process_due_notifications(
+            session_factory, review_sender(successful_bot), now=retry_at
+        )
+        == 1
+    )
+    assert len(successful_bot.photos) == 1
+    photo = successful_bot.photos[0]
+    assert photo["reply_markup"] is not None
+    assert len(photo["reply_markup"].inline_keyboard[0]) == 2
+    assert not successful_bot.messages
+
+    async with session_factory() as session:
+        sent = await session.get(NotificationOutbox, failed_id)
+    assert sent is not None and sent.status is OutboxStatus.SENT
+
+
+async def test_manual_review_missing_media_reference_fails_closed(
+    clean_db, session_factory
+) -> None:
+    async with session_factory() as session:
+        owner = await make_user(session, 30541)
+        owner_id = owner.id
         owner_telegram_id = owner.telegram_id
         await session.commit()
 
     async with UnitOfWork(session_factory) as uow:
-        await EarnService(uow.session).create_attempt(worker_id, task_id)
-    state = FakeState({"task_id": task_id, "category": "bot_action", "page": 1})
-    bot = FakeReviewBot(fail_media=True)
-    upload = FakeUploadMessage(worker_telegram_id)
-    await handle_screenshot(
-        upload,
-        state,
-        user=worker,
-        session_factory=session_factory,
-        locale="en",
-        rate_limiter=DisabledRateLimiter(),
-        settings=Settings(_env_file=None),
-    )
+        await enqueue_notification(
+            uow.session,
+            event_type="submission.pending_review",
+            template_key="review.submission.new",
+            idempotency_key="submission_review:missing-media",
+            locale="en",
+            recipient_user_id=owner_id,
+            telegram_chat_id=owner_telegram_id,
+            params={
+                "notification_kind": "submission_review",
+                "submission_id": 1,
+                "task_id": 1,
+                "performer": "@worker",
+                "media_type": "photo",
+                "reviewer_telegram_id": owner_telegram_id,
+            },
+        )
+
+    bot = FakeReviewBot()
+    assert await process_due_notifications(session_factory, review_sender(bot)) == 0
     assert not bot.photos
+    assert not bot.documents
     assert not bot.messages
-    assert await process_due_notifications(session_factory, review_sender(bot)) == 1
-    assert not bot.photos
-    assert len(bot.messages) == 1
-    chat_id, text = bot.messages[0]
-    assert chat_id == owner_telegram_id
-    assert f"#{task_id}" in text
-    assert "photo-id" not in text
     async with session_factory() as session:
-        sent = (await session.execute(select(NotificationOutbox))).scalar_one()
-    assert sent.status is OutboxStatus.SENT
+        row = (await session.execute(select(NotificationOutbox))).scalar_one()
+        assert row.status is OutboxStatus.FAILED
+        assert row.attempts == 1
 
 
 async def test_manual_rejection_releases_once_and_automatic_task_is_not_downgraded(
@@ -1794,6 +1882,12 @@ async def test_web_app_attestation_binding_expiry_and_tampering(clean_db, sessio
         "expired": attestation(
             issued_at=t0 - timedelta(seconds=400),
             expires_at=t0 - timedelta(seconds=100),
+        ),
+        # The boundary is inclusive: a token whose expiry equals the current
+        # PostgreSQL clock second is already expired.
+        "expires exactly now": attestation(
+            issued_at=t0 - timedelta(seconds=10),
+            expires_at=t0,
         ),
         "from future": attestation(
             issued_at=t0 + timedelta(seconds=120),
