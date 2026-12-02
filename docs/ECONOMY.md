@@ -864,3 +864,52 @@ Reconciliation drift > 0 is a page-worthy incident. Do not auto-correct balances
 - [x] Reconciliation queries defined, including referral and account-sign checks.
 - [x] Withdrawals explicitly disabled.
 - [x] Ledger implementation and tests (Phase 2, `596c41844c6d`; referral and wallet services covered by real-PostgreSQL tests).
+
+---
+
+## 16. Phase 7 advertiser campaign economics
+
+### 16.1 Wizard economics
+
+- The advertiser enters **gross cost per completion** (1–1,000 Points) and a **total budget** (maximum 1,000,000 Points) that is an exact multiple of the gross cost.
+- Capacity is `budget_total / gross_cost_per_completion`; the existing database check enforces the same equality.
+- Platform fee is 10% (`fee_rate_bps = 1000`), performer share is 90% (`performer_share_bps = 9000`), and the 10% referral rate is funded by the existing marketing-budget/accrual path.
+- All amounts are integer Points. The preview shows gross, performer reward, platform fee, expected completions, additional costs (zero in Phase 7), total reserve, and limitations.
+
+### 16.2 Funding (one transaction at final confirmation)
+
+| Account | Entry |
+|---|---:|
+| `user/{owner}/available` | `-budget_total` |
+| `campaign/{id}/escrow` | `+budget_total` |
+
+The `campaign_funding_operations` row stores `seq = 1`, `amount = budget_total`, `status = confirmed`, and the ledger transaction id. The `campaigns.funding_seq` becomes `1`. A repeated confirmation with the same `creation_key` returns the same campaign and posts nothing.
+
+### 16.3 Attempt reservation and settlement (unchanged)
+
+| Step | Debit | Credit |
+|---|---|---|
+| Start | `campaign/{id}/escrow -gross` | `attempt/{id}/escrow +gross` |
+| Settle | `attempt/{id}/escrow -gross` | performer `+reward`, platform `+fee`, referral funding/accrual |
+| Release | `attempt/{id}/escrow -gross` | `campaign/{id}/escrow +gross` |
+
+Card viewing reserves nothing. Settlement and release are exactly once and idempotent. Corrections use compensating ledger transactions; balances are never edited directly.
+
+### 16.4 Cancellation refund
+
+| Account | Entry |
+|---|---:|
+| `campaign/{id}/escrow` | `-refund_amount` |
+| `user/{owner}/available` | `+refund_amount` |
+
+Only the **current unreserved** campaign-escrow balance is refunded. Active attempt reservations remain in attempt escrow. When the last reservation settles or releases, the released amount returns to campaign escrow and the shared finalizer refunds it once and closes the campaign. Each refund writes one `campaign_refund_operations` row and uses the idempotency key `campaign_refund:{campaign_id}:{operation_id}`.
+
+### 16.5 Phase 7 invariants
+
+- A campaign cannot be funded twice; a duplicate confirmation returns the original campaign.
+- A campaign cannot spend more than its funded budget or exceed `max_completions`.
+- A draft or cancelled campaign never creates a new attempt.
+- A cancelled campaign never reserves money after cancellation.
+- The owner's available balance never becomes negative; insufficient funds abort the whole funding transaction.
+- `owner_available + campaign_escrow + active_attempt_reservations + spent + refunded` reconciles to the original owner funding for a campaign's lifecycle.
+- Refund operations are append-only and unique by `(campaign_id, seq)`; the ledger idempotency key prevents a second posting.

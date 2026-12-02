@@ -496,6 +496,46 @@
 
 **Consequences:** A pending review can hold budget until the attempt expires or a reviewer acts. Review callbacks use a 24-hour freshness window (the maximum attempt TTL) rather than the 15-minute navigation window, so a reviewer can act after seeing the notification; the service still rejects expired attempts and unauthorized reviewers. `needs_resubmission`, automatic escalation, and a full moderator queue remain later work.
 
+### ADR-081 — Wizard uses gross cost per completion and an exact-multiple budget
+
+**Decision:** The advertiser enters the gross cost per completion (1–1,000 Points) and the total budget (up to 1,000,000 Points). The budget must be an exact multiple of the gross cost. The preview shows the gross cost, the performer reward (`gross − 10%`), the platform fee, the expected completions, and the total reserve separately. Capacity is `budget_total / gross_cost_per_completion`.
+
+**Why:** The existing schema and economy define `gross_cost_per_completion` as the advertiser's cost and `max_completions` as the budget divided by it. Letting the advertiser enter a "reward" would silently change the fee base. An exact-multiple budget prevents a stranded remainder that can never be earned and keeps the database capacity check exact.
+
+**Consequences:** Advertisers cannot submit a budget with a remainder; the wizard explains the constraint. A future "top up" feature must add budget in whole gross-cost units.
+
+### ADR-082 — Campaign drafts are private and funded only at final confirmation
+
+**Decision:** The wizard keeps every pre-confirmation value in FSM storage. Final confirmation creates the campaign and task, funds campaign escrow, and activates the task in one transaction. A draft row created before funding is never listed to performers and never reserves money. If the balance is insufficient, the whole transaction rolls back.
+
+**Why:** Funding before the advertiser sees the final cost preview would let an abandoned wizard lock money. Keeping the draft private preserves the rule that only active, funded campaigns are performer-visible.
+
+**Consequences:** A lost FSM state loses the unfinished draft; this is acceptable because nothing was funded. The service also supports an explicit `create_draft`/`confirm_draft` split for future resumable drafts, but the bot uses the atomic `create_and_fund` path.
+
+### ADR-083 — Cancellation refunds unreserved escrow and drains active reservations
+
+**Decision:** Cancellation locks active attempts, then tasks, then the campaign (the same order as settlement), stops new attempts by cancelling the tasks, and refunds the current unreserved campaign-escrow balance exactly once. Active attempt reservations are preserved. If any active attempt remains, the campaign becomes `draining` with `cancellation_requested_at` and `pause_detail="cancellation_pending"`; when the last reservation settles or releases, the shared finance helper refunds the newly unreserved balance once and closes the campaign as `cancelled`. A campaign with no active attempts closes immediately.
+
+**Why:** Releasing a reservation returns money to campaign escrow, not to the owner. Refunding before settlement would strand or double-pay the reserved part. A persisted cancellation marker lets settlement finish normally while guaranteeing a single final refund.
+
+**Consequences:** A cancelled campaign can stay in `draining` until its last attempt resolves. The refund ledger row is the audit record; a zero escrow balance creates no row. The worker also sweeps cancellation-pending campaigns that have no remaining holds.
+
+### ADR-084 — Confirmation idempotency and advertiser callback protection
+
+**Decision:** Each wizard run generates a random `creation_key` stored on the campaign with a unique constraint. A repeated final confirmation with the same key returns the same campaign and never posts a second funding operation. Advertiser and wizard callbacks carry the authenticated Telegram id and an issue time; handlers reject foreign owners and stale callbacks before any service call. Pause, resume, and cancel are idempotent in the service.
+
+**Why:** Telegram can deliver the same callback more than once, and a user can tap Confirm twice. A persisted key is the only reliable guard across processes and retries. Ownership and freshness checks stop forged or replayed callbacks from mutating another advertiser's campaign.
+
+**Consequences:** A key is single-use per advertiser; a conflicting key owned by another user is rejected. Callback data is not a nonce, so idempotent service behavior remains the final safety net.
+
+### ADR-085 — Advertiser statistics are derived from ledger, reservations, and completions
+
+**Decision:** The My Campaigns list and detail compute escrow, reserved, spent, refunded, completed, and pending-review counts from `wallet_accounts`, active `task_attempts`, `task_completions`, `campaign_refund_operations`, and `task_submissions`. No aggregate counters are added to the campaign row, and Redis is never used for financial reporting.
+
+**Why:** Deriving from the authoritative tables keeps the report consistent with the ledger after every settlement, release, and refund, including compensating corrections. New counters would need their own reconciliation and could drift.
+
+**Consequences:** Detail pages issue a few bounded aggregate queries per campaign. Pagination limits the list to a small page, so the cost stays bounded; a future analytics phase can add read models without changing the financial source of truth.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

@@ -79,6 +79,15 @@ class Campaign(Base, TimestampMixin):
         server_default=text("'draft'"),
         default=CampaignStatus.DRAFT,
     )
+    # Client-supplied idempotency key for the final wizard confirmation. A
+    # repeated confirmation resolves to the same campaign instead of creating
+    # and funding a second one.
+    creation_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Set when the owner requests cancellation. It survives the draining phase
+    # so settlement can refund newly unreserved escrow exactly once.
+    cancellation_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     pause_reason: Mapped[PauseReason | None] = mapped_column(
         enum_type(PauseReason, "pause_reason"), nullable=True
     )
@@ -121,6 +130,7 @@ class Campaign(Base, TimestampMixin):
             "(status = 'draining') = (draining_started_at IS NOT NULL)",
             name="draining_flag_matches_status",
         ),
+        UniqueConstraint("creation_key", name="uq_campaigns_creation_key"),
         Index("ix_campaigns_owner_status", "owner_id", "status"),
         Index("ix_campaigns_status_created", "status", "created_at"),
         Index("ix_campaigns_target_chat", "target_chat_id"),

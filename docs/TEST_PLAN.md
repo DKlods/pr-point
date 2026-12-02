@@ -696,3 +696,48 @@ Environment: Windows/PowerShell; Python 3.14.10; PostgreSQL 18.7 on `127.0.0.1:1
 | CI | GitHub Actions | **not executed; no pass claimed** |
 
 Mocked Telegram responses are **not** counted as live verification.
+
+---
+
+## 18. Phase 7 executed test record and staging checklist
+
+### 18.1 Executed Phase 7 record (2 December 2026)
+
+| Layer / scenario | Test | Result |
+|---|---|---|
+| Unit — preview economics, gross/reward/fee/capacity, remainder and limits | `tests/test_campaigns.py` | passed |
+| Unit — advertiser screens localized RU/EN; keyboards owned by the recipient | `tests/test_advertise_ui.py` | passed |
+| Unit — foreign, stale, forged, and unknown advertiser/wizard callbacks rejected | `tests/test_advertise_ui.py` | passed |
+| Real PostgreSQL — draft is private and unfunded; final confirmation funds escrow and activates the task | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — insufficient balance rolls back campaign, task, funding operation, and ledger rows | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — duplicate confirmation with the same key returns one campaign and one funding operation | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — pause hides the listing; resume restores it; terminal campaigns cannot resume | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — cancellation refunds unreserved escrow once; active reservation is preserved and refunded after release | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — owner-only detail/list access; other users see nothing | `tests/test_campaigns.py` | passed |
+| Real PostgreSQL — statistics report budget, escrow, reserved, spent, refunded, completed, pending | `tests/test_campaigns.py` | passed |
+| Concurrency — duplicate final confirmation funds once | `tests/test_campaigns.py` | 3 runs, passed |
+| Concurrency — last-capacity attempt start has one winner | `tests/test_campaigns.py` | 3 runs, passed |
+| Concurrency — pause/start race never overspends | `tests/test_campaigns.py` | 3 runs, passed |
+| Concurrency — cancellation/start race leaves no stranded escrow | `tests/test_campaigns.py` | 3 runs, passed |
+| Concurrency — duplicate cancellation refunds once | `tests/test_campaigns.py` | 3 runs, passed |
+| Concurrency — settlement/completion race creates one completion | `tests/test_campaigns.py` | 3 runs, passed |
+| Full suite | `pytest -q` | **295 passed** (115.53 s) |
+| Phase 7 targeted suite | `pytest tests/test_campaigns.py tests/test_advertise_ui.py tests/test_start_flow.py -q` | 49 passed |
+| Ruff | `ruff check .`, `ruff format --check .` | passed |
+| Babel | compile (ru, en) | catalogs compiled |
+| Alembic | `alembic upgrade head`, `alembic check` | passed; no new upgrade operations |
+| uv | `uv lock --check`, `uv sync --frozen --all-extras` | passed |
+| Live Telegram | channel/group join, reaction delivery, media forwarding, `getUserChatBoosts`, attestation endpoint | **not executed — no token, controlled chats, or integrator** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+Mocked Telegram responses are **not** counted as live verification.
+
+### 18.2 Manual staging checklist (not executed)
+
+1. Configure a bot token, `WEB_APP_ENABLED=false`, and a controlled public test channel/group with the bot as administrator.
+2. Run the wizard for each task type; verify the target hint, preview economics, and that the final confirmation debits exactly the budget once.
+3. Verify a draft never appears in Earn and a paused campaign disappears immediately; resume restores it only when the stored target is valid and escrow is sufficient.
+4. Start an attempt, then cancel the campaign from another client; verify the campaign becomes `draining`, the reservation remains, and the owner receives one refund after the attempt settles or expires.
+5. Tap Confirm, Pause, Resume, and Cancel twice quickly; verify no duplicate funding, refund, or notification.
+6. Switch RU/EN and verify every screen, error, limitation, and notification is localized with matching placeholders.
+7. Verify a second advertiser cannot open, pause, resume, or cancel the first advertiser's campaign by forging callback data.

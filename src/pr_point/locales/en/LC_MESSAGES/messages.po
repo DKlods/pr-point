@@ -703,3 +703,390 @@ msgstr "Policy violation"
 
 msgid "review.reason.other"
 msgstr "Other reason"
+
+msgid "status.draining"
+msgstr "Draining"
+
+msgid "status.expired"
+msgstr "Expired"
+
+msgid "advertise.title"
+msgstr "Advertising"
+
+msgid "advertise.home.hint"
+msgstr "Create a campaign or manage your existing campaigns."
+
+msgid "advertise.button.new"
+msgstr "Create campaign"
+
+msgid "advertise.button.list"
+msgstr "My campaigns"
+
+msgid "advertise.button.open_item"
+msgstr "Campaign #{campaign_id}"
+
+msgid "advertise.button.prev"
+msgstr "Previous"
+
+msgid "advertise.button.next"
+msgstr "Next"
+
+msgid "advertise.button.pause"
+msgstr "Pause"
+
+msgid "advertise.button.resume"
+msgstr "Resume"
+
+msgid "advertise.button.cancel"
+msgstr "Cancel campaign"
+
+msgid "advertise.button.confirm"
+msgstr "Confirm and fund"
+
+msgid "advertise.list.title"
+msgstr "My campaigns"
+
+msgid "advertise.list.empty"
+msgstr "You have no campaigns yet."
+
+msgid "advertise.list.page"
+msgstr "Page {page} of {pages} · total {total}"
+
+msgid "advertise.list.item"
+msgstr "#{campaign_id} {title} — {status}; budget {budget} Points; completed {completed}/{capacity}"
+
+msgid "advertise.detail.title"
+msgstr "Campaign #{campaign_id}"
+
+msgid "advertise.detail.name"
+msgstr "Name: {title}"
+
+msgid "advertise.detail.status"
+msgstr "Status: {status}"
+
+msgid "advertise.detail.type"
+msgstr "Type: {task_type}"
+
+msgid "advertise.detail.target"
+msgstr "Target: {target}"
+
+msgid "advertise.detail.gross"
+msgstr "Cost per completion: {gross} Points"
+
+msgid "advertise.detail.reward"
+msgstr "Performer receives: {reward} Points"
+
+msgid "advertise.detail.budget"
+msgstr "Budget: {budget} Points"
+
+msgid "advertise.detail.capacity"
+msgstr "Completed: {completed} of {capacity}"
+
+msgid "advertise.detail.escrow"
+msgstr "Available escrow: {amount} Points"
+
+msgid "advertise.detail.reserved"
+msgstr "Reserved: {amount} Points"
+
+msgid "advertise.detail.spent"
+msgstr "Spent: {amount} Points"
+
+msgid "advertise.detail.refunded"
+msgstr "Refunded: {amount} Points"
+
+msgid "advertise.detail.pending"
+msgstr "Pending reviews: {count}"
+
+msgid "advertise.detail.countries"
+msgstr "Countries: {countries}"
+
+msgid "advertise.detail.created"
+msgstr "Created: {at}"
+
+msgid "advertise.detail.expires"
+msgstr "Expires: {at}"
+
+msgid "advertise.detail.pause_reason"
+msgstr "Pause reason: {reason}"
+
+msgid "advertise.detail.cancelling"
+msgstr "Cancellation is waiting for active attempts to finish."
+
+msgid "advertise.cancel.confirm"
+msgstr "Cancel campaign #{campaign_id}?"
+
+msgid "advertise.cancel.refund_hint"
+msgstr "Unused escrow ({amount} Points) will be refunded. Active reservations stay until they resolve."
+
+msgid "advertise.cancel.yes"
+msgstr "Yes, cancel"
+
+msgid "advertise.cancel.done"
+msgstr "Campaign cancelled. Refunded: {amount} Points."
+
+msgid "advertise.cancel.pending"
+msgstr "Cancellation started. The campaign closes after active attempts finish."
+
+msgid "advertise.pause.done"
+msgstr "Campaign paused."
+
+msgid "advertise.pause.unchanged"
+msgstr "Campaign is already paused."
+
+msgid "advertise.resume.done"
+msgstr "Campaign resumed."
+
+msgid "advertise.resume.unchanged"
+msgstr "Campaign is already active."
+
+msgid "advertise.created"
+msgstr "Campaign created and funded."
+
+msgid "advertise.wizard.type.title"
+msgstr "Choose a task type"
+
+msgid "advertise.wizard.type.hint"
+msgstr "Only supported, verifiable task types are shown."
+
+msgid "advertise.wizard.target.prompt"
+msgstr "Send the task target."
+
+msgid "advertise.wizard.target.hint.subscribe_channel"
+msgstr "Format: -1001234567890 https://t.me/channel (numeric chat ID required)."
+
+msgid "advertise.wizard.target.hint.subscribe_group"
+msgstr "Format: -1001234567890 https://t.me/group (numeric chat ID required)."
+
+msgid "advertise.wizard.target.hint.view_post"
+msgstr "Public post link: https://t.me/channel/123"
+
+msgid "advertise.wizard.target.hint.reaction"
+msgstr "Format: -1001234567890 https://t.me/channel/123"
+
+msgid "advertise.wizard.target.hint.bot_action"
+msgstr "Bot username: @example_bot"
+
+msgid "advertise.wizard.target.hint.web_app"
+msgstr "HTTPS Mini App URL."
+
+msgid "advertise.wizard.target.hint.premium_boost"
+msgstr "Format: -1001234567890 (a channel with boosts)."
+
+msgid "advertise.wizard.instructions.prompt"
+msgstr "Send instructions for the performer (up to 1000 characters)."
+
+msgid "advertise.wizard.gross.prompt"
+msgstr "Send the gross cost per completion in Points (1–1000)."
+
+msgid "advertise.wizard.budget.prompt"
+msgstr "Send the total budget in Points. It must be a multiple of the gross cost."
+
+msgid "advertise.wizard.countries.prompt"
+msgstr "Send country codes separated by commas, or press Skip."
+
+msgid "advertise.wizard.retention.prompt"
+msgstr "Send the retention period in days (1–30), or press Skip."
+
+msgid "advertise.wizard.premium.prompt"
+msgstr "Show this task to Premium users only?"
+
+msgid "advertise.wizard.premium.yes"
+msgstr "Premium only"
+
+msgid "advertise.wizard.premium.no"
+msgstr "All users"
+
+msgid "advertise.wizard.skip"
+msgstr "Skip"
+
+msgid "advertise.wizard.back"
+msgstr "Back"
+
+msgid "advertise.wizard.cancelled"
+msgstr "Campaign creation cancelled."
+
+msgid "advertise.preview.title"
+msgstr "Review the campaign"
+
+msgid "advertise.preview.type"
+msgstr "Task type: {task_type}"
+
+msgid "advertise.preview.target"
+msgstr "Target: {target}"
+
+msgid "advertise.preview.gross"
+msgstr "Cost per completion: {gross} Points"
+
+msgid "advertise.preview.reward"
+msgstr "Performer receives: {reward} Points"
+
+msgid "advertise.preview.fee"
+msgstr "Platform fee: {fee} Points"
+
+msgid "advertise.preview.completions"
+msgstr "Expected completions: {completions}"
+
+msgid "advertise.preview.budget"
+msgstr "Total budget: {budget} Points"
+
+msgid "advertise.preview.reserve"
+msgstr "Will be reserved: {reserve} Points"
+
+msgid "advertise.preview.countries"
+msgstr "Countries: {countries}"
+
+msgid "advertise.preview.premium"
+msgstr "Premium only: {value}"
+
+msgid "advertise.preview.limitations"
+msgstr "Limitations: {limitations}"
+
+msgid "advertise.limitation.manual_review"
+msgstr "manual screenshot review"
+
+msgid "advertise.limitation.timed_confirmation"
+msgstr "timed confirmation, not a read receipt"
+
+msgid "advertise.limitation.bot_admin_required"
+msgstr "the bot must be an administrator"
+
+msgid "advertise.limitation.premium_only"
+msgstr "Premium only"
+
+msgid "advertise.limitation.reaction_updates"
+msgstr "reaction updates are required"
+
+msgid "advertise.limitation.premium_boost_api"
+msgstr "boost verified through the Telegram API"
+
+msgid "advertise.limitation.web_app_attestation"
+msgstr "a signed Mini App attestation is required"
+
+msgid "advertise.task_type.subscribe_channel"
+msgstr "Channel subscription"
+
+msgid "advertise.task_type.subscribe_group"
+msgstr "Group subscription"
+
+msgid "advertise.task_type.view_post"
+msgstr "View post"
+
+msgid "advertise.task_type.reaction"
+msgstr "Reaction"
+
+msgid "advertise.task_type.bot_action"
+msgstr "Bot action"
+
+msgid "advertise.task_type.web_app"
+msgstr "Web App"
+
+msgid "advertise.task_type.premium_boost"
+msgstr "Premium Boost"
+
+msgid "advertise.error.campaign_not_found"
+msgstr "Campaign not found."
+
+msgid "advertise.error.campaign_conflict"
+msgstr "This creation key is already in use."
+
+msgid "advertise.error.owner_not_active"
+msgstr "This account cannot create campaigns."
+
+msgid "advertise.error.invalid_task_type"
+msgstr "Unsupported task type."
+
+msgid "advertise.error.invalid_target"
+msgstr "Invalid target. Check the required format."
+
+msgid "advertise.error.invalid_instructions"
+msgstr "Instructions must contain 1 to 1000 characters."
+
+msgid "advertise.error.invalid_gross"
+msgstr "The cost per completion must be 1 to 1000 Points."
+
+msgid "advertise.error.invalid_budget"
+msgstr "The budget must be at least one completion and at most 1,000,000 Points."
+
+msgid "advertise.error.budget_not_multiple"
+msgstr "The budget must be a multiple of the cost per completion."
+
+msgid "advertise.error.invalid_title"
+msgstr "The title is too long."
+
+msgid "advertise.error.invalid_locale"
+msgstr "Unsupported language."
+
+msgid "advertise.error.invalid_creation_key"
+msgstr "Invalid creation key."
+
+msgid "advertise.error.campaign_not_fundable"
+msgstr "The campaign cannot be funded in its current state."
+
+msgid "advertise.error.insufficient_balance"
+msgstr "Not enough Points on the balance."
+
+msgid "advertise.error.campaign_not_pausable"
+msgstr "The campaign cannot be paused in its current state."
+
+msgid "advertise.error.campaign_not_resumable"
+msgstr "The campaign cannot be resumed in its current state."
+
+msgid "advertise.error.campaign_not_cancellable"
+msgstr "The campaign cannot be cancelled in its current state."
+
+msgid "advertise.error.campaign_expired"
+msgstr "The campaign has expired."
+
+msgid "advertise.error.insufficient_budget"
+msgstr "Not enough remaining budget to resume."
+
+msgid "advertise.error.countries_invalid"
+msgstr "Invalid country list."
+
+msgid "advertise.error.retention_invalid"
+msgstr "Retention must be between 1 and 30 days."
+
+msgid "advertise.error.invalid_number"
+msgstr "Send a whole number."
+
+msgid "advertise.error.unavailable"
+msgstr "This action is temporarily unavailable."
+
+msgid "notify.campaign.activated"
+msgstr "Campaign #{campaign_id} is active. Budget: {budget} Points."
+
+msgid "notify.campaign.paused"
+msgstr "Campaign #{campaign_id} was paused."
+
+msgid "notify.campaign.resumed"
+msgstr "Campaign #{campaign_id} was resumed."
+
+msgid "notify.campaign.cancelled"
+msgstr "Campaign #{campaign_id} was cancelled. Refunded: {amount} Points."
+
+msgid "advertise.preview.added_costs"
+msgstr "Additional costs: 0 Points"
+
+msgid "advertise.pause_reason.owner_paused"
+msgstr "paused by the owner"
+
+msgid "advertise.pause_reason.bot_lost_admin"
+msgstr "the bot lost administrator rights"
+
+msgid "advertise.pause_reason.target_unavailable"
+msgstr "the target is unavailable"
+
+msgid "advertise.pause_reason.budget_exhausted"
+msgstr "the budget is exhausted"
+
+msgid "advertise.pause_reason.policy_review"
+msgstr "policy review"
+
+msgid "advertise.pause_reason.report_review"
+msgstr "report review"
+
+msgid "advertise.pause_reason.admin_paused"
+msgstr "paused by an administrator"
+
+msgid "advertise.pause_reason.cancellation_pending"
+msgstr "cancellation pending"

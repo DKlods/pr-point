@@ -13,6 +13,19 @@ DEFAULT_VIEW_CONFIRM_DELAY_SECONDS = 10
 MIN_VIEW_CONFIRM_DELAY_SECONDS = 1
 MAX_VIEW_CONFIRM_DELAY_SECONDS = 300
 
+# Advertiser campaign economics (Phase 7). The settings table carries the same
+# defaults; services use these constants until a settings loader exists.
+PLATFORM_FEE_BPS = 1000
+PERFORMER_SHARE_BPS = 9000
+MIN_GROSS_COST_POINTS = 1
+MAX_GROSS_COST_POINTS = 1000
+MAX_CAMPAIGN_BUDGET_POINTS = 1_000_000
+CAMPAIGN_PAGE_SIZE = 5
+MAX_CAMPAIGN_TITLE_LENGTH = 120
+MAX_CAMPAIGN_INSTRUCTIONS_LENGTH = 1000
+MAX_CAMPAIGN_COUNTRIES = 20
+REFERRAL_RATE_BPS = 1000
+
 # Every inline callback carries an issue time. The bot uses these bounds for a
 # cheap early rejection, and the application service re-checks them against the
 # authoritative database clock before any financial or lifecycle mutation.

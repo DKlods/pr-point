@@ -6,6 +6,12 @@ import uuid
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from pr_point.application.campaigns import (
+    SUPPORTED_TASK_TYPES,
+    CampaignDetail,
+    CampaignPage,
+    CampaignPreview,
+)
 from pr_point.application.earn import (
     COUNTRY_CHOICES,
     REPORT_REASONS,
@@ -15,6 +21,7 @@ from pr_point.application.earn import (
 from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
     LocaleCallback,
+    advertise_callback,
     country_callback,
     earn_page_callback,
     issued_now,
@@ -24,6 +31,7 @@ from pr_point.bot.callbacks import (
     submission_review_callback,
     task_action_callback,
     view_confirm_callback,
+    wizard_callback,
 )
 from pr_point.core.i18n import translate
 from pr_point.core.locales import SUPPORTED_LOCALES
@@ -845,5 +853,522 @@ def screenshot_prompt_keyboard(
                     callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
                 ),
             ]
+        ]
+    )
+
+
+def _task_type_label(task_type: str, locale: str) -> str:
+    key = f"advertise.task_type.{task_type}"
+    text = translate(key, locale=locale)
+    return task_type if text == key else text
+
+
+def _limitation_label(code: str, locale: str) -> str:
+    key = f"advertise.limitation.{code}"
+    text = translate(key, locale=locale)
+    return code if text == key else text
+
+
+def _pause_reason_label(code: str, locale: str) -> str:
+    key = f"advertise.pause_reason.{code}"
+    text = translate(key, locale=locale)
+    return code if text == key else text
+
+
+def render_advertise_home(locale: str) -> str:
+    return "\n".join(
+        [
+            translate("advertise.title", locale=locale),
+            translate("advertise.home.hint", locale=locale),
+        ]
+    )
+
+
+def advertise_home_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.new", locale=locale),
+                    callback_data=advertise_callback("new", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.list", locale=locale),
+                    callback_data=advertise_callback("list", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_task_type_selection(locale: str) -> str:
+    return "\n".join(
+        [
+            translate("advertise.wizard.type.title", locale=locale),
+            translate("advertise.wizard.type.hint", locale=locale),
+        ]
+    )
+
+
+def task_type_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=_task_type_label(task.value, locale),
+                callback_data=wizard_callback(
+                    "type", telegram_id, value=task.value, issued=issued
+                ).pack(),
+            )
+        ]
+        for task in SUPPORTED_TASK_TYPES
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.cancel", locale=locale),
+                callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_wizard_text_prompt(step: str, task_type: str, locale: str) -> str:
+    lines = [translate(f"advertise.wizard.{step}.prompt", locale=locale)]
+    hint_key = f"advertise.wizard.{step}.hint.{task_type}"
+    hint = translate(hint_key, locale=locale)
+    if hint != hint_key:
+        lines.append(hint)
+    return "\n".join(lines)
+
+
+def wizard_value_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+                ),
+            ]
+        ]
+    )
+
+
+def wizard_skip_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.skip", locale=locale),
+                    callback_data=wizard_callback("skip", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def render_wizard_premium(locale: str) -> str:
+    return translate("advertise.wizard.premium.prompt", locale=locale)
+
+
+def wizard_premium_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.premium.yes", locale=locale),
+                    callback_data=wizard_callback(
+                        "premium", telegram_id, value="yes", issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.premium.no", locale=locale),
+                    callback_data=wizard_callback(
+                        "premium", telegram_id, value="no", issued=issued
+                    ).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def render_campaign_preview(preview: CampaignPreview, locale: str) -> str:
+    countries = (
+        ", ".join(country_name(code, locale) for code in preview.countries)
+        if preview.countries
+        else translate("earn.card.targeting.all", locale=locale)
+    )
+    lines = [
+        translate("advertise.preview.title", locale=locale),
+        translate(
+            "advertise.preview.type",
+            locale=locale,
+            task_type=_task_type_label(preview.task_type.value, locale),
+        ),
+        translate("advertise.preview.target", locale=locale, target=preview.title),
+        translate(
+            "advertise.preview.gross",
+            locale=locale,
+            gross=preview.gross_cost_per_completion,
+        ),
+        translate(
+            "advertise.preview.reward",
+            locale=locale,
+            reward=preview.performer_reward,
+        ),
+        translate(
+            "advertise.preview.fee",
+            locale=locale,
+            fee=preview.platform_fee,
+        ),
+        translate(
+            "advertise.preview.completions",
+            locale=locale,
+            completions=preview.completions,
+        ),
+        translate("advertise.preview.added_costs", locale=locale),
+        translate(
+            "advertise.preview.budget",
+            locale=locale,
+            budget=preview.budget_total,
+        ),
+        translate(
+            "advertise.preview.reserve",
+            locale=locale,
+            reserve=preview.reserve_total,
+        ),
+        translate("advertise.preview.countries", locale=locale, countries=countries),
+        translate(
+            "advertise.preview.premium",
+            locale=locale,
+            value=translate("common.yes" if preview.premium_only else "common.no", locale=locale),
+        ),
+    ]
+    if preview.limitations:
+        lines.append(
+            translate(
+                "advertise.preview.limitations",
+                locale=locale,
+                limitations=", ".join(
+                    _limitation_label(code, locale) for code in preview.limitations
+                ),
+            )
+        )
+    return "\n".join(lines)
+
+
+def preview_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.confirm", locale=locale),
+                    callback_data=wizard_callback("confirm", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def render_campaign_list(page: CampaignPage, locale: str) -> str:
+    if not page.items:
+        return "\n".join(
+            [
+                translate("advertise.list.title", locale=locale),
+                translate("advertise.list.empty", locale=locale),
+            ]
+        )
+    lines = [
+        translate("advertise.list.title", locale=locale),
+        translate(
+            "advertise.list.page",
+            locale=locale,
+            page=page.page,
+            pages=page.pages,
+            total=page.total,
+        ),
+    ]
+    for item in page.items:
+        lines.append(
+            translate(
+                "advertise.list.item",
+                locale=locale,
+                campaign_id=item.campaign_id,
+                title=item.title,
+                status=_status_label(item.status.value, locale),
+                budget=item.budget_total,
+                completed=item.completed_count,
+                capacity=item.max_completions,
+            )
+        )
+    return "\n".join(lines)
+
+
+def campaign_list_keyboard(
+    page: CampaignPage, locale: str, telegram_id: int
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in page.items:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(
+                        "advertise.button.open_item",
+                        locale=locale,
+                        campaign_id=item.campaign_id,
+                    ),
+                    callback_data=advertise_callback(
+                        "open",
+                        telegram_id,
+                        campaign_id=item.campaign_id,
+                        page=page.page,
+                        issued=issued,
+                    ).pack(),
+                )
+            ]
+        )
+    navigation: list[InlineKeyboardButton] = []
+    if page.has_previous:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("advertise.button.prev", locale=locale),
+                callback_data=advertise_callback(
+                    "list", telegram_id, page=page.page - 1, issued=issued
+                ).pack(),
+            )
+        )
+    if page.has_next:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("advertise.button.next", locale=locale),
+                callback_data=advertise_callback(
+                    "list", telegram_id, page=page.page + 1, issued=issued
+                ).pack(),
+            )
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.button.new", locale=locale),
+                callback_data=advertise_callback("new", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _format_time(value) -> str:
+    return value.strftime("%Y-%m-%d %H:%M") if value is not None else "-"
+
+
+def render_campaign_detail(detail: CampaignDetail, locale: str) -> str:
+    summary = detail.summary
+    countries = (
+        ", ".join(country_name(code, locale) for code in detail.countries)
+        if detail.countries
+        else translate("earn.card.targeting.all", locale=locale)
+    )
+    lines = [
+        translate("advertise.detail.title", locale=locale, campaign_id=summary.campaign_id),
+        translate("advertise.detail.name", locale=locale, title=summary.title),
+        translate(
+            "advertise.detail.status",
+            locale=locale,
+            status=_status_label(summary.status.value, locale),
+        ),
+        translate(
+            "advertise.detail.type",
+            locale=locale,
+            task_type=_task_type_label(summary.task_type.value, locale),
+        ),
+        translate("advertise.detail.target", locale=locale, target=detail.target_label),
+        translate("advertise.detail.gross", locale=locale, gross=summary.gross_cost_per_completion),
+        translate(
+            "advertise.detail.reward",
+            locale=locale,
+            reward=summary.gross_cost_per_completion
+            - summary.gross_cost_per_completion * summary.fee_rate_bps // 10_000,
+        ),
+        translate("advertise.detail.budget", locale=locale, budget=summary.budget_total),
+        translate(
+            "advertise.detail.capacity",
+            locale=locale,
+            completed=summary.completed_count,
+            capacity=summary.max_completions,
+        ),
+        translate("advertise.detail.escrow", locale=locale, amount=summary.escrow_available),
+        translate("advertise.detail.reserved", locale=locale, amount=summary.reserved),
+        translate("advertise.detail.spent", locale=locale, amount=summary.spent),
+        translate("advertise.detail.refunded", locale=locale, amount=summary.refunded),
+        translate("advertise.detail.pending", locale=locale, count=summary.pending_reviews),
+        translate("advertise.detail.countries", locale=locale, countries=countries),
+        translate("advertise.detail.created", locale=locale, at=_format_time(summary.created_at)),
+        translate("advertise.detail.expires", locale=locale, at=_format_time(summary.expires_at)),
+    ]
+    if detail.pause_reason:
+        lines.append(
+            translate(
+                "advertise.detail.pause_reason",
+                locale=locale,
+                reason=_pause_reason_label(detail.pause_reason, locale),
+            )
+        )
+    if summary.cancellation_requested_at is not None:
+        lines.append(translate("advertise.detail.cancelling", locale=locale))
+    return "\n".join(lines)
+
+
+def campaign_detail_keyboard(
+    detail: CampaignDetail, locale: str, telegram_id: int
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    summary = detail.summary
+    rows: list[list[InlineKeyboardButton]] = []
+    if summary.status.value == "active":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.pause", locale=locale),
+                    callback_data=advertise_callback(
+                        "pause", telegram_id, campaign_id=summary.campaign_id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    elif summary.status.value == "paused":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.resume", locale=locale),
+                    callback_data=advertise_callback(
+                        "resume", telegram_id, campaign_id=summary.campaign_id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    if summary.status.value in {"active", "paused", "draining"}:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.cancel", locale=locale),
+                    callback_data=advertise_callback(
+                        "cancel", telegram_id, campaign_id=summary.campaign_id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.button.list", locale=locale),
+                callback_data=advertise_callback("list", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_cancel_confirm(detail: CampaignDetail, locale: str) -> str:
+    return "\n".join(
+        [
+            translate(
+                "advertise.cancel.confirm",
+                locale=locale,
+                campaign_id=detail.summary.campaign_id,
+            ),
+            translate(
+                "advertise.cancel.refund_hint",
+                locale=locale,
+                amount=detail.summary.escrow_available,
+            ),
+        ]
+    )
+
+
+def cancel_confirm_keyboard(
+    campaign_id: int, locale: str, telegram_id: int
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.cancel.yes", locale=locale),
+                    callback_data=advertise_callback(
+                        "cancel_confirm",
+                        telegram_id,
+                        campaign_id=campaign_id,
+                        issued=issued,
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=advertise_callback(
+                        "open", telegram_id, campaign_id=campaign_id, issued=issued
+                    ).pack(),
+                )
+            ],
         ]
     )

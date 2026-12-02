@@ -16,6 +16,7 @@ from pr_point.bot.callbacks import (
 from pr_point.bot.handlers.common import load_profile, reject_callback
 from pr_point.bot.menu import (
     ACCOUNT_ACTION,
+    ADVERTISE_ACTION,
     EARN_ACTION,
     IMPLEMENTED_ACTIONS,
     action_for_label,
@@ -81,6 +82,10 @@ async def handle_menu_text(
         from pr_point.bot.handlers.earn import send_earn_home
 
         await send_earn_home(message, user, session_factory, locale)
+    elif action == ADVERTISE_ACTION:
+        from pr_point.bot.handlers.advertise import send_advertise_home
+
+        await send_advertise_home(message, user, session_factory, locale, state)
 
 
 async def handle_nav(
@@ -118,6 +123,14 @@ async def handle_nav(
         from pr_point.bot.handlers.earn import edit_earn_home
 
         await edit_earn_home(callback, user, session_factory, locale)
+    elif callback_data.screen == "advertise":
+        from pr_point.bot.handlers.advertise import edit_advertise_home
+
+        await edit_advertise_home(callback, locale, state)
+    elif callback_data.screen == "my_campaigns":
+        from pr_point.bot.handlers.advertise import edit_campaign_list_screen
+
+        await edit_campaign_list_screen(callback, user, session_factory, locale, state)
     elif callback_data.screen == "country":
         from pr_point.bot.handlers.earn import show_country_screen
 

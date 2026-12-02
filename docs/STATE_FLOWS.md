@@ -1323,3 +1323,57 @@ A temporary Telegram API failure is not a `my_chat_member` access-loss event and
 - All new screens, buttons, errors, empty states, expiry/rate-limit messages, country names, and notifications exist in RU and EN with identical message IDs and placeholders.
 - Changing language updates `users.locale`; attempt state, amounts, and expiry live in PostgreSQL and are never rebuilt from localized text.
 - Callback payloads remain language-neutral and include owner and issue time. Foreign or older-than-15-minute callbacks are rejected; a report FSM is cleared by main-menu and section navigation.
+
+---
+
+## 25. Phase 7 advertiser campaign lifecycle
+
+### 25.1 Transitions
+
+| From | Event | To | Notes |
+|---|---|---|---|
+| — | Wizard final confirmation + funding | `active` | Draft and task are created in the same transaction; task becomes active. |
+| `active` | Owner pause | `paused` | Task becomes `paused`; listing stops immediately. |
+| `paused` | Owner resume | `active` | Allowed only for `pause_reason = owner_paused`, target structurally valid, not expired, and escrow ≥ one gross cost. |
+| `active` | Budget exhausted | `draining` | Existing settlement behavior; no new attempts. |
+| `active` / `paused` / `draining` | Owner cancellation | `cancelled` or `draining` | Immediate `cancelled` when no active reservation; otherwise `draining` + `cancellation_requested_at`. |
+| `draining` (cancellation pending) | Last reservation resolves | `cancelled` | Shared finalizer refunds the newly unreserved escrow once. |
+| `active` / `paused` / `draining` | Cancellation while reservations exist | `draining` | Existing attempts settle or release normally. |
+| `completed` / `cancelled` / `rejected` / `expired` | Any owner action | unchanged | Terminal; resume/pause rejected. |
+
+### 25.2 Final confirmation sequence
+
+1. Handler validates callback ownership/freshness and FSM data.
+2. One unit of work calls `CampaignService.create_and_fund`.
+3. `create_draft` takes an advisory lock on `campaign_create:{creation_key}`, returns the existing campaign on a duplicate, or inserts the draft campaign, task, and countries.
+4. `confirm_draft` locks the task then the campaign, revalidates owner, status, and `funding_seq`, locks the owner available account and campaign escrow, and rejects an insufficient balance.
+5. It inserts the funding operation, posts `CAMPAIGN_FUND`, marks the operation confirmed, sets `funding_seq = 1`, activates the campaign/task, and enqueues the activation notification.
+6. Commit. Any failure rolls back the draft, task, operation, ledger rows, and outbox row together.
+
+### 25.3 Pause/resume sequence
+
+1. Lock tasks (`ORDER BY id`) then the campaign with `FOR UPDATE`.
+2. Verify owner and status.
+3. Pause: campaign `paused` + `owner_paused`, active tasks `paused`; enqueue notification.
+4. Resume: require `owner_paused`, check expiry and escrow ≥ one gross cost, verify target shape, then set campaign/tasks active and clear pause fields; enqueue notification.
+5. Commit.
+
+### 25.4 Cancellation sequence
+
+1. Lock active attempts (`FOR UPDATE OF task_attempts`, ordered), then tasks, then the campaign. This matches settlement's attempt → task → campaign order.
+2. Verify owner. A `cancelled` campaign is a no-op; terminal `completed`/`rejected`/`expired` campaigns are rejected.
+3. Set `cancellation_requested_at`; cancel all non-terminal tasks so no new attempt can start.
+4. Refund the current unreserved campaign-escrow balance once.
+5. Count active attempts. If any remain, set `draining` + `draining_started_at` + `pause_detail='cancellation_pending'` and return `pending`. Otherwise set `cancelled`, clear draining fields, enqueue the cancellation notification, and commit.
+6. When an attempt settles or releases, `SettlementService` returns its reservation to campaign escrow and calls the shared finalizer. The finalizer re-checks the active count and, at zero, refunds the escrow once and closes the campaign.
+7. The worker also sweeps `draining` campaigns with `cancellation_requested_at` and no remaining holds, so a missed inline finalization is still corrected.
+
+### 25.5 Race behavior
+
+- **Duplicate confirmation:** advisory lock + unique `creation_key` + `funding_seq` produce one campaign and one funding operation.
+- **Last-capacity start:** `create_attempt` locks the task/campaign and rechecks capacity; only one attempt wins.
+- **Pause vs start:** both lock the task then campaign; the loser sees the other's committed status and fails safely.
+- **Cancellation vs start:** cancellation locks attempts/tasks/campaign; a start that committed first is preserved and refunded after release; a start that loses sees a cancelled task/campaign.
+- **Duplicate cancellation:** the second caller locks after the first commit, sees `cancelled`, and returns `changed = false` with no second refund.
+- **Settlement vs completion:** settlement locks the attempt; the second caller sees `settled` and returns the duplicate outcome; one completion row and one ledger transaction.
+- **Duplicate/stale/forged callbacks:** owner id and issue time are checked before any service call; service operations are idempotent.

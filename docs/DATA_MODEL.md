@@ -1546,3 +1546,42 @@ Migrations must be reversible where safe. Destructive down-migrations for financ
 - [x] Indexes for catalogue, review, outbox, ledger, and reconciliation queries.
 - [x] System accounts and seed data identified.
 - [x] SQLAlchemy models and the initial migration (`596c41844c6d`, Phase 2).
+
+---
+
+## 20. Phase 7 additive schema
+
+Phase 7 reuses the existing campaign, task, country, funding-operation, and refund-operation tables. The only schema change is the additive migration `9f2c7a1b4d6e_phase7_campaign_management.py`, which revises `596c41844c6d`.
+
+### 20.1 `campaigns.creation_key`
+
+- Type: `varchar(64)`, nullable.
+- Constraint: unique (`uq_campaigns_creation_key`); PostgreSQL permits multiple `NULL` values.
+- Purpose: idempotent final wizard confirmation. The bot generates a random key per wizard run; a repeated confirmation with the same key returns the same campaign and never posts a second funding operation.
+- A key owned by a different user is rejected as a conflict.
+
+### 20.2 `campaigns.cancellation_requested_at`
+
+- Type: `timestamptz`, nullable.
+- Purpose: marks a campaign whose owner requested cancellation. It survives the `draining` phase so the settlement/release path can refund newly unreserved escrow exactly once and close the campaign as `cancelled`.
+- It is independent of `pause_detail = 'cancellation_pending'`, which is presentation/diagnostic text.
+
+### 20.3 Reused entities
+
+- `campaigns`: lifecycle, budget, gross cost, capacity, fee snapshot, targeting, locale, instructions, premium flag, retention.
+- `tasks`: one manual task per campaign, task type, verifier mode/config, target ids, capacity, status.
+- `campaign_countries`: optional targeting rows.
+- `campaign_funding_operations`: one confirmed operation per funded campaign, linked to the ledger transaction.
+- `campaign_refund_operations`: one or more refund operations, each linked to the ledger transaction.
+- `wallet_accounts` / `ledger_transactions` / `ledger_entries`: all money movement.
+- `task_attempts` / `task_completions` / `task_submissions`: reservations, settlement, and pending-review statistics.
+- `notification_outbox`: activation, pause, resume, and cancellation notifications.
+
+### 20.4 Constraints preserved
+
+- `max_completions = budget_total / gross_cost_per_completion`.
+- `fee_rate_bps + performer_share_bps = 10000`.
+- `(status = 'draining') = (draining_started_at IS NOT NULL)`.
+- `status <> 'draining' OR activated_at IS NOT NULL`.
+- `pause_reason IS NULL OR status = 'paused'` on campaigns and tasks.
+- One manual task per campaign (`tasks_one_manual_per_campaign`).

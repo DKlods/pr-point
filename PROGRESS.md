@@ -1026,3 +1026,44 @@ Do not add later-phase workflows before their recorded phases.
 - [x] Unit, mocked-Telegram, real-PostgreSQL, concurrency, Redis, and full-regression tests pass and are labelled by layer.
 - [x] Live Telegram verification is reported as not executed; a staging checklist is provided.
 - [x] No reaction/bot-action/Web App/Boost tasks, campaign wizard, advertiser dashboard, Stars, cheques, referral dashboard, admin panel, public statistics, or unrelated redesign was added.
+
+---
+
+## 18. Phase 7 implementation record — advertiser campaign management
+
+**Status:** implemented and verified locally; live Telegram verification not executed.
+
+### 18.1 Delivered
+
+- Advertiser home, localized multi-step campaign wizard, cost preview, final confirmation, and atomic funding.
+- My Campaigns list with stable pagination and a detail/statistics screen.
+- Pause, resume, and cancellation with refund of unreserved escrow; cancellation drains active reservations and finalizes exactly once.
+- Owner-only campaign access with IDOR checks, callback ownership/freshness checks, and idempotent confirmation.
+- Outbox notifications for activation, pause, resume, and cancellation.
+- RU/EN catalogs for every new screen, button, error, limitation, and notification.
+- Additive migration `9f2c7a1b4d6e` for `campaigns.creation_key` and `campaigns.cancellation_requested_at`.
+
+### 18.2 Reused architecture
+
+- Existing `campaigns`, `tasks`, `campaign_countries`, `campaign_funding_operations`, and `campaign_refund_operations` tables.
+- Existing `WalletLedgerService` for every funding, refund, reservation, release, and settlement posting.
+- Existing `SettlementService` exactly-once settlement/release; it now calls the shared cancellation finalizer after a release or settlement.
+- Existing outbox worker; campaign notifications are deduplicated by idempotency key and never roll back financial work.
+- Existing aiogram routers, Babel catalogs, and callback freshness rules.
+
+### 18.3 Lifecycle mapping
+
+`draft` → `active` on final confirmation and funding. `active` → `paused` on owner pause, `active` → `draining` when budget is exhausted, `active`/`paused`/`draining` → `cancelled` on cancellation (possibly via `draining` while reservations resolve). `completed`, `cancelled`, `rejected`, and `expired` are terminal. The richer pre-existing statuses (`validating`, `expired`, `rejected`) remain valid but are not produced by the wizard.
+
+### 18.4 Verification
+
+- `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
+- Full suite: **295 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3.
+- Phase 7 concurrency tests cover duplicate confirmation, last-capacity start, pause/start, cancellation/start, duplicate cancellation, settlement/completion, and duplicate/stale/forged callbacks.
+
+### 18.5 Honest limitations
+
+- Live Telegram channel/group/reaction/boost/Mini App verification was **not executed**: no bot token, controlled public test chat/channel, boosted channel, or attestation endpoint was available.
+- Chat-based task types require the numeric Telegram chat id because the bot has no live `get_chat`/permission lookup in this environment.
+- `bot_action` and, without deployment flags, `reaction`/`web_app` use manual screenshot review; the preview says so.
+- GitHub Actions CI was not executed locally; no CI pass is claimed.

@@ -703,3 +703,390 @@ msgstr "Нарушение правил"
 
 msgid "review.reason.other"
 msgstr "Другая причина"
+
+msgid "status.draining"
+msgstr "Завершается"
+
+msgid "status.expired"
+msgstr "Истекла"
+
+msgid "advertise.title"
+msgstr "Реклама"
+
+msgid "advertise.home.hint"
+msgstr "Создайте кампанию или управляйте существующими."
+
+msgid "advertise.button.new"
+msgstr "Создать кампанию"
+
+msgid "advertise.button.list"
+msgstr "Мои кампании"
+
+msgid "advertise.button.open_item"
+msgstr "Кампания #{campaign_id}"
+
+msgid "advertise.button.prev"
+msgstr "Назад"
+
+msgid "advertise.button.next"
+msgstr "Далее"
+
+msgid "advertise.button.pause"
+msgstr "Приостановить"
+
+msgid "advertise.button.resume"
+msgstr "Возобновить"
+
+msgid "advertise.button.cancel"
+msgstr "Отменить кампанию"
+
+msgid "advertise.button.confirm"
+msgstr "Подтвердить и оплатить"
+
+msgid "advertise.list.title"
+msgstr "Мои кампании"
+
+msgid "advertise.list.empty"
+msgstr "У вас пока нет кампаний."
+
+msgid "advertise.list.page"
+msgstr "Страница {page} из {pages} · всего {total}"
+
+msgid "advertise.list.item"
+msgstr "#{campaign_id} {title} — {status}; бюджет {budget} Points; выполнено {completed}/{capacity}"
+
+msgid "advertise.detail.title"
+msgstr "Кампания #{campaign_id}"
+
+msgid "advertise.detail.name"
+msgstr "Название: {title}"
+
+msgid "advertise.detail.status"
+msgstr "Статус: {status}"
+
+msgid "advertise.detail.type"
+msgstr "Тип: {task_type}"
+
+msgid "advertise.detail.target"
+msgstr "Цель: {target}"
+
+msgid "advertise.detail.gross"
+msgstr "Стоимость за выполнение: {gross} Points"
+
+msgid "advertise.detail.reward"
+msgstr "Исполнитель получит: {reward} Points"
+
+msgid "advertise.detail.budget"
+msgstr "Бюджет: {budget} Points"
+
+msgid "advertise.detail.capacity"
+msgstr "Выполнено: {completed} из {capacity}"
+
+msgid "advertise.detail.escrow"
+msgstr "Свободный эскроу: {amount} Points"
+
+msgid "advertise.detail.reserved"
+msgstr "Зарезервировано: {amount} Points"
+
+msgid "advertise.detail.spent"
+msgstr "Потрачено: {amount} Points"
+
+msgid "advertise.detail.refunded"
+msgstr "Возвращено: {amount} Points"
+
+msgid "advertise.detail.pending"
+msgstr "На проверке: {count}"
+
+msgid "advertise.detail.countries"
+msgstr "Страны: {countries}"
+
+msgid "advertise.detail.created"
+msgstr "Создана: {at}"
+
+msgid "advertise.detail.expires"
+msgstr "Истекает: {at}"
+
+msgid "advertise.detail.pause_reason"
+msgstr "Причина паузы: {reason}"
+
+msgid "advertise.detail.cancelling"
+msgstr "Отмена ожидает завершения активных попыток."
+
+msgid "advertise.cancel.confirm"
+msgstr "Отменить кампанию #{campaign_id}?"
+
+msgid "advertise.cancel.refund_hint"
+msgstr "Неиспользованный эскроу ({amount} Points) будет возвращён. Активные резервы сохранятся до завершения."
+
+msgid "advertise.cancel.yes"
+msgstr "Да, отменить"
+
+msgid "advertise.cancel.done"
+msgstr "Кампания отменена. Возвращено: {amount} Points."
+
+msgid "advertise.cancel.pending"
+msgstr "Отмена запущена. Кампания закроется после завершения активных попыток."
+
+msgid "advertise.pause.done"
+msgstr "Кампания приостановлена."
+
+msgid "advertise.pause.unchanged"
+msgstr "Кампания уже приостановлена."
+
+msgid "advertise.resume.done"
+msgstr "Кампания возобновлена."
+
+msgid "advertise.resume.unchanged"
+msgstr "Кампания уже активна."
+
+msgid "advertise.created"
+msgstr "Кампания создана и оплачена."
+
+msgid "advertise.wizard.type.title"
+msgstr "Выберите тип задания"
+
+msgid "advertise.wizard.type.hint"
+msgstr "Показаны только поддерживаемые и проверяемые типы."
+
+msgid "advertise.wizard.target.prompt"
+msgstr "Отправьте цель задания."
+
+msgid "advertise.wizard.target.hint.subscribe_channel"
+msgstr "Формат: -1001234567890 https://t.me/channel (числовой ID чата обязателен)."
+
+msgid "advertise.wizard.target.hint.subscribe_group"
+msgstr "Формат: -1001234567890 https://t.me/group (числовой ID чата обязателен)."
+
+msgid "advertise.wizard.target.hint.view_post"
+msgstr "Публичная ссылка на пост: https://t.me/channel/123"
+
+msgid "advertise.wizard.target.hint.reaction"
+msgstr "Формат: -1001234567890 https://t.me/channel/123"
+
+msgid "advertise.wizard.target.hint.bot_action"
+msgstr "Юзернейм бота: @example_bot"
+
+msgid "advertise.wizard.target.hint.web_app"
+msgstr "HTTPS-ссылка Mini App."
+
+msgid "advertise.wizard.target.hint.premium_boost"
+msgstr "Формат: -1001234567890 (канал с бустами)."
+
+msgid "advertise.wizard.instructions.prompt"
+msgstr "Отправьте инструкцию для исполнителя (до 1000 символов)."
+
+msgid "advertise.wizard.gross.prompt"
+msgstr "Отправьте стоимость за одно выполнение в Points (1–1000)."
+
+msgid "advertise.wizard.budget.prompt"
+msgstr "Отправьте общий бюджет в Points. Он должен быть кратен стоимости выполнения."
+
+msgid "advertise.wizard.countries.prompt"
+msgstr "Отправьте коды стран через запятую или нажмите «Пропустить»."
+
+msgid "advertise.wizard.retention.prompt"
+msgstr "Отправьте срок удержания в днях (1–30) или нажмите «Пропустить»."
+
+msgid "advertise.wizard.premium.prompt"
+msgstr "Показывать задание только Premium-пользователям?"
+
+msgid "advertise.wizard.premium.yes"
+msgstr "Только Premium"
+
+msgid "advertise.wizard.premium.no"
+msgstr "Все пользователи"
+
+msgid "advertise.wizard.skip"
+msgstr "Пропустить"
+
+msgid "advertise.wizard.back"
+msgstr "Назад"
+
+msgid "advertise.wizard.cancelled"
+msgstr "Создание кампании отменено."
+
+msgid "advertise.preview.title"
+msgstr "Проверьте кампанию"
+
+msgid "advertise.preview.type"
+msgstr "Тип задания: {task_type}"
+
+msgid "advertise.preview.target"
+msgstr "Цель: {target}"
+
+msgid "advertise.preview.gross"
+msgstr "Стоимость за выполнение: {gross} Points"
+
+msgid "advertise.preview.reward"
+msgstr "Исполнитель получит: {reward} Points"
+
+msgid "advertise.preview.fee"
+msgstr "Комиссия платформы: {fee} Points"
+
+msgid "advertise.preview.completions"
+msgstr "Ожидаемых выполнений: {completions}"
+
+msgid "advertise.preview.budget"
+msgstr "Общий бюджет: {budget} Points"
+
+msgid "advertise.preview.reserve"
+msgstr "Будет зарезервировано: {reserve} Points"
+
+msgid "advertise.preview.countries"
+msgstr "Страны: {countries}"
+
+msgid "advertise.preview.premium"
+msgstr "Только Premium: {value}"
+
+msgid "advertise.preview.limitations"
+msgstr "Ограничения: {limitations}"
+
+msgid "advertise.limitation.manual_review"
+msgstr "ручная проверка скриншота"
+
+msgid "advertise.limitation.timed_confirmation"
+msgstr "подтверждение по таймеру, без подтверждения прочтения"
+
+msgid "advertise.limitation.bot_admin_required"
+msgstr "бот должен быть администратором"
+
+msgid "advertise.limitation.premium_only"
+msgstr "только Premium"
+
+msgid "advertise.limitation.reaction_updates"
+msgstr "нужны обновления реакций"
+
+msgid "advertise.limitation.premium_boost_api"
+msgstr "проверка буста через Telegram API"
+
+msgid "advertise.limitation.web_app_attestation"
+msgstr "нужна подписанная аттестация Mini App"
+
+msgid "advertise.task_type.subscribe_channel"
+msgstr "Подписка на канал"
+
+msgid "advertise.task_type.subscribe_group"
+msgstr "Подписка на группу"
+
+msgid "advertise.task_type.view_post"
+msgstr "Просмотр поста"
+
+msgid "advertise.task_type.reaction"
+msgstr "Реакция"
+
+msgid "advertise.task_type.bot_action"
+msgstr "Действие в боте"
+
+msgid "advertise.task_type.web_app"
+msgstr "Web App"
+
+msgid "advertise.task_type.premium_boost"
+msgstr "Premium Boost"
+
+msgid "advertise.error.campaign_not_found"
+msgstr "Кампания не найдена."
+
+msgid "advertise.error.campaign_conflict"
+msgstr "Ключ создания уже использован."
+
+msgid "advertise.error.owner_not_active"
+msgstr "Аккаунт не может создавать кампании."
+
+msgid "advertise.error.invalid_task_type"
+msgstr "Неподдерживаемый тип задания."
+
+msgid "advertise.error.invalid_target"
+msgstr "Некорректная цель. Проверьте формат."
+
+msgid "advertise.error.invalid_instructions"
+msgstr "Инструкция должна содержать от 1 до 1000 символов."
+
+msgid "advertise.error.invalid_gross"
+msgstr "Стоимость выполнения должна быть от 1 до 1000 Points."
+
+msgid "advertise.error.invalid_budget"
+msgstr "Бюджет должен быть не меньше стоимости выполнения и не больше 1 000 000 Points."
+
+msgid "advertise.error.budget_not_multiple"
+msgstr "Бюджет должен быть кратен стоимости выполнения."
+
+msgid "advertise.error.invalid_title"
+msgstr "Название слишком длинное."
+
+msgid "advertise.error.invalid_locale"
+msgstr "Неподдерживаемый язык."
+
+msgid "advertise.error.invalid_creation_key"
+msgstr "Некорректный ключ создания."
+
+msgid "advertise.error.campaign_not_fundable"
+msgstr "Кампанию нельзя оплатить в текущем статусе."
+
+msgid "advertise.error.insufficient_balance"
+msgstr "Недостаточно Points на балансе."
+
+msgid "advertise.error.campaign_not_pausable"
+msgstr "Кампанию нельзя приостановить в текущем статусе."
+
+msgid "advertise.error.campaign_not_resumable"
+msgstr "Кампанию нельзя возобновить в текущем статусе."
+
+msgid "advertise.error.campaign_not_cancellable"
+msgstr "Кампанию нельзя отменить в текущем статусе."
+
+msgid "advertise.error.campaign_expired"
+msgstr "Срок кампании истёк."
+
+msgid "advertise.error.insufficient_budget"
+msgstr "Недостаточно средств для возобновления."
+
+msgid "advertise.error.countries_invalid"
+msgstr "Некорректный список стран."
+
+msgid "advertise.error.retention_invalid"
+msgstr "Срок удержания должен быть от 1 до 30 дней."
+
+msgid "advertise.error.invalid_number"
+msgstr "Отправьте целое число."
+
+msgid "advertise.error.unavailable"
+msgstr "Действие временно недоступно."
+
+msgid "notify.campaign.activated"
+msgstr "Кампания #{campaign_id} активна. Бюджет: {budget} Points."
+
+msgid "notify.campaign.paused"
+msgstr "Кампания #{campaign_id} приостановлена."
+
+msgid "notify.campaign.resumed"
+msgstr "Кампания #{campaign_id} возобновлена."
+
+msgid "notify.campaign.cancelled"
+msgstr "Кампания #{campaign_id} отменена. Возвращено: {amount} Points."
+
+msgid "advertise.preview.added_costs"
+msgstr "?????????????? ???????: 0 Points"
+
+msgid "advertise.pause_reason.owner_paused"
+msgstr "?????????????? ??????????"
+
+msgid "advertise.pause_reason.bot_lost_admin"
+msgstr "??? ??????? ????? ??????????????"
+
+msgid "advertise.pause_reason.target_unavailable"
+msgstr "???? ??????????"
+
+msgid "advertise.pause_reason.budget_exhausted"
+msgstr "?????? ????????"
+
+msgid "advertise.pause_reason.policy_review"
+msgstr "???????? ??????"
+
+msgid "advertise.pause_reason.report_review"
+msgstr "???????? ??????"
+
+msgid "advertise.pause_reason.admin_paused"
+msgstr "?????????????? ???????????????"
+
+msgid "advertise.pause_reason.cancellation_pending"
+msgstr "??????? ??????"

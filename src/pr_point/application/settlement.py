@@ -8,6 +8,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.campaign_finance import maybe_finalize_cancellation
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
 from pr_point.application.outbox import enqueue_notification
@@ -253,12 +254,16 @@ class SettlementService:
                     campaign.status = CampaignStatus.COMPLETED
                     campaign.draining_started_at = None
                     campaign.closed_at = current
-        elif campaign.status is CampaignStatus.DRAINING and not (
-            await self._campaign_has_remaining_work(campaign.id)
+        elif (
+            campaign.status is CampaignStatus.DRAINING
+            and campaign.cancellation_requested_at is None
+            and not (await self._campaign_has_remaining_work(campaign.id))
         ):
             campaign.status = CampaignStatus.COMPLETED
             campaign.draining_started_at = None
             campaign.closed_at = current
+
+        await maybe_finalize_cancellation(self.session, campaign, now=current)
 
         if user.referred_by_user_id is not None:
             await ReferralService(self.session).create_reward(
@@ -403,6 +408,8 @@ class SettlementService:
         attempt.status = status
         attempt.failure_code = failure_code
         attempt.closed_at = now
+
+        await maybe_finalize_cancellation(self.session, campaign, now=now)
 
         user = await self.session.get(User, attempt.user_id)
         if user is not None:

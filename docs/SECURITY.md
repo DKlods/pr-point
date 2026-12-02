@@ -466,3 +466,51 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - `WEB_APP_ATTESTATION` expiry is inclusive: a token is rejected when `expires_at` equals the current PostgreSQL second. The new regression exercises that exact boundary.
 - Verification: `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed. Full suite: **272 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3 (87.82 s). The two Phase 6 concurrency tests passed three consecutive times.
 - Live Telegram media forwarding, reaction delivery, and server attestation remain **not executed**; no bot token, controlled chat, or integrator endpoint was available. No CI pass is claimed.
+
+---
+
+## 16. Phase 7 security record — advertiser campaign management
+
+### 16.1 Authorization and IDOR
+
+- Every advertiser screen is reached from the authenticated Telegram update; the middleware resolves the internal user and locale.
+- `get_campaign`, `pause`, `resume`, `cancel`, and `finalize_cancellation` filter by `owner_id` or compare it after locking. A campaign owned by another user is reported as `campaign_not_found`; no title, budget, target, or statistics leak.
+- The list query always filters `Campaign.owner_id == owner_id` and paginates; it cannot enumerate other advertisers' campaigns.
+- Callback data carries the owner's Telegram id. `is_valid_advertise` and `is_valid_wizard` reject a callback whose owner differs from the authenticated sender before any service call.
+
+### 16.2 Callback forgery, replay, and staleness
+
+- Advertiser and wizard callbacks include an `issued` Unix timestamp and use the shared 15-minute freshness window.
+- Handlers reject stale callbacks and refresh the main menu instead of mutating state.
+- Callback data is language-neutral and contains no secret, token, HMAC, or financial amount.
+- Pause, resume, and cancel are idempotent in the service. Final confirmation is idempotent through the persisted unique `creation_key`, so a replayed Confirm cannot fund twice.
+- Unknown callback actions or task-type values are rejected by the callback builders and validators.
+
+### 16.3 Financial safety
+
+- The advertiser never supplies a raw ledger entry, account id, or balance.
+- Funding, refunds, reservations, releases, and settlements all go through `WalletLedgerService` with balanced integer entries and idempotency keys.
+- Funding checks the locked owner balance before posting; an insufficient balance rolls back the draft, task, operation, ledger, and outbox rows.
+- Cancellation refunds only unreserved campaign escrow. Active reservations remain in attempt escrow until settlement or release, so cancellation cannot double-pay or strand funds.
+- The refund operation table and ledger idempotency key prevent duplicate refunds; concurrent cancellation and settlement serialize on the attempt/task/campaign locks.
+- PostgreSQL is authoritative. Redis rate limits never decide a balance or a refund.
+
+### 16.4 Input handling
+
+- Targets are normalized without a live Telegram call. Public `t.me` post links are accepted only for view/reaction; invite links, `tg://`, credentials, fragments, and non-Telegram hosts are rejected.
+- Chat-based task types require the numeric Telegram chat id used for membership/boost checks; the wizard does not invent a chat id from a username.
+- Web App targets require HTTPS and are created in manual mode unless `WEB_APP_ENABLED`, a bot token, and an attestation secret are configured.
+- Instructions, title, country list, gross cost, budget, and retention are bounded and validated before any database write.
+- User text is rendered as plain text, never as Telegram HTML parsed from advertiser input.
+
+### 16.5 Notifications
+
+- Campaign activation, pause, resume, and cancellation notifications are inserted into the existing outbox in the same transaction as the state change.
+- Each notification has a deterministic idempotency key; the outbox unique constraint prevents duplicate sends.
+- Delivery failure leaves the outbox row retryable and never rolls back committed financial or lifecycle work.
+
+### 16.6 Verification and limitations
+
+- `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
+- Full suite: **295 passed** with real PostgreSQL 18.7 and Redis 8.10.3.
+- Live Telegram channel/group/reaction/boost/Mini App verification was **not executed**: no bot token, controlled public test chat/channel, boosted channel, or attestation endpoint was available. No CI pass is claimed.
