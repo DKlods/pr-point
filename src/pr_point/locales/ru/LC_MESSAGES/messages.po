@@ -255,7 +255,7 @@ msgid "earn.card.verification.view_post"
 msgstr "Проверка: подтверждение по таймеру после минимальной задержки. Это не подтверждение фактического прочтения."
 
 msgid "earn.card.retention"
-msgstr "Сохранить подписку: {days} дн."
+msgstr "Заявленный рекламодателем срок удержания: {days} дн. Срок показан для сведения и не проверяется ботом."
 
 msgid "earn.card.retention.view_post"
 msgstr "Заявленный рекламодателем срок удержания: {days} дн. Срок показан для сведения и не проверяется ботом."
@@ -753,7 +753,7 @@ msgid "advertise.list.page"
 msgstr "Страница {page} из {pages} · всего {total}"
 
 msgid "advertise.list.item"
-msgstr "#{campaign_id} {title} — {status}; бюджет {budget} Points; выполнено {completed}/{capacity}"
+msgstr "#{campaign_id} {title} — {status}; бюджет {budget} Points; выполнено {completed}/{capacity}; в работе {active}; на проверке {pending}; ошибки {failed}; истекло {expired}; доступно {remaining}"
 
 msgid "advertise.detail.title"
 msgstr "Кампания #{campaign_id}"
@@ -1065,28 +1065,169 @@ msgid "notify.campaign.cancelled"
 msgstr "Кампания #{campaign_id} отменена. Возвращено: {amount} Points."
 
 msgid "advertise.preview.added_costs"
-msgstr "?????????????? ???????: 0 Points"
+msgstr "Дополнительные расходы: 0 Points (все комиссии учтены в бюджете)"
 
 msgid "advertise.pause_reason.owner_paused"
-msgstr "?????????????? ??????????"
+msgstr "пауза владельца"
 
 msgid "advertise.pause_reason.bot_lost_admin"
-msgstr "??? ??????? ????? ??????????????"
+msgstr "бот потерял права администратора"
 
 msgid "advertise.pause_reason.target_unavailable"
-msgstr "???? ??????????"
+msgstr "цель недоступна"
 
 msgid "advertise.pause_reason.budget_exhausted"
-msgstr "?????? ????????"
+msgstr "бюджет исчерпан"
 
 msgid "advertise.pause_reason.policy_review"
-msgstr "???????? ??????"
+msgstr "проверка политики"
 
 msgid "advertise.pause_reason.report_review"
-msgstr "???????? ??????"
+msgstr "проверка жалобы"
 
 msgid "advertise.pause_reason.admin_paused"
-msgstr "?????????????? ???????????????"
+msgstr "пауза администратором"
 
 msgid "advertise.pause_reason.cancellation_pending"
-msgstr "??????? ??????"
+msgstr "ожидание отмены"
+
+msgid "advertise.preview.name"
+msgstr "Название: {title}"
+
+msgid "advertise.preview.target_note"
+msgstr "Цель показана как введена и ещё не проверена. Проверка выполняется при подтверждении, если она требуется для этого типа задания."
+
+msgid "advertise.preview.instructions"
+msgstr "Инструкция: {instructions}"
+
+msgid "advertise.preview.verification"
+msgstr "Способ проверки: {mode}"
+
+msgid "advertise.preview.fee_total"
+msgstr "Комиссия платформы за весь бюджет: {fee} Points"
+
+msgid "advertise.retention.none"
+msgstr "Удержание: не задано."
+
+msgid "advertise.retention.informational"
+msgstr "Заявленное удержание: {days} дн. Это условие показывается исполнителю для сведения; бот его не проверяет и не удерживает резерв."
+
+msgid "advertise.retention.informational_detail"
+msgstr "Заявленное удержание: {days} дн. Проверка удержания не включена: срок показывается исполнителю только для сведения."
+
+msgid "advertise.detail.instructions"
+msgstr "Инструкция: {instructions}"
+
+msgid "advertise.detail.verification"
+msgstr "Проверка: {mode}"
+
+msgid "advertise.detail.funded"
+msgstr "Изначально профинансировано: {amount} Points"
+
+msgid "advertise.detail.remaining"
+msgstr "Доступная ёмкость: {remaining}"
+
+msgid "advertise.detail.attempts"
+msgstr "Всего попыток: {count}"
+
+msgid "advertise.detail.active"
+msgstr "В работе: {count}"
+
+msgid "advertise.detail.failed"
+msgstr "Неудачные попытки: {count}"
+
+msgid "advertise.detail.rejected"
+msgstr "Отклонено вручную: {count}"
+
+msgid "advertise.detail.expired"
+msgstr "Истекло: {count}"
+
+msgid "advertise.detail.cancelled"
+msgstr "Отменено: {count}"
+
+msgid "advertise.detail.premium"
+msgstr "Только Premium: {value}"
+
+msgid "advertise.verification.automatic"
+msgstr "автоматическая проверка Telegram"
+
+msgid "advertise.verification.timed_confirmation"
+msgstr "подтверждение по таймеру"
+
+msgid "advertise.verification.manual"
+msgstr "ручная проверка скриншота"
+
+msgid "advertise.verification.web_app"
+msgstr "проверка через Mini App"
+
+msgid "advertise.verification.integration"
+msgstr "внешняя интеграция"
+
+msgid "advertise.limitation.retention_informational"
+msgstr "удержание показывается для сведения и не проверяется"
+
+msgid "advertise.wizard.verification.prompt"
+msgstr "Как проверять выполнение?"
+
+msgid "advertise.wizard.verification.automatic"
+msgstr "Автоматическая проверка"
+
+msgid "advertise.wizard.verification.manual"
+msgstr "Ручная проверка скриншота"
+
+msgid "advertise.wizard.verification.automatic_hint"
+msgstr "Доступна автоматическая проверка. Если выбрать ручную, исполнитель пришлёт скриншот, а решение примет владелец кампании."
+
+msgid "advertise.wizard.verification.manual_only_hint"
+msgstr "Автоматическая проверка в этом развёртывании недоступна. Можно выбрать только ручную проверку скриншота."
+
+msgid "advertise.error.verification_unavailable"
+msgstr "Автоматическая проверка недоступна. Выберите ручную проверку."
+
+msgid "advertise.error.preflight_required"
+msgstr "Перед оплатой требуется проверка цели в Telegram."
+
+msgid "advertise.error.preflight_mismatch"
+msgstr "Проверка цели не совпадает с параметрами кампании. Повторите подтверждение."
+
+msgid "advertise.error.preflight_expired"
+msgstr "Проверка цели устарела. Подтвердите кампанию ещё раз."
+
+msgid "advertise.error.preflight_invalid"
+msgstr "Некорректный результат проверки цели."
+
+msgid "advertise.error.preflight_unavailable"
+msgstr "Проверка цели временно недоступна. Кампания не создана и Points не списаны."
+
+msgid "advertise.error.preflight_target_not_found"
+msgstr "Цель не найдена в Telegram."
+
+msgid "advertise.error.preflight_target_invalid"
+msgstr "Некорректная цель Telegram."
+
+msgid "advertise.error.preflight_target_url_invalid"
+msgstr "Ссылка на цель не является публичной ссылкой Telegram."
+
+msgid "advertise.error.preflight_target_url_mismatch"
+msgstr "Публичная ссылка не совпадает с указанным чатом."
+
+msgid "advertise.error.preflight_target_type_mismatch"
+msgstr "Тип чата не соответствует типу задания."
+
+msgid "advertise.error.preflight_target_unavailable"
+msgstr "Цель недоступна боту."
+
+msgid "advertise.error.preflight_bot_not_admin"
+msgstr "Бот не является администратором целевого чата."
+
+msgid "advertise.error.preflight_bot_not_member"
+msgstr "Бот не состоит в целевом чате."
+
+msgid "advertise.error.preflight_reaction_updates_unavailable"
+msgstr "Обновления реакций недоступны. Выберите ручную проверку."
+
+msgid "advertise.error.preflight_telegram_unavailable"
+msgstr "Telegram временно недоступен. Повторите позже; Points не списаны."
+
+msgid "advertise.error.preflight_telegram_error"
+msgstr "Не удалось проверить цель в Telegram. Points не списаны."

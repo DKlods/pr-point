@@ -70,9 +70,35 @@ class TelegramCallError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class ChatMemberState:
+    """One chat-member snapshot, including admin rights when Telegram sends them.
+
+    ``getChatMember`` for an administrator returns a ``ChatMemberAdministrator``
+    object with per-right booleans. They are recorded so advertiser preflight can
+    explain what the bot may and may not do instead of treating every
+    administrator as fully privileged.
+    """
+
     status: str
     is_member: bool
     user_id: int
+    can_manage_chat: bool = False
+    can_invite_users: bool = False
+    can_restrict_members: bool = False
+    can_delete_messages: bool = False
+
+    @property
+    def is_admin(self) -> bool:
+        return self.status in ADMIN_STATUSES
+
+    @property
+    def admin_rights(self) -> tuple[str, ...]:
+        flags = (
+            ("can_manage_chat", self.can_manage_chat),
+            ("can_invite_users", self.can_invite_users),
+            ("can_restrict_members", self.can_restrict_members),
+            ("can_delete_messages", self.can_delete_messages),
+        )
+        return tuple(name for name, enabled in flags if enabled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +187,15 @@ def _member_state(member: object) -> ChatMemberState:
     is_member = bool(explicit) if explicit is not None else status in ALLOWED_MEMBER_STATUSES
     user = getattr(member, "user", None)
     user_id = int(getattr(user, "id", 0))
-    return ChatMemberState(status=status, is_member=is_member, user_id=user_id)
+    return ChatMemberState(
+        status=status,
+        is_member=is_member,
+        user_id=user_id,
+        can_manage_chat=bool(getattr(member, "can_manage_chat", False)),
+        can_invite_users=bool(getattr(member, "can_invite_users", False)),
+        can_restrict_members=bool(getattr(member, "can_restrict_members", False)),
+        can_delete_messages=bool(getattr(member, "can_delete_messages", False)),
+    )
 
 
 class AiogramTelegramGateway:

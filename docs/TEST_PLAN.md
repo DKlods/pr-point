@@ -741,3 +741,29 @@ Mocked Telegram responses are **not** counted as live verification.
 5. Tap Confirm, Pause, Resume, and Cancel twice quickly; verify no duplicate funding, refund, or notification.
 6. Switch RU/EN and verify every screen, error, limitation, and notification is localized with matching placeholders.
 7. Verify a second advertiser cannot open, pause, resume, or cancel the first advertiser's campaign by forging callback data.
+
+### 18.3 Phase 7 correction pass executed record (3 December 2026)
+
+| Layer / scenario | Test | Result |
+|---|---|---|
+| Unit — every statistic definition: total, completed, active, distinct pending review, failed, rejected subset, expired, cancelled, remaining capacity | `tests/test_phase7_corrections.py` | passed |
+| Real PostgreSQL — empty campaign reports full capacity and funded balance | `tests/test_phase7_corrections.py` | passed |
+| Real PostgreSQL — cancellation refund is visible in statistics | `tests/test_phase7_corrections.py` | passed |
+| Unit — preflight success, non-admin bot, target not found, bot removed, chat-type mismatch, URL mismatch, invite-link rejection | `tests/test_phase7_corrections.py` | passed |
+| Unit — reaction automatic gating, manual reaction without admin, Premium Boost admin requirement | `tests/test_phase7_corrections.py` | passed |
+| Real PostgreSQL — missing/mismatched/expired approval leaves an unfunded draft with no ledger row | `tests/test_phase7_corrections.py` | passed |
+| Real PostgreSQL — matching approval funds once; duplicate confirmation is idempotent without a new preflight | `tests/test_phase7_corrections.py` | passed |
+| Unit — automatic verification fails closed instead of silently switching to manual | `tests/test_phase7_corrections.py` | passed |
+| Unit — preview shows the actual target, instructions, total fee, and "not verified yet" note | `tests/test_phase7_corrections.py` | passed |
+| Unit — retention is informational in RU and EN | `tests/test_phase7_corrections.py` | passed |
+| Unit — public chat URLs accepted; invite, credential, non-Telegram, short `/c/`, extra-path, and malformed URLs rejected | `tests/test_phase7_corrections.py` | passed |
+| Unit — bot action public username rules; strict public view-post; Web App HTTPS preservation | `tests/test_phase7_corrections.py` | passed |
+| Existing Phase 7 financial and race suite | `tests/test_campaigns.py` | passed |
+| Full suite | `pytest -q` | **327 passed** |
+| Ruff | `ruff check .`, `ruff format --check .` | passed |
+| Babel | compile (ru, en) | catalogs compiled |
+| Alembic | `alembic upgrade head`, `alembic check` | passed; no schema change |
+| Live Telegram target preflight | real channel/group admin checks, reaction updates, boost prerequisites | **not executed — no controlled targets; only fake-adapter tests and one real `getMe` check** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+The correction suite uses a fake `TelegramGateway` for target checks. That is unit coverage, not live Telegram verification.

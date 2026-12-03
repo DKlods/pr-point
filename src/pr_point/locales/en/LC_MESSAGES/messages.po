@@ -255,7 +255,7 @@ msgid "earn.card.verification.view_post"
 msgstr "Verification: timed confirmation after a minimum delay. This is not proof that you read the post."
 
 msgid "earn.card.retention"
-msgstr "Keep the subscription: {days} days."
+msgstr "Advertiser-requested retention: {days} days. Retention is shown for information only and is not enforced by the bot."
 
 msgid "earn.card.retention.view_post"
 msgstr "Advertiser-requested retention: {days} days. Retention is shown for information only and is not enforced by the bot."
@@ -753,7 +753,7 @@ msgid "advertise.list.page"
 msgstr "Page {page} of {pages} · total {total}"
 
 msgid "advertise.list.item"
-msgstr "#{campaign_id} {title} — {status}; budget {budget} Points; completed {completed}/{capacity}"
+msgstr "#{campaign_id} {title} — {status}; budget {budget} Points; completed {completed}/{capacity}; active {active}; pending review {pending}; failed {failed}; expired {expired}; available {remaining}"
 
 msgid "advertise.detail.title"
 msgstr "Campaign #{campaign_id}"
@@ -1065,7 +1065,7 @@ msgid "notify.campaign.cancelled"
 msgstr "Campaign #{campaign_id} was cancelled. Refunded: {amount} Points."
 
 msgid "advertise.preview.added_costs"
-msgstr "Additional costs: 0 Points"
+msgstr "Additional costs: 0 Points (all fees are included in the budget)"
 
 msgid "advertise.pause_reason.owner_paused"
 msgstr "paused by the owner"
@@ -1090,3 +1090,144 @@ msgstr "paused by an administrator"
 
 msgid "advertise.pause_reason.cancellation_pending"
 msgstr "cancellation pending"
+
+msgid "advertise.preview.name"
+msgstr "Name: {title}"
+
+msgid "advertise.preview.target_note"
+msgstr "The target is shown as entered and is not verified yet. It is checked when you confirm if that task type requires a live check."
+
+msgid "advertise.preview.instructions"
+msgstr "Instructions: {instructions}"
+
+msgid "advertise.preview.verification"
+msgstr "Verification: {mode}"
+
+msgid "advertise.preview.fee_total"
+msgstr "Platform fee for the whole budget: {fee} Points"
+
+msgid "advertise.retention.none"
+msgstr "Retention: not set."
+
+msgid "advertise.retention.informational"
+msgstr "Advertiser-requested retention: {days} days. This condition is shown to performers for information only; the bot does not enforce it or hold the reserve for it."
+
+msgid "advertise.retention.informational_detail"
+msgstr "Advertiser-requested retention: {days} days. Retention enforcement is not enabled: the period is shown to performers for information only."
+
+msgid "advertise.detail.instructions"
+msgstr "Instructions: {instructions}"
+
+msgid "advertise.detail.verification"
+msgstr "Verification: {mode}"
+
+msgid "advertise.detail.funded"
+msgstr "Initially funded: {amount} Points"
+
+msgid "advertise.detail.remaining"
+msgstr "Available capacity: {remaining}"
+
+msgid "advertise.detail.attempts"
+msgstr "Total attempts: {count}"
+
+msgid "advertise.detail.active"
+msgstr "In progress: {count}"
+
+msgid "advertise.detail.failed"
+msgstr "Failed attempts: {count}"
+
+msgid "advertise.detail.rejected"
+msgstr "Manually rejected: {count}"
+
+msgid "advertise.detail.expired"
+msgstr "Expired: {count}"
+
+msgid "advertise.detail.cancelled"
+msgstr "Cancelled: {count}"
+
+msgid "advertise.detail.premium"
+msgstr "Premium only: {value}"
+
+msgid "advertise.verification.automatic"
+msgstr "automatic Telegram verification"
+
+msgid "advertise.verification.timed_confirmation"
+msgstr "timed confirmation"
+
+msgid "advertise.verification.manual"
+msgstr "manual screenshot review"
+
+msgid "advertise.verification.web_app"
+msgstr "Mini App verification"
+
+msgid "advertise.verification.integration"
+msgstr "external integration"
+
+msgid "advertise.limitation.retention_informational"
+msgstr "retention is informational and is not enforced"
+
+msgid "advertise.wizard.verification.prompt"
+msgstr "How should completion be verified?"
+
+msgid "advertise.wizard.verification.automatic"
+msgstr "Automatic verification"
+
+msgid "advertise.wizard.verification.manual"
+msgstr "Manual screenshot review"
+
+msgid "advertise.wizard.verification.automatic_hint"
+msgstr "Automatic verification is available. If you choose manual review, the performer sends a screenshot and the campaign owner decides."
+
+msgid "advertise.wizard.verification.manual_only_hint"
+msgstr "Automatic verification is unavailable in this deployment. Only manual screenshot review can be selected."
+
+msgid "advertise.error.verification_unavailable"
+msgstr "Automatic verification is unavailable. Choose manual review."
+
+msgid "advertise.error.preflight_required"
+msgstr "The Telegram target must be checked before funding."
+
+msgid "advertise.error.preflight_mismatch"
+msgstr "The target check does not match the campaign. Confirm again."
+
+msgid "advertise.error.preflight_expired"
+msgstr "The target check has expired. Confirm the campaign again."
+
+msgid "advertise.error.preflight_invalid"
+msgstr "The target check result is invalid."
+
+msgid "advertise.error.preflight_unavailable"
+msgstr "Target checking is temporarily unavailable. The campaign was not created and no Points were taken."
+
+msgid "advertise.error.preflight_target_not_found"
+msgstr "The target was not found in Telegram."
+
+msgid "advertise.error.preflight_target_invalid"
+msgstr "The Telegram target is invalid."
+
+msgid "advertise.error.preflight_target_url_invalid"
+msgstr "The target link is not a public Telegram link."
+
+msgid "advertise.error.preflight_target_url_mismatch"
+msgstr "The public link does not match the supplied chat."
+
+msgid "advertise.error.preflight_target_type_mismatch"
+msgstr "The chat type does not match the task type."
+
+msgid "advertise.error.preflight_target_unavailable"
+msgstr "The target is unavailable to the bot."
+
+msgid "advertise.error.preflight_bot_not_admin"
+msgstr "The bot is not an administrator of the target chat."
+
+msgid "advertise.error.preflight_bot_not_member"
+msgstr "The bot is not a member of the target chat."
+
+msgid "advertise.error.preflight_reaction_updates_unavailable"
+msgstr "Reaction updates are unavailable. Choose manual review."
+
+msgid "advertise.error.preflight_telegram_unavailable"
+msgstr "Telegram is temporarily unavailable. Try again later; no Points were taken."
+
+msgid "advertise.error.preflight_telegram_error"
+msgstr "The target could not be checked in Telegram. No Points were taken."

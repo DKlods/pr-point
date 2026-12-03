@@ -89,11 +89,17 @@ model.
   and boost checks. A public `t.me` URL may be supplied alongside it. This is
   honest: the bot cannot safely invent a chat id from a username without a
   live Telegram lookup.
-- **Web App automatic mode** is selected only when the deployment already has
+- **Web App automatic mode** is selectable only when the deployment has
   `WEB_APP_ENABLED`, a bot token, and an attestation secret. Otherwise the
-  wizard creates a manual screenshot task.
-- **Reaction automatic mode** is selected only when the deployment explicitly
-  requests `message_reaction` updates. Otherwise it is manual.
+  wizard offers manual screenshot review as an explicit choice; it never
+  silently downgrades.
+- **Reaction automatic mode** is selectable only when the deployment explicitly
+  requests `message_reaction` updates. Otherwise the wizard offers manual review
+  as an explicit choice; it never silently downgrades.
+- **Retention is Option A (informational only).** The requested period is stored
+  and shown to performers, and both advertiser and performer copy state that the
+  bot does not enforce it or hold a reservation for it. A multi-day hold remains
+  a separate future phase.
 - **Draft persistence:** a draft row is created in the same transaction as
   final confirmation. If funding fails, the transaction rolls back. The bot
   wizard keeps pre-confirmation values in FSM storage and does not reserve
@@ -132,3 +138,39 @@ model.
 `uv lock --check`, `uv sync --frozen --all-extras`, Ruff check/format, Babel
 RU/EN compilation, Alembic upgrade/check, full pytest, and repeated
 concurrency tests.
+
+## 7. Correction pass (3 December 2026)
+
+The first Phase 7 implementation was audited against the live requirement set
+and corrected additively:
+
+- **Statistics** now use a `CampaignStats` value object and expose total,
+  completed, active, pending-review, failed, rejected, expired, and cancelled
+  counts, remaining capacity, initial funded budget, unreserved escrow, active
+  reservations, spent, and refunded. Rejected attempts are a distinct subset of
+  failed attempts, and pending reviews count distinct attempts even when one
+  attempt has several submissions.
+- **Telegram preflight** was added in `application/target_preflight.py` and is
+  enforced in `confirm_draft`/`create_and_fund` after the Telegram calls have
+  completed but before the ledger transaction. The approval binds task type,
+  chat id, public URL, verifier mode, chat type, and a short time window; the
+  funding transaction revalidates it. A failed or missing preflight leaves the
+  campaign as an unfunded draft.
+- **Target validation** is task-type-specific: channel/group URLs must be public
+  Telegram URLs, invite/credential/non-Telegram/short `/c/` forms are rejected,
+  `view_post` keeps strict public-post rules, `bot_action` requires a public bot
+  username, and Web App HTTPS origins are preserved.
+- **Preview accuracy** now shows the actual target, title, instructions,
+  verification method, per-completion fee, total fee, capacity, budget, reserve,
+  countries, Premium flag, retention status, limitations, and a "not verified
+  until preflight" note.
+- **Verification choice** is an explicit wizard step for reaction and Web App,
+  and `verifier_mode_for` fails closed with `verification_unavailable` instead
+  of silently switching to manual.
+- **Localization** adds the required RU/EN keys and replaces the previously
+  garbled Russian pause-reason and extra-cost strings. Performer retention copy
+  no longer implies enforcement.
+
+Live Telegram target preflight (real channel/group admin checks, reaction
+updates, and boost prerequisites) was not executed; unit tests use a fake
+adapter and the real `getMe` call only proved token validity.

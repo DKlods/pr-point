@@ -16,6 +16,12 @@ from pr_point.application.campaigns import (
     parse_target,
 )
 from pr_point.application.earn import COUNTRY_CHOICES
+from pr_point.application.target_preflight import (
+    TargetPreflightError,
+    TargetPreflightRequest,
+    TargetPreflightService,
+    requires_target_preflight,
+)
 from pr_point.bot.callbacks import (
     AdvertiseCallback,
     WizardCallback,
@@ -37,20 +43,24 @@ from pr_point.bot.screens import (
     render_task_type_selection,
     render_wizard_premium,
     render_wizard_text_prompt,
+    render_wizard_verification,
     task_type_keyboard,
     wizard_premium_keyboard,
     wizard_skip_keyboard,
     wizard_value_keyboard,
+    wizard_verification_keyboard,
 )
 from pr_point.core.config import Settings
 from pr_point.core.i18n import translate
-from pr_point.domain.enums import TaskType
+from pr_point.domain.enums import TaskType, VerifierMode
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+from pr_point.infrastructure.telegram import AiogramTelegramGateway, TelegramGateway
 
 TEXT_STEPS = frozenset({"target", "instructions", "gross", "budget", "countries", "retention"})
 STEP_ORDER: tuple[str, ...] = (
     "type",
     "target",
+    "verification",
     "instructions",
     "gross",
     "budget",
@@ -59,6 +69,7 @@ STEP_ORDER: tuple[str, ...] = (
     "retention",
     "preview",
 )
+VERIFICATION_TASK_TYPES = frozenset({"reaction", "web_app"})
 
 
 class AdvertiseStates(StatesGroup):
@@ -83,6 +94,19 @@ def _campaign_service(session: AsyncSession, settings: Settings | None = None) -
     )
 
 
+def _preview_service(settings: Settings | None = None) -> CampaignService:
+    config = _settings(settings)
+    return CampaignService(
+        None,  # type: ignore[arg-type]
+        reaction_updates_enabled=config.reaction_updates_enabled,
+        web_app_auto_enabled=(
+            config.web_app_enabled
+            and config.bot_token_value is not None
+            and config.web_app_attestation_configured
+        ),
+    )
+
+
 def _error_text(exc: CampaignError, locale: str) -> str:
     key = f"advertise.error.{exc.code}"
     text = translate(key, locale=locale)
@@ -91,17 +115,60 @@ def _error_text(exc: CampaignError, locale: str) -> str:
     return text
 
 
-def _next_step(step: str) -> str:
-    index = STEP_ORDER.index(step)
-    return STEP_ORDER[min(index + 1, len(STEP_ORDER) - 1)]
+def _preflight_error_text(exc: TargetPreflightError, locale: str) -> str:
+    key = f"advertise.error.preflight_{exc.code}"
+    text = translate(key, locale=locale)
+    if text == key:
+        return translate("advertise.error.preflight_unavailable", locale=locale)
+    return text
 
 
-def _previous_step(step: str) -> str:
-    index = STEP_ORDER.index(step)
-    return STEP_ORDER[max(index - 1, 0)]
+def _gateway(
+    telegram_gateway: TelegramGateway | None,
+    bot,
+    settings: Settings | None,
+) -> TelegramGateway | None:
+    """Return a real adapter or fail closed; never fake a successful check."""
+    if telegram_gateway is not None:
+        return telegram_gateway
+    if bot is not None and _settings(settings).bot_token_value is not None:
+        return AiogramTelegramGateway(bot)
+    return None
+
+
+def _automatic_verification_available(task_type: str | None, settings: Settings | None) -> bool:
+    config = _settings(settings)
+    if task_type == "reaction":
+        return config.reaction_updates_enabled
+    if task_type == "web_app":
+        return _web_app_auto_enabled(settings)
+    return False
+
+
+def _step_sequence(task_type: str | None, settings: Settings | None) -> list[str]:
+    steps = list(STEP_ORDER)
+    if task_type not in VERIFICATION_TASK_TYPES:
+        steps.remove("verification")
+    return steps
+
+
+def _next_step(step: str, task_type: str | None = None, settings: Settings | None = None) -> str:
+    steps = _step_sequence(task_type, settings)
+    index = steps.index(step)
+    return steps[min(index + 1, len(steps) - 1)]
+
+
+def _previous_step(
+    step: str, task_type: str | None = None, settings: Settings | None = None
+) -> str:
+    steps = _step_sequence(task_type, settings)
+    index = steps.index(step)
+    return steps[max(index - 1, 0)]
 
 
 def _draft_from_data(data: dict, locale: str) -> CampaignDraft:
+    choice = data.get("verification")
+    verification_mode = VerifierMode(choice) if choice in {"automatic", "manual"} else None
     return CampaignDraft(
         task_type=TaskType(data["task_type"]),
         target_raw=data["target_raw"],
@@ -112,6 +179,7 @@ def _draft_from_data(data: dict, locale: str) -> CampaignDraft:
         premium_only=bool(data.get("premium", False)),
         countries=tuple(data.get("countries", ())),
         retention_days=data.get("retention"),
+        verification_mode=verification_mode,
     )
 
 
@@ -127,12 +195,15 @@ async def _render_step(
         return render_task_type_selection(locale), False
     if step == "premium":
         return render_wizard_premium(locale), False
+    if step == "verification":
+        return (
+            render_wizard_verification(
+                _automatic_verification_available(task_type, settings), locale
+            ),
+            False,
+        )
     if step == "preview":
-        preview = CampaignService(
-            None,  # type: ignore[arg-type]
-            reaction_updates_enabled=_settings(settings).reaction_updates_enabled,
-            web_app_auto_enabled=_web_app_auto_enabled(settings),
-        ).preview(_draft_from_data(data, locale))
+        preview = _preview_service(settings).preview(_draft_from_data(data, locale))
         return render_campaign_preview(preview, locale), False
     if step in {"countries", "retention"}:
         return render_wizard_text_prompt(step, task_type, locale), True
@@ -157,7 +228,7 @@ async def _send_step(
     settings: Settings | None = None,
 ) -> None:
     text, expects_text = await _render_step(step, data, locale, settings)
-    keyboard = _step_keyboard(step, locale, message.from_user.id)
+    keyboard = _step_keyboard(step, locale, message.from_user.id, data.get("task_type"), settings)
     await state.update_data(step=step)
     await state.set_state(
         AdvertiseStates.waiting_value if expects_text else AdvertiseStates.waiting_choice
@@ -165,11 +236,23 @@ async def _send_step(
     await message.answer(text, reply_markup=keyboard)
 
 
-def _step_keyboard(step: str, locale: str, telegram_id: int):
+def _step_keyboard(
+    step: str,
+    locale: str,
+    telegram_id: int,
+    task_type: str | None = None,
+    settings: Settings | None = None,
+):
     if step == "type":
         return task_type_keyboard(locale, telegram_id)
     if step == "premium":
         return wizard_premium_keyboard(locale, telegram_id)
+    if step == "verification":
+        return wizard_verification_keyboard(
+            locale,
+            telegram_id,
+            automatic_available=_automatic_verification_available(task_type, settings),
+        )
     if step == "preview":
         return preview_keyboard(locale, telegram_id)
     if step in {"countries", "retention"}:
@@ -186,7 +269,7 @@ async def _edit_step(
     settings: Settings | None = None,
 ) -> None:
     text, expects_text = await _render_step(step, data, locale, settings)
-    keyboard = _step_keyboard(step, locale, callback.from_user.id)
+    keyboard = _step_keyboard(step, locale, callback.from_user.id, data.get("task_type"), settings)
     await state.update_data(step=step)
     await state.set_state(
         AdvertiseStates.waiting_value if expects_text else AdvertiseStates.waiting_choice
@@ -415,6 +498,8 @@ async def handle_wizard_callback(
     locale: str = "ru",
     state: FSMContext | None = None,
     settings: Settings | None = None,
+    telegram_gateway: TelegramGateway | None = None,
+    bot=None,
 ) -> None:
     if (
         user is None
@@ -445,6 +530,15 @@ async def handle_wizard_callback(
         await _edit_step(callback, state, "target", await state.get_data(), locale, settings)
         await callback.answer()
         return
+    if action == "verification":
+        if step != "verification":
+            await callback.answer()
+            return
+        await state.update_data(verification=callback_data.value)
+        next_step = _next_step("verification", data.get("task_type"), settings)
+        await _edit_step(callback, state, next_step, await state.get_data(), locale, settings)
+        await callback.answer()
+        return
     if action == "premium":
         if step != "premium":
             await callback.answer()
@@ -466,7 +560,7 @@ async def handle_wizard_callback(
         if step == "type":
             await edit_advertise_home(callback, locale, state)
         else:
-            previous = _previous_step(step)
+            previous = _previous_step(step, data.get("task_type"), settings)
             await _edit_step(callback, state, previous, data, locale, settings)
         await callback.answer()
         return
@@ -476,9 +570,49 @@ async def handle_wizard_callback(
             return
         try:
             draft = _draft_from_data(data, locale)
+            preview = _preview_service(settings).preview(draft)
+        except CampaignError as exc:
+            await callback.answer(_error_text(exc, locale), show_alert=True)
+            return
+        except KeyError, ValueError:
+            await callback.answer(
+                translate("advertise.error.unavailable", locale=locale), show_alert=True
+            )
+            return
+        approval = None
+        if requires_target_preflight(preview.task_type):
+            if preview.target_chat_id is None:
+                await callback.answer(
+                    _error_text(CampaignError("invalid_target"), locale), show_alert=True
+                )
+                return
+            client = _gateway(telegram_gateway, bot, settings)
+            if client is None:
+                await callback.answer(
+                    translate("advertise.error.preflight_unavailable", locale=locale),
+                    show_alert=True,
+                )
+                return
+            config = _settings(settings)
+            try:
+                approval = await TargetPreflightService(
+                    client,
+                    reaction_updates_enabled=config.reaction_updates_enabled,
+                ).verify(
+                    TargetPreflightRequest(
+                        task_type=preview.task_type,
+                        chat_id=preview.target_chat_id,
+                        target_url=preview.target_url,
+                        verification_mode=preview.verification_mode,
+                    )
+                )
+            except TargetPreflightError as exc:
+                await callback.answer(_preflight_error_text(exc, locale), show_alert=True)
+                return
+        try:
             async with UnitOfWork(session_factory) as uow:
                 campaign = await _campaign_service(uow.session, settings).create_and_fund(
-                    user.id, draft, creation_key=data["creation_key"]
+                    user.id, draft, creation_key=data["creation_key"], preflight=approval
                 )
                 campaign_id = campaign.id
         except CampaignError as exc:
@@ -562,5 +696,5 @@ async def handle_wizard_text(
         await message.answer(_error_text(CampaignError(code), locale))
         return
 
-    next_step = _next_step(step)
+    next_step = _next_step(step, data.get("task_type"), settings)
     await _send_step(message, state, next_step, await state.get_data(), locale, settings)

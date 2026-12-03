@@ -3,7 +3,7 @@
 **Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (1 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, and fail-closed Premium Boost checks. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
+**Implementation state (3 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, fail-closed Premium Boost checks, advertiser campaign preflight for target existence/access/admin rights, task-type URL validation, and explicit verification-mode selection. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
 
 ---
 
@@ -497,9 +497,10 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 
 ### 16.4 Input handling
 
-- Targets are normalized without a live Telegram call. Public `t.me` post links are accepted only for view/reaction; invite links, `tg://`, credentials, fragments, and non-Telegram hosts are rejected.
+- Targets are normalized for syntax first and checked live by preflight for chat-based task types.
+- Channel/group URLs must be public `t.me`/`telegram.me` links without credentials, fragments, invite paths, short `/c/` paths, or extra path segments. `view_post` keeps strict public-post validation; `bot_action` accepts only public bot usernames; Web App targets require HTTPS.
 - Chat-based task types require the numeric Telegram chat id used for membership/boost checks; the wizard does not invent a chat id from a username.
-- Web App targets require HTTPS and are created in manual mode unless `WEB_APP_ENABLED`, a bot token, and an attestation secret are configured.
+- Web App automatic mode is offered only when `WEB_APP_ENABLED`, a bot token, and an attestation secret are configured. In other cases manual review is an explicit choice, never a silent downgrade.
 - Instructions, title, country list, gross cost, budget, and retention are bounded and validated before any database write.
 - User text is rendered as plain text, never as Telegram HTML parsed from advertiser input.
 
@@ -509,8 +510,17 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Each notification has a deterministic idempotency key; the outbox unique constraint prevents duplicate sends.
 - Delivery failure leaves the outbox row retryable and never rolls back committed financial or lifecycle work.
 
-### 16.6 Verification and limitations
+### 16.6 Telegram preflight boundary
+
+- `TargetPreflightService` performs `getChat` and `getChatMember` calls **outside** any database transaction, so slow Telegram responses cannot hold locks.
+- It verifies target existence and access, numeric chat id, expected chat type, public URL/username consistency, administrator status where task type requires it, reaction-update availability for automatic reactions, and Premium Boost prerequisites.
+- The returned approval carries task type, chat id, URL, verification mode, chat type, bot status, and check time. `confirm_draft` revalidates all of those against the persisted campaign and enforces a 10-minute TTL with a 2-minute skew before any funding entry.
+- A missing adapter, missing approval, mismatch, stale approval, or Telegram failure leaves the campaign `draft`, posts no ledger transaction, and creates no task publication.
+- Reacting or boosting manually still requires an accessible target but not administrator rights. Automatic reaction requires `message_reaction` updates; automatic Premium Boost requires admin access to `getUserChatBoosts`.
+
+### 16.7 Verification and limitations
 
 - `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
-- Full suite: **295 passed** with real PostgreSQL 18.7 and Redis 8.10.3.
-- Live Telegram channel/group/reaction/boost/Mini App verification was **not executed**: no bot token, controlled public test chat/channel, boosted channel, or attestation endpoint was available. No CI pass is claimed.
+- Full suite: **327 passed** with real PostgreSQL 18.7 and Redis 8.10.3.
+- Preflight unit tests use a fake `TelegramGateway`; the real `getMe` call succeeded once but the full live target flow (real channel/group admin checks, reaction updates, boost prerequisites) was **not executed**. No CI pass is claimed.
+- Retention is informational only: no multi-day hold or enforcement exists in this phase.

@@ -536,6 +536,46 @@
 
 **Consequences:** Detail pages issue a few bounded aggregate queries per campaign. Pagination limits the list to a small page, so the cost stays bounded; a future analytics phase can add read models without changing the financial source of truth.
 
+### ADR-086 — Chat targets require a live preflight before funding
+
+**Decision:** For `subscribe_channel`, `subscribe_group`, `reaction`, and `premium_boost`, the wizard calls `TargetPreflightService` after Telegram returns the target and before opening the funding transaction. The service checks target existence/access, numeric chat id, chat type, public URL/username consistency, bot administrator status where required, reaction-update availability, and Premium Boost prerequisites. The resulting short-lived approval is revalidated inside the funding transaction against the persisted task type, chat id, URL, verification mode, and chat type.
+
+**Why:** A campaign that pays performers for an inaccessible target or a bot without the required rights wastes escrow and produces unverifiable work. Telegram calls can block; holding database locks across them risks long transactions and deadlocks.
+
+**Consequences:** A failed preflight, missing adapter, stale approval, or mismatched approval leaves the campaign as an unfunded draft and moves no Points. Duplicate confirmation of an already-active campaign remains idempotent and does not require a new preflight. Approval lifetime is 10 minutes with a 2-minute clock-skew allowance.
+
+### ADR-087 — Target URL validation is task-type-specific
+
+**Decision:** `parse_target` accepts public Telegram channel/group URLs only (no invite links, credentials, non-Telegram hosts, short `/c/` links, or extra path segments). `view_post` keeps strict public-post validation. `bot_action` accepts only public bot usernames. Web App HTTPS URLs are preserved. Channel/group task input still requires the numeric chat id.
+
+**Why:** Arbitrary URLs can leak private invite secrets, cannot be matched to a chat id, or point at content the bot cannot verify. Task-specific rules make the accepted input predictable and safe.
+
+**Consequences:** Invite-only channels/groups cannot be advertised in this phase. A public URL is optional when the chat id is present, but if supplied it must match the chat username during preflight.
+
+### ADR-088 — Verification mode is an explicit choice, never a silent fallback
+
+**Decision:** When reaction updates or Web App attestation are unavailable, `verifier_mode_for` raises `verification_unavailable` unless the advertiser explicitly selected manual review. The wizard renders a separate verification step for reaction and Web App and persists the choice.
+
+**Why:** Silently downgrading an automatic check to screenshot review changes cost, fraud exposure, and the advertiser's expectations without consent.
+
+**Consequences:** A deployment without automatic capability can still advertise those task types, but only through an explicit manual choice that the preview shows. Subscribe and Premium Boost remain automatic-only for now.
+
+### ADR-089 — Retention is informational only (Option A)
+
+**Decision:** The advertiser-requested retention period is stored and shown to performers, but the bot does not enforce it, does not hold the reservation for it, and does not verify that the subscription/reaction persisted for the period. Both advertiser and performer copy state this.
+
+**Why:** A real multi-day hold needs a separate lifecycle, worker, dispute path, and enforcement evidence. Presenting the period as enforced before that exists would be dishonest and could create financial expectations the system cannot meet.
+
+**Consequences:** Advertisers may get less retention value than a fully enforced product. A future phase can add enforcement without changing the stored field.
+
+### ADR-090 — Statistics distinguish every attempt state
+
+**Decision:** Campaign statistics are PostgreSQL-derived and expose total attempts, settled completions, active attempts, distinct attempts with pending review, failed attempts, rejected attempts, expired, cancelled, remaining capacity, initial funded budget, unreserved escrow, active reservations, spent, and refunded. Rejected attempts are failed attempts whose failure code starts with `manual_reject:` and are shown separately as a subset. Remaining capacity subtracts settled completions and active reservations from maximum completions.
+
+**Why:** Advertisers need to know whether work is complete, still running, waiting for review, failed, rejected, expired, cancelled, or still available. Counting submissions rather than distinct attempts would overstate pending review, and ignoring active reservations would overstate available capacity.
+
+**Consequences:** The list/detail queries use conditional aggregates over attempts and completions. They remain bounded by pagination and never depend on Redis or in-memory counters.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

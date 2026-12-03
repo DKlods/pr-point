@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 6 complete — final hardening applied
-**Last updated:** 1 December 2026
+**Current phase:** Phase 7 complete — correction pass applied
+**Last updated:** 3 December 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 has not started.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics.
 
 ---
 
@@ -20,7 +20,7 @@
 | **Phase 4** | Channel/group subscription Earn workflows, `getChatMember`, attempts/escrow, settlement/release, permission-loss pause, hide/report, rate limits | **Complete — review pending** |
 | **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
 | **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — final hardening applied** |
-| Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | Not started |
+| Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | **Complete — correction pass applied** |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Not started |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | Not started |
 | Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | Not started |
@@ -1058,12 +1058,49 @@ Do not add later-phase workflows before their recorded phases.
 ### 18.4 Verification
 
 - `uv lock --check`, `uv sync --frozen --all-extras`, `ruff check .`, `ruff format --check .`, Babel compile (ru/en), `alembic upgrade head`, and `alembic check` passed.
-- Full suite: **295 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3.
+- Full suite: **327 passed** on Python 3.14.10 with real PostgreSQL 18.7 and Redis 8.10.3.
 - Phase 7 concurrency tests cover duplicate confirmation, last-capacity start, pause/start, cancellation/start, duplicate cancellation, settlement/completion, and duplicate/stale/forged callbacks.
 
 ### 18.5 Honest limitations
 
-- Live Telegram channel/group/reaction/boost/Mini App verification was **not executed**: no bot token, controlled public test chat/channel, boosted channel, or attestation endpoint was available.
-- Chat-based task types require the numeric Telegram chat id because the bot has no live `get_chat`/permission lookup in this environment.
-- `bot_action` and, without deployment flags, `reaction`/`web_app` use manual screenshot review; the preview says so.
+- Live Telegram channel/group/reaction/boost/Mini App verification was **not executed**: no controlled public test chat/channel, boosted channel, or attestation endpoint was available. Preflight is covered by unit tests with a fake adapter; the real `getMe` call succeeded once, but the full target flow is not claimed as live-tested.
+- Chat-based task types require the numeric Telegram chat id and a live `getChat`/`getChatMember` preflight before funding.
+- `bot_action` always uses manual screenshot review; `reaction`/`web_app` use manual review only when the advertiser explicitly selects it or the deployment lacks the automatic capability. Automatic verification is never silently downgraded to manual.
+- Retention is informational only (Option A): the advertiser-requested period is shown to performers and is not enforced or held by the bot.
 - GitHub Actions CI was not executed locally; no CI pass is claimed.
+
+---
+
+## 19. Phase 7 correction pass — campaign readiness and statistics
+
+**Status:** implemented and verified locally; live Telegram target verification not executed.
+
+### 19.1 Statistics
+
+All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get_campaign` and `list_campaigns` expose:
+
+- total attempts: every `task_attempts` row for the campaign's tasks, counted by unique attempt id.
+- successful completions: `task_completions` with `status = settled`.
+- active attempts: statuses `started`, `waiting`, `submitted`, `pending_retention`.
+- pending manual reviews: distinct attempts with at least one `pending_review` submission.
+- failed attempts: attempts with `status = failed`.
+- rejected attempts: failed attempts whose `failure_code` starts with `manual_reject:` (a subset of failed).
+- expired and cancelled attempts: attempt statuses `expired` and `cancelled`.
+- remaining capacity: `max(0, max_completions - settled_completions - active_attempts)`.
+- initially funded budget: confirmed `campaign_funding_operations` total.
+- unreserved escrow: the campaign escrow wallet balance.
+- active reservations: sum of `reserved_amount` for active attempts.
+- spent: sum of settled completion `gross_cost`.
+- refunded: sum of `campaign_refund_operations.amount`.
+
+### 19.2 Preflight
+
+`TargetPreflightService` runs before the funding transaction for `subscribe_channel`, `subscribe_group`, `reaction`, and `premium_boost`. It verifies that the target exists and is accessible, uses a valid numeric chat id, matches the expected chat type, has a bot administrator where required, matches any public URL username, and satisfies reaction-update or Premium Boost prerequisites. The approval is time-bounded and revalidated inside the funding transaction against the persisted task type, chat id, URL, verification mode, and chat type. No database transaction is held open during Telegram calls. A failed preflight or missing adapter leaves the campaign as an unfunded draft and moves no Points.
+
+### 19.3 Preview, validation, and retention
+
+- Preview shows the actual target (not the title), title, exact instructions, verification method, performer reward, gross cost, per-completion fee, total fee, capacity, total budget, total reserve, countries, premium-only flag, retention status, limitations, and a note that the target is not verified until a required preflight succeeds.
+- Public Telegram channel/group URLs reject invite links, credentials, non-Telegram hosts, short `/c/` links, and extra path segments. `view_post` keeps strict public-post validation; `bot_action` accepts only public bot usernames; Web App HTTPS URLs are preserved.
+- Automatic verification is capability-gated. When automatic is unavailable, the wizard offers only manual review; it never silently downgrades. An explicit manual choice is persisted and shown in preview.
+- Retention is Option A, informational only. Advertiser and performer copy both state that the period is shown for information and is not enforced by the bot.
+

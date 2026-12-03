@@ -145,7 +145,8 @@ def test_page_rendering_uses_pages_not_total_and_category_empty_states() -> None
 def test_card_shows_start_or_check_and_all_task_details() -> None:
     fresh = render_task_card(card(), "en")
     assert "Reward: 90 Points" in fresh
-    assert "Keep the subscription: 3 days." in fresh
+    assert "Advertiser-requested retention: 3 days." in fresh
+    assert "not enforced by the bot" in fresh
     assert "Available to: Russia" in fresh
     assert "Press “Start task”" in fresh
 

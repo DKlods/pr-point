@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.campaign_finance import (
@@ -28,11 +28,17 @@ from pr_point.application.earn import (
     category_for,
     post_message_id,
     safe_post_url,
-    safe_target_url,
     safe_web_app_url,
 )
 from pr_point.application.outbox import enqueue_notification
+from pr_point.application.target_preflight import (
+    PREFLIGHT_CLOCK_SKEW_SECONDS,
+    TARGET_PREFLIGHT_TTL_SECONDS,
+    TargetPreflightApproval,
+    requires_target_preflight,
+)
 from pr_point.domain.enums import (
+    AttemptStatus,
     CampaignStatus,
     CampaignTargetType,
     CompletionStatus,
@@ -113,6 +119,21 @@ TERMINAL_CAMPAIGN_STATUSES = frozenset(
 _ACTIVE_ATTEMPT_STATUSES = ACTIVE_ATTEMPT_STATUSES
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{4,32}$")
 _NUMERIC_RE = re.compile(r"^-?[0-9]{4,20}$")
+_TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "www.telegram.me"})
+_RESERVED_TELEGRAM_PATHS = frozenset(
+    {
+        "addstickers",
+        "addemoji",
+        "c",
+        "iv",
+        "joinchat",
+        "proxy",
+        "s",
+        "share",
+        "socks",
+        "setlanguage",
+    }
+)
 
 
 class CampaignError(Exception):
@@ -145,6 +166,7 @@ class CampaignDraft:
     premium_only: bool = False
     countries: tuple[str, ...] = ()
     retention_days: int | None = None
+    verification_mode: VerifierMode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +205,31 @@ class CampaignActionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class CampaignStats:
+    """PostgreSQL-derived campaign counters.
+
+    Every count is computed from persisted rows. No Redis or in-memory counter is
+    used. ``rejected_attempts`` is a subset of ``failed_attempts``: it counts
+    attempts whose failure code starts with ``manual_reject:``.
+    """
+
+    escrow_available: int = 0
+    reserved: int = 0
+    spent: int = 0
+    refunded: int = 0
+    completed_count: int = 0
+    pending_reviews: int = 0
+    total_attempts: int = 0
+    active_attempts: int = 0
+    failed_attempts: int = 0
+    rejected_attempts: int = 0
+    expired_attempts: int = 0
+    cancelled_attempts: int = 0
+    remaining_capacity: int = 0
+    funded_total: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class CampaignSummary:
     campaign_id: int
     title: str
@@ -201,6 +248,14 @@ class CampaignSummary:
     created_at: datetime
     expires_at: datetime | None
     cancellation_requested_at: datetime | None
+    total_attempts: int = 0
+    active_attempts: int = 0
+    failed_attempts: int = 0
+    rejected_attempts: int = 0
+    expired_attempts: int = 0
+    cancelled_attempts: int = 0
+    remaining_capacity: int = 0
+    funded_total: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +275,9 @@ class CampaignDetail:
     countries: tuple[str, ...]
     pause_reason: str | None
     tasks: tuple[CampaignTaskView, ...]
+    verification_mode: VerifierMode = VerifierMode.AUTOMATIC
+    retention_days: int | None = None
+    premium_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,22 +300,61 @@ class CampaignPage:
         return self.page > 1
 
 
-def _username_from(raw: str) -> str | None:
-    value = raw.strip()
-    if value.startswith("@"):
-        candidate = value[1:]
-        return candidate if _USERNAME_RE.match(candidate) else None
-    safe = safe_target_url(value)
+def _public_chat_url(value: str) -> str | None:
+    """Return a public Telegram channel/group URL, or ``None``.
+
+    The advertiser wizard must never persist an invite link, a credential-bearing
+    URL, a non-Telegram host, a short ``/c/`` link, or a URL with extra path
+    segments. Those forms either leak a private secret or cannot be matched to a
+    numeric chat id during preflight.
+    """
+    if not value or any(char.isspace() for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in {"http", "https"} or host not in _TELEGRAM_HOSTS:
+        return None
+    if parts.username or parts.password or parts.fragment:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port not in (None, 80, 443):
+        return None
+    if "invite" in (parts.query or "").lower():
+        return None
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) != 1:
+        return None
+    candidate = segments[0]
+    if candidate.lower() in _RESERVED_TELEGRAM_PATHS:
+        return None
+    if _USERNAME_RE.match(candidate) is None:
+        return None
+    return value
+
+
+def _chat_username_from_url(value: str) -> str | None:
+    safe = _public_chat_url(value)
     if safe is None:
         return None
-    host = (urlsplit(safe).hostname or "").lower()
-    if host not in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
+    segments = [segment for segment in urlsplit(safe).path.split("/") if segment]
+    return segments[0] if len(segments) == 1 else None
+
+
+def _bot_username_from(raw: str) -> str | None:
+    """Return a valid public Telegram bot username, never a generic link."""
+    value = raw.strip()
+    candidate = value[1:] if value.startswith("@") else _chat_username_from_url(value)
+    if candidate is None or _USERNAME_RE.match(candidate) is None:
         return None
-    parts = urlsplit(safe).path.strip("/").split("/")
-    if len(parts) != 1:
+    if not candidate.lower().endswith("bot"):
         return None
-    candidate = parts[0]
-    return candidate if _USERNAME_RE.match(candidate) else None
+    return candidate
 
 
 def _split_chat_target(raw: str) -> tuple[int | None, str | None]:
@@ -288,7 +385,7 @@ def parse_target(task_type: TaskType, raw: str) -> TargetSpec:
             target_message_id=post_message_id(url),
         )
     if task_type is TaskType.BOT_ACTION:
-        username = _username_from(value)
+        username = _bot_username_from(value)
         if username is None:
             raise CampaignError("invalid_target")
         return TargetSpec(
@@ -317,7 +414,7 @@ def parse_target(task_type: TaskType, raw: str) -> TargetSpec:
                 target_url=url,
                 target_message_id=post_message_id(url),
             )
-        url = safe_target_url(remainder) if remainder else None
+        url = _public_chat_url(remainder) if remainder else None
         if remainder and url is None:
             raise CampaignError("invalid_target")
         return TargetSpec(target_type=target_type, target_chat_id=chat_id, target_url=url)
@@ -329,17 +426,33 @@ def verifier_mode_for(
     *,
     reaction_updates_enabled: bool,
     web_app_auto_enabled: bool,
+    requested: VerifierMode | None = None,
 ) -> VerifierMode:
+    """Resolve the effective verifier mode without silently downgrading.
+
+    A deployment capability may make automatic verification impossible. In that
+    case the advertiser must explicitly choose manual verification (the wizard
+    renders a separate choice); an implicit downgrade is rejected instead of
+    quietly turning an automatic task into a screenshot-review task.
+    """
     if task_type in {TaskType.SUBSCRIBE_CHANNEL, TaskType.SUBSCRIBE_GROUP}:
         return VerifierMode.AUTOMATIC
     if task_type is TaskType.VIEW_POST:
         return VerifierMode.TIMED_CONFIRMATION
     if task_type is TaskType.REACTION:
-        return VerifierMode.AUTOMATIC if reaction_updates_enabled else VerifierMode.MANUAL
+        if requested is VerifierMode.MANUAL:
+            return VerifierMode.MANUAL
+        if not reaction_updates_enabled:
+            raise CampaignError("verification_unavailable")
+        return VerifierMode.AUTOMATIC
     if task_type is TaskType.BOT_ACTION:
         return VerifierMode.MANUAL
     if task_type is TaskType.WEB_APP:
-        return VerifierMode.WEB_APP if web_app_auto_enabled else VerifierMode.MANUAL
+        if requested is VerifierMode.MANUAL:
+            return VerifierMode.MANUAL
+        if not web_app_auto_enabled:
+            raise CampaignError("verification_unavailable")
+        return VerifierMode.WEB_APP
     if task_type is TaskType.PREMIUM_BOOST:
         return VerifierMode.AUTOMATIC
     raise CampaignError("invalid_task_type")
@@ -396,6 +509,7 @@ class CampaignService:
             draft.task_type,
             reaction_updates_enabled=self.reaction_updates_enabled,
             web_app_auto_enabled=self.web_app_auto_enabled,
+            requested=draft.verification_mode,
         )
         fee = gross * PLATFORM_FEE_BPS // 10_000
         reward = gross - fee
@@ -406,7 +520,10 @@ class CampaignService:
             limitations.append("manual_review")
         elif mode is VerifierMode.TIMED_CONFIRMATION:
             limitations.append("timed_confirmation")
-        if draft.task_type in CHAT_TASK_TYPES:
+        if draft.task_type in CHAT_TASK_TYPES and (
+            draft.task_type in {TaskType.SUBSCRIBE_CHANNEL, TaskType.SUBSCRIBE_GROUP}
+            or mode is VerifierMode.AUTOMATIC
+        ):
             limitations.append("bot_admin_required")
         if draft.premium_only:
             limitations.append("premium_only")
@@ -416,6 +533,10 @@ class CampaignService:
             limitations.append("premium_boost_api")
         if draft.task_type is TaskType.WEB_APP and mode is VerifierMode.WEB_APP:
             limitations.append("web_app_attestation")
+        if draft.retention_days is not None:
+            # Option A: retention is an advertiser-requested condition shown to
+            # performers, not a multi-day hold enforced by this phase.
+            limitations.append("retention_informational")
         return CampaignPreview(
             task_type=draft.task_type,
             target_type=target.target_type,
@@ -526,7 +647,53 @@ class CampaignService:
         # The draft is intentionally never announced.
         return campaign
 
-    async def confirm_draft(self, owner_id: int, campaign_id: int) -> Campaign:
+    def _validate_preflight(
+        self,
+        campaign: Campaign,
+        preflight: TargetPreflightApproval | None,
+        *,
+        now: datetime,
+    ) -> None:
+        """Revalidate a live Telegram approval inside the funding transaction.
+
+        The Telegram calls already happened outside this transaction. This check
+        binds the approval to the persisted campaign target, verifier mode, task
+        type, and a short time window, so a stale or unrelated approval can never
+        fund a different campaign.
+        """
+        if not requires_target_preflight(campaign.task_type):
+            return
+        if preflight is None:
+            raise CampaignError("preflight_required")
+        if preflight.task_type is not campaign.task_type:
+            raise CampaignError("preflight_mismatch")
+        if campaign.target_chat_id is None or preflight.chat_id != campaign.target_chat_id:
+            raise CampaignError("preflight_mismatch")
+        if preflight.verification_mode is not campaign.verification_mode:
+            raise CampaignError("preflight_mismatch")
+        if (preflight.target_url or None) != (campaign.target_url or None):
+            raise CampaignError("preflight_mismatch")
+        expected_types = (
+            {"group", "supergroup"}
+            if campaign.task_type is TaskType.SUBSCRIBE_GROUP
+            else {"channel"}
+        )
+        if preflight.chat_type not in expected_types:
+            raise CampaignError("preflight_mismatch")
+        if preflight.checked_at.tzinfo is None:
+            raise CampaignError("preflight_invalid")
+        if preflight.checked_at > now + timedelta(seconds=PREFLIGHT_CLOCK_SKEW_SECONDS):
+            raise CampaignError("preflight_invalid")
+        if now - preflight.checked_at > timedelta(seconds=TARGET_PREFLIGHT_TTL_SECONDS):
+            raise CampaignError("preflight_expired")
+
+    async def confirm_draft(
+        self,
+        owner_id: int,
+        campaign_id: int,
+        *,
+        preflight: TargetPreflightApproval | None = None,
+    ) -> Campaign:
         """Fund a draft atomically and publish its task."""
         await self._lock_tasks(campaign_id)
         campaign = await self._lock_campaign(campaign_id)
@@ -538,10 +705,11 @@ class CampaignService:
             raise CampaignError("campaign_not_fundable")
         if campaign.funding_seq != 0:
             raise CampaignError("campaign_not_fundable")
+        now = await self.clock.now(self.session)
+        self._validate_preflight(campaign, preflight, now=now)
         owner = await self.session.get(User, owner_id)
         if owner is None or owner.status is not UserStatus.ACTIVE:
             raise CampaignError("owner_not_active")
-        now = await self.clock.now(self.session)
         owner_account = await self.ledger.get_or_create_account(
             owner_type=WalletOwnerType.USER,
             owner_id=owner_id,
@@ -604,10 +772,15 @@ class CampaignService:
         return campaign
 
     async def create_and_fund(
-        self, owner_id: int, draft: CampaignDraft, *, creation_key: str
+        self,
+        owner_id: int,
+        draft: CampaignDraft,
+        *,
+        creation_key: str,
+        preflight: TargetPreflightApproval | None = None,
     ) -> Campaign:
         campaign = await self.create_draft(owner_id, draft, creation_key=creation_key)
-        return await self.confirm_draft(owner_id, campaign.id)
+        return await self.confirm_draft(owner_id, campaign.id, preflight=preflight)
 
     # --------------------------------------------------------------- lifecycle
 
@@ -854,9 +1027,7 @@ class CampaignService:
 
     # ------------------------------------------------------------- statistics
 
-    async def _stats(
-        self, campaign_ids: list[int]
-    ) -> dict[int, tuple[int, int, int, int, int, int]]:
+    async def _stats(self, campaign_ids: list[int]) -> dict[int, CampaignStats]:
         if not campaign_ids:
             return {}
         escrow_rows = (
@@ -870,6 +1041,7 @@ class CampaignService:
             )
         ).all()
         escrow = {int(owner_id): int(balance) for owner_id, balance in escrow_rows}
+
         reserved_rows = (
             await self.session.execute(
                 select(Task.campaign_id, func.coalesce(func.sum(TaskAttempt.reserved_amount), 0))
@@ -882,9 +1054,14 @@ class CampaignService:
             )
         ).all()
         reserved = {int(cid): int(total) for cid, total in reserved_rows}
-        spent_rows = (
+
+        completion_rows = (
             await self.session.execute(
-                select(Task.campaign_id, func.coalesce(func.sum(TaskCompletion.gross_cost), 0))
+                select(
+                    Task.campaign_id,
+                    func.count(TaskCompletion.id),
+                    func.coalesce(func.sum(TaskCompletion.gross_cost), 0),
+                )
                 .join(TaskCompletion, TaskCompletion.task_id == Task.id)
                 .where(
                     Task.campaign_id.in_(campaign_ids),
@@ -893,7 +1070,9 @@ class CampaignService:
                 .group_by(Task.campaign_id)
             )
         ).all()
-        spent = {int(cid): int(total) for cid, total in spent_rows}
+        completed = {int(cid): int(count) for cid, count, _ in completion_rows}
+        spent = {int(cid): int(total) for cid, _, total in completion_rows}
+
         refunded_rows = (
             await self.session.execute(
                 select(
@@ -905,17 +1084,63 @@ class CampaignService:
             )
         ).all()
         refunded = {int(cid): int(total) for cid, total in refunded_rows}
-        completed_rows = (
+
+        funding_rows = (
             await self.session.execute(
-                select(Task.campaign_id, func.coalesce(func.sum(Task.completed_count), 0))
+                select(
+                    CampaignFundingOperation.campaign_id,
+                    func.coalesce(func.sum(CampaignFundingOperation.amount), 0),
+                )
+                .where(
+                    CampaignFundingOperation.campaign_id.in_(campaign_ids),
+                    CampaignFundingOperation.status == "confirmed",
+                )
+                .group_by(CampaignFundingOperation.campaign_id)
+            )
+        ).all()
+        funded = {int(cid): int(total) for cid, total in funding_rows}
+
+        attempt_rows = (
+            await self.session.execute(
+                select(
+                    Task.campaign_id,
+                    func.count(TaskAttempt.id),
+                    func.count(TaskAttempt.id).filter(
+                        TaskAttempt.status.in_(_ACTIVE_ATTEMPT_STATUSES)
+                    ),
+                    func.count(TaskAttempt.id).filter(TaskAttempt.status == AttemptStatus.FAILED),
+                    func.count(TaskAttempt.id).filter(
+                        and_(
+                            TaskAttempt.status == AttemptStatus.FAILED,
+                            TaskAttempt.failure_code.like("manual_reject:%"),
+                        )
+                    ),
+                    func.count(TaskAttempt.id).filter(TaskAttempt.status == AttemptStatus.EXPIRED),
+                    func.count(TaskAttempt.id).filter(
+                        TaskAttempt.status == AttemptStatus.CANCELLED
+                    ),
+                )
+                .join(TaskAttempt, TaskAttempt.task_id == Task.id)
                 .where(Task.campaign_id.in_(campaign_ids))
                 .group_by(Task.campaign_id)
             )
         ).all()
-        completed = {int(cid): int(total) for cid, total in completed_rows}
+        attempts = {
+            int(cid): (
+                int(total),
+                int(active),
+                int(failed),
+                int(rejected),
+                int(expired),
+                int(cancelled),
+            )
+            for cid, total, active, failed, rejected, expired, cancelled in attempt_rows
+        }
+
         pending_rows = (
             await self.session.execute(
-                select(Task.campaign_id, func.count(TaskSubmission.id))
+                select(Task.campaign_id, func.count(func.distinct(TaskAttempt.id)))
+                .select_from(TaskSubmission)
                 .join(TaskAttempt, TaskAttempt.id == TaskSubmission.attempt_id)
                 .join(Task, Task.id == TaskAttempt.task_id)
                 .where(
@@ -926,24 +1151,34 @@ class CampaignService:
             )
         ).all()
         pending = {int(cid): int(total) for cid, total in pending_rows}
-        return {
-            cid: (
-                escrow.get(cid, 0),
-                reserved.get(cid, 0),
-                spent.get(cid, 0),
-                refunded.get(cid, 0),
-                completed.get(cid, 0),
-                pending.get(cid, 0),
-            )
-            for cid in campaign_ids
-        }
 
-    def _summary(
-        self,
-        campaign: Campaign,
-        stats: tuple[int, int, int, int, int, int],
-    ) -> CampaignSummary:
-        escrow, reserved, spent, refunded, completed, pending = stats
+        result: dict[int, CampaignStats] = {}
+        for cid in campaign_ids:
+            total, active, failed, rejected, expired, cancelled = attempts.get(
+                cid, (0, 0, 0, 0, 0, 0)
+            )
+            result[cid] = CampaignStats(
+                escrow_available=escrow.get(cid, 0),
+                reserved=reserved.get(cid, 0),
+                spent=spent.get(cid, 0),
+                refunded=refunded.get(cid, 0),
+                completed_count=completed.get(cid, 0),
+                pending_reviews=pending.get(cid, 0),
+                total_attempts=total,
+                active_attempts=active,
+                failed_attempts=failed,
+                rejected_attempts=rejected,
+                expired_attempts=expired,
+                cancelled_attempts=cancelled,
+                funded_total=funded.get(cid, 0),
+            )
+        return result
+
+    def _summary(self, campaign: Campaign, stats: CampaignStats) -> CampaignSummary:
+        remaining = max(
+            0,
+            campaign.max_completions - stats.completed_count - stats.active_attempts,
+        )
         return CampaignSummary(
             campaign_id=campaign.id,
             title=campaign.title or f"#{campaign.id}",
@@ -953,15 +1188,23 @@ class CampaignService:
             gross_cost_per_completion=campaign.gross_cost_per_completion,
             fee_rate_bps=campaign.fee_rate_bps,
             max_completions=campaign.max_completions,
-            completed_count=completed,
-            escrow_available=escrow,
-            reserved=reserved,
-            spent=spent,
-            refunded=refunded,
-            pending_reviews=pending,
+            completed_count=stats.completed_count,
+            escrow_available=stats.escrow_available,
+            reserved=stats.reserved,
+            spent=stats.spent,
+            refunded=stats.refunded,
+            pending_reviews=stats.pending_reviews,
             created_at=campaign.created_at,
             expires_at=campaign.expires_at,
             cancellation_requested_at=campaign.cancellation_requested_at,
+            total_attempts=stats.total_attempts,
+            active_attempts=stats.active_attempts,
+            failed_attempts=stats.failed_attempts,
+            rejected_attempts=stats.rejected_attempts,
+            expired_attempts=stats.expired_attempts,
+            cancelled_attempts=stats.cancelled_attempts,
+            remaining_capacity=remaining,
+            funded_total=stats.funded_total,
         )
 
     async def list_campaigns(
@@ -1040,6 +1283,9 @@ class CampaignService:
                 )
                 for task in tasks
             ),
+            verification_mode=campaign.verification_mode,
+            retention_days=campaign.retention_days,
+            premium_only=campaign.premium_only,
         )
 
 

@@ -1,9 +1,9 @@
 # PR Point — State Flows and Sequence Diagrams (Phase 0)
 
-**Status:** Approved design — ledger implemented through Phase 2; Earn task flows implemented through Phase 6  
-**Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
+**Status:** Approved design — ledger implemented through Phase 2; Earn task flows implemented through Phase 6; advertiser campaigns implemented through Phase 7
+**Date:** 19 November 2026 (Phase 6 record added 30 November 2026; Phase 7 correction added 3 December 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (30 November 2026):** Ledger, wallet, attempt/cheque/referral account rules and triggers are implemented. The Earn attempt flow is implemented for channel, group, view-post, reaction, bot-action, Web App, and Premium Boost tasks, including exactly-once settlement/release and manual submission review. Campaign creation/funding, cheque, Stars, retention, and full moderation escalation state machines are not implemented yet; their tables exist. `campaign_status_events` is deferred (ADR-063).
+**Implementation state (3 December 2026):** Ledger, wallet, attempt/cheque/referral account rules and triggers are implemented. The Earn attempt flow is implemented for channel, group, view-post, reaction, bot-action, Web App, and Premium Boost tasks, including exactly-once settlement/release and manual submission review. Advertiser campaign draft/funding, pause/resume, drain-and-refund cancellation, statistics, and Telegram target preflight are implemented. Cheques, Stars, enforced retention, and full moderation escalation state machines are not implemented yet; their tables exist. Campaign retention is informational only. `campaign_status_events` is deferred (ADR-063).
 
 > Every transition below must be implemented as an explicit, tested application-service operation. No handler may flip a status directly in SQL. Guards and side effects are part of the contract.
 
@@ -526,31 +526,36 @@ sequenceDiagram
     B->>W: start wizard
     W->>A: select type
     A->>W: type + target
-    W->>T: resolve target + check bot rights
-    T-->>W: ChatAccess(ok/fail)
-    alt access fail
-        W-->>A: block publication + instructions
-    else access ok
-        W->>A: instructions, cost, budget, filters
-        A->>W: values
-        W->>A: preview (cost, net, fee, capacity, mode, refund)
-        A->>W: confirm
-        W->>S: create_and_fund(draft)
-        S->>DB: BEGIN
-        S->>DB: lock owner wallet
-        S->>DB: check available balance
-        S->>DB: insert campaign + task (validating/active)
-        S->>L: post campaign_fund (owner -> campaign escrow)
-        L->>DB: ledger transaction + entries (sum 0)
-        S->>DB: insert audit + outbox
-        S->>DB: COMMIT
-        S-->>W: campaign active
-        W-->>A: published
-        O->>B: worker sends notification after commit
+    W->>A: instructions, cost, budget, filters, verification
+    A->>W: values
+    W->>A: preview (actual target, instructions, cost, net, fees, capacity, mode, retention, limitations)
+    A->>W: confirm
+    alt chat-based task type
+        W->>T: preflight (getChat, getChatMember, rights, prerequisites)
+        T-->>W: approval or safe failure
+        alt preflight fail
+            W-->>A: blocked; draft unfunded, no Points moved
+        end
     end
+    W->>S: create_and_fund(draft, approval)
+    S->>DB: BEGIN
+    S->>DB: lock campaign + tasks
+    S->>DB: revalidate approval (target, mode, TTL)
+    S->>DB: lock owner wallet
+    S->>DB: check available balance
+    S->>DB: insert/activate campaign + task (active)
+    S->>L: post campaign_fund (owner -> campaign escrow)
+    L->>DB: ledger transaction + entries (sum 0)
+    S->>DB: insert audit + outbox
+    S->>DB: COMMIT
+    S-->>W: campaign active
+    W-->>A: published
+    O->>B: worker sends notification after commit
 ```
 
-Failure at any step rolls back the transaction; no campaign or Points movement remains.
+Failure at any step rolls back the transaction; no campaign or Points movement remains. Telegram calls happen strictly before the funding transaction; the approval is revalidated inside it. If preflight is required and the adapter or approval is missing, the campaign stays an unfunded draft.
+
+Campaign retention is informational only: the requested period is stored and shown to performers, but it does not create an attempt `pending_retention` state, hold escrow, or trigger enforcement in this phase.
 
 ---
 

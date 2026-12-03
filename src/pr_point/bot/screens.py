@@ -875,6 +875,37 @@ def _pause_reason_label(code: str, locale: str) -> str:
     return code if text == key else text
 
 
+def _verification_label(mode, locale: str) -> str:
+    value = getattr(mode, "value", str(mode))
+    key = f"advertise.verification.{value}"
+    text = translate(key, locale=locale)
+    return value if text == key else text
+
+
+def _preview_target(preview: CampaignPreview) -> str:
+    """Show the actual target, never the instructions or a bare title."""
+    if preview.target_url:
+        return preview.target_url
+    if preview.web_app_url:
+        return preview.web_app_url
+    if preview.target_bot_username:
+        return f"@{preview.target_bot_username}"
+    if preview.target_chat_id is not None:
+        return str(preview.target_chat_id)
+    return preview.title
+
+
+def _retention_text(days: int | None, locale: str, *, detail: bool = False) -> str:
+    if days is None:
+        return translate("advertise.retention.none", locale=locale)
+    key = (
+        "advertise.retention.informational_detail"
+        if detail
+        else "advertise.retention.informational"
+    )
+    return translate(key, locale=locale, days=days)
+
+
 def render_advertise_home(locale: str) -> str:
     return "\n".join(
         [
@@ -998,6 +1029,60 @@ def render_wizard_premium(locale: str) -> str:
     return translate("advertise.wizard.premium.prompt", locale=locale)
 
 
+def render_wizard_verification(automatic_available: bool, locale: str) -> str:
+    lines = [translate("advertise.wizard.verification.prompt", locale=locale)]
+    lines.append(
+        translate(
+            "advertise.wizard.verification.automatic_hint"
+            if automatic_available
+            else "advertise.wizard.verification.manual_only_hint",
+            locale=locale,
+        )
+    )
+    return "\n".join(lines)
+
+
+def wizard_verification_keyboard(
+    locale: str, telegram_id: int, *, automatic_available: bool
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    if automatic_available:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.verification.automatic", locale=locale),
+                    callback_data=wizard_callback(
+                        "verification", telegram_id, value="automatic", issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.wizard.verification.manual", locale=locale),
+                callback_data=wizard_callback(
+                    "verification", telegram_id, value="manual", issued=issued
+                ).pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.wizard.back", locale=locale),
+                callback_data=wizard_callback("back", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("common.cancel", locale=locale),
+                callback_data=wizard_callback("cancel", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def wizard_premium_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
     issued = issued_now()
     return InlineKeyboardMarkup(
@@ -1043,7 +1128,19 @@ def render_campaign_preview(preview: CampaignPreview, locale: str) -> str:
             locale=locale,
             task_type=_task_type_label(preview.task_type.value, locale),
         ),
-        translate("advertise.preview.target", locale=locale, target=preview.title),
+        translate("advertise.preview.name", locale=locale, title=preview.title),
+        translate("advertise.preview.target", locale=locale, target=_preview_target(preview)),
+        translate("advertise.preview.target_note", locale=locale),
+        translate(
+            "advertise.preview.instructions",
+            locale=locale,
+            instructions=preview.instructions,
+        ),
+        translate(
+            "advertise.preview.verification",
+            locale=locale,
+            mode=_verification_label(preview.verification_mode, locale),
+        ),
         translate(
             "advertise.preview.gross",
             locale=locale,
@@ -1060,11 +1157,15 @@ def render_campaign_preview(preview: CampaignPreview, locale: str) -> str:
             fee=preview.platform_fee,
         ),
         translate(
+            "advertise.preview.fee_total",
+            locale=locale,
+            fee=preview.platform_fee_total,
+        ),
+        translate(
             "advertise.preview.completions",
             locale=locale,
             completions=preview.completions,
         ),
-        translate("advertise.preview.added_costs", locale=locale),
         translate(
             "advertise.preview.budget",
             locale=locale,
@@ -1081,6 +1182,7 @@ def render_campaign_preview(preview: CampaignPreview, locale: str) -> str:
             locale=locale,
             value=translate("common.yes" if preview.premium_only else "common.no", locale=locale),
         ),
+        _retention_text(preview.retention_days, locale),
     ]
     if preview.limitations:
         lines.append(
@@ -1148,6 +1250,11 @@ def render_campaign_list(page: CampaignPage, locale: str) -> str:
                 budget=item.budget_total,
                 completed=item.completed_count,
                 capacity=item.max_completions,
+                active=item.active_attempts,
+                pending=item.pending_reviews,
+                failed=item.failed_attempts,
+                expired=item.expired_attempts,
+                remaining=item.remaining_capacity,
             )
         )
     return "\n".join(lines)
@@ -1238,6 +1345,12 @@ def render_campaign_detail(detail: CampaignDetail, locale: str) -> str:
             task_type=_task_type_label(summary.task_type.value, locale),
         ),
         translate("advertise.detail.target", locale=locale, target=detail.target_label),
+        translate("advertise.detail.instructions", locale=locale, instructions=detail.instructions),
+        translate(
+            "advertise.detail.verification",
+            locale=locale,
+            mode=_verification_label(detail.verification_mode, locale),
+        ),
         translate("advertise.detail.gross", locale=locale, gross=summary.gross_cost_per_completion),
         translate(
             "advertise.detail.reward",
@@ -1246,18 +1359,36 @@ def render_campaign_detail(detail: CampaignDetail, locale: str) -> str:
             - summary.gross_cost_per_completion * summary.fee_rate_bps // 10_000,
         ),
         translate("advertise.detail.budget", locale=locale, budget=summary.budget_total),
+        translate("advertise.detail.funded", locale=locale, amount=summary.funded_total),
         translate(
             "advertise.detail.capacity",
             locale=locale,
             completed=summary.completed_count,
             capacity=summary.max_completions,
         ),
+        translate(
+            "advertise.detail.remaining",
+            locale=locale,
+            remaining=summary.remaining_capacity,
+        ),
+        translate("advertise.detail.attempts", locale=locale, count=summary.total_attempts),
+        translate("advertise.detail.active", locale=locale, count=summary.active_attempts),
+        translate("advertise.detail.pending", locale=locale, count=summary.pending_reviews),
+        translate("advertise.detail.failed", locale=locale, count=summary.failed_attempts),
+        translate("advertise.detail.rejected", locale=locale, count=summary.rejected_attempts),
+        translate("advertise.detail.expired", locale=locale, count=summary.expired_attempts),
+        translate("advertise.detail.cancelled", locale=locale, count=summary.cancelled_attempts),
         translate("advertise.detail.escrow", locale=locale, amount=summary.escrow_available),
         translate("advertise.detail.reserved", locale=locale, amount=summary.reserved),
         translate("advertise.detail.spent", locale=locale, amount=summary.spent),
         translate("advertise.detail.refunded", locale=locale, amount=summary.refunded),
-        translate("advertise.detail.pending", locale=locale, count=summary.pending_reviews),
         translate("advertise.detail.countries", locale=locale, countries=countries),
+        translate(
+            "advertise.detail.premium",
+            locale=locale,
+            value=translate("common.yes" if detail.premium_only else "common.no", locale=locale),
+        ),
+        _retention_text(detail.retention_days, locale, detail=True),
         translate("advertise.detail.created", locale=locale, at=_format_time(summary.created_at)),
         translate("advertise.detail.expires", locale=locale, at=_format_time(summary.expires_at)),
     ]

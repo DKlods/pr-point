@@ -79,8 +79,11 @@ ADVERTISE_ACTIONS: frozenset[str] = frozenset(
         "back",
     }
 )
-WIZARD_ACTIONS: frozenset[str] = frozenset({"type", "premium", "skip", "back", "cancel", "confirm"})
+WIZARD_ACTIONS: frozenset[str] = frozenset(
+    {"type", "premium", "verification", "skip", "back", "cancel", "confirm"}
+)
 TASK_TYPE_VALUES: frozenset[str] = frozenset(task.value for task in SUPPORTED_TASK_TYPES)
+VERIFICATION_VALUES: frozenset[str] = frozenset({"automatic", "manual"})
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
 
 
@@ -344,8 +347,10 @@ def wizard_callback(
         raise ValueError(f"unknown task type: {value}")
     if action == "premium" and value not in {"yes", "no"}:
         raise ValueError(f"unknown premium choice: {value}")
-    if action not in {"type", "premium"} and value:
-        raise ValueError("only type and premium carry a value")
+    if action == "verification" and value not in VERIFICATION_VALUES:
+        raise ValueError(f"unknown verification choice: {value}")
+    if action not in {"type", "premium", "verification"} and value:
+        raise ValueError("only type, premium and verification carry a value")
     return WizardCallback(
         action=action,
         value=value,
@@ -485,6 +490,8 @@ def is_valid_wizard(
         return False
     if callback.action == "premium" and callback.value not in {"yes", "no"}:
         return False
-    if callback.action not in {"type", "premium"} and callback.value:
+    if callback.action == "verification" and callback.value not in VERIFICATION_VALUES:
+        return False
+    if callback.action not in {"type", "premium", "verification"} and callback.value:
         return False
     return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
