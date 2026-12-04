@@ -875,11 +875,18 @@ def _pause_reason_label(code: str, locale: str) -> str:
     return code if text == key else text
 
 
-def _verification_label(mode, locale: str) -> str:
+def _verification_label(mode, locale: str, task_type=None) -> str:
     value = getattr(mode, "value", str(mode))
-    key = f"advertise.verification.{value}"
-    text = translate(key, locale=locale)
-    return value if text == key else text
+    keys: list[str] = []
+    if task_type is not None:
+        type_value = getattr(task_type, "value", str(task_type))
+        keys.append(f"advertise.verification.{value}.{type_value}")
+    keys.append(f"advertise.verification.{value}")
+    for key in keys:
+        text = translate(key, locale=locale)
+        if text != key:
+            return text
+    return value
 
 
 def _preview_target(preview: CampaignPreview) -> str:
@@ -1029,39 +1036,55 @@ def render_wizard_premium(locale: str) -> str:
     return translate("advertise.wizard.premium.prompt", locale=locale)
 
 
-def render_wizard_verification(automatic_available: bool, locale: str) -> str:
+def render_wizard_verification(
+    automatic_available: bool, locale: str, *, task_type: str | None = None
+) -> str:
     lines = [translate("advertise.wizard.verification.prompt", locale=locale)]
-    lines.append(
-        translate(
-            "advertise.wizard.verification.automatic_hint"
-            if automatic_available
-            else "advertise.wizard.verification.manual_only_hint",
-            locale=locale,
-        )
-    )
+    if task_type == "premium_boost":
+        hint_key = "advertise.wizard.verification.premium_boost_hint"
+    elif automatic_available:
+        hint_key = "advertise.wizard.verification.automatic_hint"
+    else:
+        hint_key = "advertise.wizard.verification.manual_only_hint"
+    lines.append(translate(hint_key, locale=locale))
     return "\n".join(lines)
 
 
 def wizard_verification_keyboard(
-    locale: str, telegram_id: int, *, automatic_available: bool
+    locale: str,
+    telegram_id: int,
+    *,
+    automatic_available: bool,
+    task_type: str | None = None,
 ) -> InlineKeyboardMarkup:
     issued = issued_now()
+    premium = task_type == "premium_boost"
     rows: list[list[InlineKeyboardButton]] = []
     if automatic_available:
+        automatic_key = (
+            "advertise.wizard.verification.automatic.premium_boost"
+            if premium
+            else "advertise.wizard.verification.automatic"
+        )
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=translate("advertise.wizard.verification.automatic", locale=locale),
+                    text=translate(automatic_key, locale=locale),
                     callback_data=wizard_callback(
                         "verification", telegram_id, value="automatic", issued=issued
                     ).pack(),
                 )
             ]
         )
+    manual_key = (
+        "advertise.wizard.verification.manual.premium_boost"
+        if premium
+        else "advertise.wizard.verification.manual"
+    )
     rows.append(
         [
             InlineKeyboardButton(
-                text=translate("advertise.wizard.verification.manual", locale=locale),
+                text=translate(manual_key, locale=locale),
                 callback_data=wizard_callback(
                     "verification", telegram_id, value="manual", issued=issued
                 ).pack(),
@@ -1139,7 +1162,7 @@ def render_campaign_preview(preview: CampaignPreview, locale: str) -> str:
         translate(
             "advertise.preview.verification",
             locale=locale,
-            mode=_verification_label(preview.verification_mode, locale),
+            mode=_verification_label(preview.verification_mode, locale, preview.task_type),
         ),
         translate(
             "advertise.preview.gross",
@@ -1349,7 +1372,7 @@ def render_campaign_detail(detail: CampaignDetail, locale: str) -> str:
         translate(
             "advertise.detail.verification",
             locale=locale,
-            mode=_verification_label(detail.verification_mode, locale),
+            mode=_verification_label(detail.verification_mode, locale, detail.summary.task_type),
         ),
         translate("advertise.detail.gross", locale=locale, gross=summary.gross_cost_per_completion),
         translate(

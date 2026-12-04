@@ -1,9 +1,12 @@
 """Telegram target preflight for advertiser campaigns.
 
 The preflight runs **outside** the funding transaction: Telegram calls can be
-slow and must never hold database locks. The resulting approval is a short-lived,
-signed-by-construction value object that the funding service revalidates against
-the persisted campaign before it reserves any Points.
+slow and must never hold database locks. The resulting approval is an ordinary
+in-process dataclass. It is **not** cryptographically signed; it is trusted only
+because the funding service revalidates every field against the persisted
+campaign and a short time window before it reserves any Points. A caller that can
+fabricate an approval in-process is already trusted application code, so the
+security boundary is that revalidation, not the object itself.
 """
 
 from __future__ import annotations
@@ -67,6 +70,14 @@ class TargetPreflightRequest:
 
 @dataclass(frozen=True, slots=True)
 class TargetPreflightApproval:
+    """Result of a live preflight check.
+
+    This is a plain value object, not a signed token. It is safe to trust only
+    after ``CampaignService._validate_preflight`` has rechecked the task type,
+    chat id, URL, verification mode, chat type, required bot status, and expiry
+    against the persisted campaign.
+    """
+
     task_type: TaskType
     chat_id: int
     target_url: str | None
@@ -82,12 +93,21 @@ def requires_target_preflight(task_type: TaskType) -> bool:
     return task_type in PREFLIGHT_TASK_TYPES
 
 
-def _admin_required(request: TargetPreflightRequest) -> bool:
-    if request.task_type in {TaskType.SUBSCRIBE_CHANNEL, TaskType.SUBSCRIBE_GROUP}:
+def requires_chat_admin(task_type: TaskType, verification_mode: VerifierMode) -> bool:
+    """Return whether the selected mode needs bot administrator rights.
+
+    Subscriptions always use ``getChatMember`` on the bot and therefore need an
+    administrator. Automatic reaction and boost verification call admin-only Bot
+    API methods. Manual modes use screenshots and need an accessible target, not
+    administrator rights.
+    """
+    if task_type in {TaskType.SUBSCRIBE_CHANNEL, TaskType.SUBSCRIBE_GROUP}:
         return True
-    # Automatic reaction and boost verification call admin-only Bot API
-    # methods. Manual modes use screenshots and do not need chat admin rights.
-    return request.verification_mode is VerifierMode.AUTOMATIC
+    return verification_mode is VerifierMode.AUTOMATIC
+
+
+def _admin_required(request: TargetPreflightRequest) -> bool:
+    return requires_chat_admin(request.task_type, request.verification_mode)
 
 
 def _expected_chat_types(task_type: TaskType) -> frozenset[str]:

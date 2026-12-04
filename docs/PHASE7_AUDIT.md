@@ -96,6 +96,14 @@ model.
 - **Reaction automatic mode** is selectable only when the deployment explicitly
   requests `message_reaction` updates. Otherwise the wizard offers manual review
   as an explicit choice; it never silently downgrades.
+- **Premium Boost verification** always offers both choices explicitly:
+  automatic (`getUserChatBoosts`, which requires the bot to be a chat
+  administrator) and manual screenshot review (which needs an accessible target
+  but no administrator rights). `verifier_mode_for` honors an explicit `manual`
+  choice and rejects unsupported modes. If automatic is chosen but preflight
+  reports the bot is not an administrator, the campaign is neither funded nor
+  published and the advertiser is returned to the verification step to choose
+  manual explicitly; the bot never silently downgrades.
 - **Retention is Option A (informational only).** The requested period is stored
   and shown to performers, and both advertiser and performer copy state that the
   bot does not enforce it or hold a reservation for it. A multi-day hold remains
@@ -164,9 +172,10 @@ and corrected additively:
   verification method, per-completion fee, total fee, capacity, budget, reserve,
   countries, Premium flag, retention status, limitations, and a "not verified
   until preflight" note.
-- **Verification choice** is an explicit wizard step for reaction and Web App,
-  and `verifier_mode_for` fails closed with `verification_unavailable` instead
-  of silently switching to manual.
+- **Verification choice** is an explicit wizard step for reaction, Web App, and
+  Premium Boost, and `verifier_mode_for` fails closed with
+  `verification_unavailable`/`invalid_verification_mode` instead of silently
+  switching to manual. Premium Boost honors both automatic and manual choices.
 - **Localization** adds the required RU/EN keys and replaces the previously
   garbled Russian pause-reason and extra-cost strings. Performer retention copy
   no longer implies enforcement.

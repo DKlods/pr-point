@@ -69,7 +69,7 @@ STEP_ORDER: tuple[str, ...] = (
     "retention",
     "preview",
 )
-VERIFICATION_TASK_TYPES = frozenset({"reaction", "web_app"})
+VERIFICATION_TASK_TYPES = frozenset({"reaction", "web_app", "premium_boost"})
 
 
 class AdvertiseStates(StatesGroup):
@@ -142,7 +142,10 @@ def _automatic_verification_available(task_type: str | None, settings: Settings 
         return config.reaction_updates_enabled
     if task_type == "web_app":
         return _web_app_auto_enabled(settings)
-    return False
+    # Automatic boost verification depends on the target's bot rights, which are
+    # checked by preflight after the target is known. Both choices are always
+    # offered; a failed admin check returns the advertiser here.
+    return task_type == "premium_boost"
 
 
 def _step_sequence(task_type: str | None, settings: Settings | None) -> list[str]:
@@ -198,7 +201,9 @@ async def _render_step(
     if step == "verification":
         return (
             render_wizard_verification(
-                _automatic_verification_available(task_type, settings), locale
+                _automatic_verification_available(task_type, settings),
+                locale,
+                task_type=task_type or None,
             ),
             False,
         )
@@ -252,6 +257,7 @@ def _step_keyboard(
             locale,
             telegram_id,
             automatic_available=_automatic_verification_available(task_type, settings),
+            task_type=task_type,
         )
     if step == "preview":
         return preview_keyboard(locale, telegram_id)
@@ -607,6 +613,28 @@ async def handle_wizard_callback(
                     )
                 )
             except TargetPreflightError as exc:
+                needs_manual_choice = (
+                    preview.task_type is TaskType.PREMIUM_BOOST
+                    and preview.verification_mode is VerifierMode.AUTOMATIC
+                    and exc.code == "bot_not_admin"
+                )
+                if needs_manual_choice:
+                    # Do not fund, publish, or silently downgrade. Send the
+                    # advertiser back to the explicit verification choice.
+                    await callback.answer(
+                        translate("advertise.error.preflight_bot_not_admin_manual", locale=locale),
+                        show_alert=True,
+                    )
+                    await state.update_data(verification=None)
+                    await _edit_step(
+                        callback,
+                        state,
+                        "verification",
+                        await state.get_data(),
+                        locale,
+                        settings,
+                    )
+                    return
                 await callback.answer(_preflight_error_text(exc, locale), show_alert=True)
                 return
         try:

@@ -232,7 +232,8 @@ Each verifier must cover success, failure, permission error, duplicate, expiry, 
 - `is_premium=true` but no boost -> fail.
 - `getUserChatBoosts` returns boost -> settle.
 - API unavailable -> manual mode declared; screenshot review.
-- Bot lacks admin -> manual or block.
+- Bot lacks admin -> automatic blocked before funding; manual mode remains available without admin rights.
+- Explicit manual choice is honored; manual submission -> pending review; approve settles once, reject releases once.
 - Duplicate check -> idempotent.
 
 ### 5.8 Retention
@@ -767,3 +768,27 @@ Mocked Telegram responses are **not** counted as live verification.
 | CI | GitHub Actions | **not executed; no pass claimed** |
 
 The correction suite uses a fake `TelegramGateway` for target checks. That is unit coverage, not live Telegram verification.
+
+### 18.4 Premium Boost manual verification record (5 December 2026)
+
+| Layer / scenario | Test | Result |
+|---|---|---|
+| Unit — automatic Premium Boost with bot administrator preflight funds once | `tests/test_phase7_premium_boost.py` | passed |
+| Unit/real PostgreSQL — automatic Premium Boost without admin is rejected before funding; no ledger, escrow, or publication | `tests/test_phase7_premium_boost.py` | passed |
+| Unit — manual Premium Boost preflight succeeds without administrator rights | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — manual Premium Boost creation funds escrow and activates the task | `tests/test_phase7_premium_boost.py` | passed |
+| Unit — wizard offers both automatic and manual Premium Boost choices | `tests/test_phase7_premium_boost.py` | passed |
+| Unit — preview shows the selected mode and mode-specific limitations in RU/EN | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — manual Premium Boost task appears in the Earn catalogue | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — screenshot submission creates `pending_review` and holds the reservation | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — approval settles exactly once with one completion | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — rejection releases exactly once | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — duplicate confirmation funds once | `tests/test_phase7_premium_boost.py` | passed |
+| Real PostgreSQL — unauthorized reviewer cannot approve | `tests/test_phase7_premium_boost.py` | passed |
+| Full suite | `pytest -q` | **339 passed** (93.82 s) |
+| Ruff | `ruff check .`, `ruff format --check .` | passed |
+| Babel | compile (ru, en) | catalogs compiled |
+| Live Telegram Premium Boost verification | real `getUserChatBoosts` against a boosted channel | **not executed — no controlled boosted channel or admin bot** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+Manual Premium Boost evidence is a screenshot reviewed by the campaign owner/moderator; it is not cryptographic proof and the bot does not call `getUserChatBoosts` for manual tasks.

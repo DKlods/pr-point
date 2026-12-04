@@ -959,6 +959,9 @@ msgstr "reaction updates are required"
 msgid "advertise.limitation.premium_boost_api"
 msgstr "boost verified through the Telegram API"
 
+msgid "advertise.limitation.premium_boost_manual"
+msgstr "manual screenshot review; the bot does not check the boost through the Telegram API"
+
 msgid "advertise.limitation.web_app_attestation"
 msgstr "a signed Mini App attestation is required"
 
@@ -1163,6 +1166,12 @@ msgstr "Mini App verification"
 msgid "advertise.verification.integration"
 msgstr "external integration"
 
+msgid "advertise.verification.automatic.premium_boost"
+msgstr "automatic getUserChatBoosts verification"
+
+msgid "advertise.verification.manual.premium_boost"
+msgstr "manual screenshot review"
+
 msgid "advertise.limitation.retention_informational"
 msgstr "retention is informational and is not enforced"
 
@@ -1181,8 +1190,20 @@ msgstr "Automatic verification is available. If you choose manual review, the pe
 msgid "advertise.wizard.verification.manual_only_hint"
 msgstr "Automatic verification is unavailable in this deployment. Only manual screenshot review can be selected."
 
+msgid "advertise.wizard.verification.automatic.premium_boost"
+msgstr "Automatic (getUserChatBoosts)"
+
+msgid "advertise.wizard.verification.manual.premium_boost"
+msgstr "Manual screenshot review"
+
+msgid "advertise.wizard.verification.premium_boost_hint"
+msgstr "Automatic verification checks the boost through the Telegram API and requires the bot to be an administrator of the channel. Manual review uses a screenshot and does not require administrator rights."
+
 msgid "advertise.error.verification_unavailable"
 msgstr "Automatic verification is unavailable. Choose manual review."
+
+msgid "advertise.error.invalid_verification_mode"
+msgstr "This verification mode is not supported for the selected task type."
 
 msgid "advertise.error.preflight_required"
 msgstr "The Telegram target must be checked before funding."
@@ -1219,6 +1240,9 @@ msgstr "The target is unavailable to the bot."
 
 msgid "advertise.error.preflight_bot_not_admin"
 msgstr "The bot is not an administrator of the target chat."
+
+msgid "advertise.error.preflight_bot_not_admin_manual"
+msgstr "The bot is not an administrator of the target channel, so automatic boost verification cannot run. The campaign was not funded. Choose manual screenshot review, or make the bot an administrator and try again."
 
 msgid "advertise.error.preflight_bot_not_member"
 msgstr "The bot is not a member of the target chat."

@@ -436,6 +436,7 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - `getUserChatBoosts` is called only for automatic tasks after the bot's administrator status is confirmed.
 - Permission, missing-chat, rate-limit, network, server, and unknown errors are classified and never settle. They do not downgrade the task to manual.
 - An empty result is a successful "no boost" answer and keeps the attempt open.
+- Premium Boost also supports an explicit manual mode. The advertiser chooses automatic or manual in the wizard; manual tasks use the existing screenshot submission and owner/moderator review path, need no bot administrator rights, and are never silently upgraded to automatic. An explicit manual choice is persisted and shown in the preview.
 
 ### 15.5 Screenshot rate limit and evidence
 
@@ -515,7 +516,10 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - `TargetPreflightService` performs `getChat` and `getChatMember` calls **outside** any database transaction, so slow Telegram responses cannot hold locks.
 - It verifies target existence and access, numeric chat id, expected chat type, public URL/username consistency, administrator status where task type requires it, reaction-update availability for automatic reactions, and Premium Boost prerequisites.
 - The returned approval carries task type, chat id, URL, verification mode, chat type, bot status, and check time. `confirm_draft` revalidates all of those against the persisted campaign and enforces a 10-minute TTL with a 2-minute skew before any funding entry.
+- The approval is an ordinary in-process dataclass, **not** a cryptographically signed token. Its trust boundary is the revalidation inside the funding transaction; any caller that can fabricate an approval is already trusted application code.
+- For automatic reaction and automatic Premium Boost, `confirm_draft` additionally requires `bot_status` to be `administrator` or `creator`. For manual Premium Boost (and manual reaction) that check is skipped because screenshots need an accessible target, not administrator rights.
 - A missing adapter, missing approval, mismatch, stale approval, or Telegram failure leaves the campaign `draft`, posts no ledger transaction, and creates no task publication.
+- If automatic Premium Boost preflight reports the bot is not an administrator, the campaign is not funded or published and the advertiser is returned to the verification step to choose manual explicitly; no silent downgrade occurs.
 - Reacting or boosting manually still requires an accessible target but not administrator rights. Automatic reaction requires `message_reaction` updates; automatic Premium Boost requires admin access to `getUserChatBoosts`.
 
 ### 16.7 Verification and limitations

@@ -1104,3 +1104,29 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 - Automatic verification is capability-gated. When automatic is unavailable, the wizard offers only manual review; it never silently downgrades. An explicit manual choice is persisted and shown in preview.
 - Retention is Option A, informational only. Advertiser and performer copy both state that the period is shown for information and is not enforced by the bot.
 
+## 20. Phase 7 correction pass — manual Premium Boost verification
+
+**Status:** implemented and verified locally; live Telegram Premium Boost verification not executed.
+
+### 20.1 Behaviour
+
+- `verifier_mode_for` now honors an explicit `manual` choice for `premium_boost`, returns `automatic` for an explicit automatic or absent choice, and rejects any other mode with `invalid_verification_mode`. Other task types are unchanged.
+- The wizard renders the verification step for Premium Boost with both choices: automatic (`getUserChatBoosts`) and manual screenshot review. The preview and campaign detail show the selected mode and mode-specific limitations.
+- Manual Premium Boost reuses the existing submission, owner/moderator review, and settlement path. A screenshot creates a `pending_review` submission and keeps the attempt reservation until approval settles exactly once or rejection releases exactly once.
+- Manual Premium Boost needs an accessible target but no bot administrator rights. It is listed in Earn and startable by eligible Premium users; the bot does not call `getUserChatBoosts` for manual tasks.
+
+### 20.2 Preflight by mode
+
+- Automatic Premium Boost: accessible target, correct chat type, bot status `administrator` or `creator`, and a successful preflight before funding. `confirm_draft` revalidates the bot status inside the funding transaction.
+- Manual Premium Boost: accessible target and correct chat type; no administrator requirement.
+- If automatic preflight reports `bot_not_admin`, the campaign is not funded or published. The advertiser sees a localized explanation and is returned to the verification step to choose manual explicitly; the bot never auto-switches.
+- The `TargetPreflightApproval` is documented as an ordinary in-process dataclass, not a cryptographically signed token. Its trust boundary is the in-transaction revalidation against the persisted campaign.
+
+### 20.3 Verification
+
+- Focused suite: `tests/test_phase7_premium_boost.py` — 12 passed, covering automatic admin success, automatic no-admin rejection, manual no-admin preflight, manual funding and Earn listing, both wizard choices, preview mode, screenshot pending review, approval settlement, rejection release, duplicate confirmation, and unauthorized reviewer rejection.
+- Full suite: **339 passed** on Python 3.14.10 with PostgreSQL 18.7 and Redis 8.10.3.
+- Ruff check/format and Babel RU/EN compile passed.
+- Live Telegram Premium Boost verification was **not executed**: no controlled boosted channel or admin bot was available. Fake-adapter and database tests are not live verification.
+- No Phase 8 work was started.
+

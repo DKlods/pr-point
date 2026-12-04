@@ -558,7 +558,7 @@
 
 **Why:** Silently downgrading an automatic check to screenshot review changes cost, fraud exposure, and the advertiser's expectations without consent.
 
-**Consequences:** A deployment without automatic capability can still advertise those task types, but only through an explicit manual choice that the preview shows. Subscribe and Premium Boost remain automatic-only for now.
+**Consequences:** A deployment without automatic capability can still advertise those task types, but only through an explicit manual choice that the preview shows. Subscriptions remain automatic-only; Premium Boost supports both automatic and explicit manual verification (ADR-091).
 
 ### ADR-089 — Retention is informational only (Option A)
 
@@ -575,6 +575,14 @@
 **Why:** Advertisers need to know whether work is complete, still running, waiting for review, failed, rejected, expired, cancelled, or still available. Counting submissions rather than distinct attempts would overstate pending review, and ignoring active reservations would overstate available capacity.
 
 **Consequences:** The list/detail queries use conditional aggregates over attempts and completions. They remain bounded by pagination and never depend on Redis or in-memory counters.
+
+### ADR-091 — Premium Boost supports automatic and explicit manual verification
+
+**Decision:** Premium Boost offers both verification modes as an explicit wizard choice. `verifier_mode_for` returns `manual` when the advertiser selected it, `automatic` for an explicit automatic or absent choice, and rejects any other mode. Automatic mode calls `getUserChatBoosts` and requires the bot to be an administrator (`administrator`/`creator`), enforced by preflight and revalidated inside the funding transaction. Manual mode uses the existing screenshot submission/reviewer/settlement path and requires only an accessible target. If automatic preflight reports the bot is not an administrator, the campaign is not funded or published and the advertiser is returned to the verification step; the bot never silently switches modes. The preflight approval remains an ordinary in-process dataclass, not a signed token, and its trust boundary is the in-transaction revalidation.
+
+**Why:** Some advertisers cannot or will not grant the bot administrator rights on a channel they want boosted. Requiring administrator rights would exclude them, while silently downgrading automatic verification would misrepresent the check. An explicit choice keeps cost and fraud expectations honest and reuses the already-audited manual review path.
+
+**Consequences:** No new service, table, secret, or schema change is needed. Manual boost tasks are labelled in the Earn catalogue and preview and are reviewed by the campaign owner/moderator. The bot makes no `getUserChatBoosts` call for manual tasks, and manual evidence is not cryptographic proof.
 
 ---
 

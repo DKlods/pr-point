@@ -35,6 +35,7 @@ from pr_point.application.target_preflight import (
     PREFLIGHT_CLOCK_SKEW_SECONDS,
     TARGET_PREFLIGHT_TTL_SECONDS,
     TargetPreflightApproval,
+    requires_chat_admin,
     requires_target_preflight,
 )
 from pr_point.domain.enums import (
@@ -81,6 +82,7 @@ from pr_point.infrastructure.db.models.task_execution import (
     TaskSubmission,
 )
 from pr_point.infrastructure.db.models.wallet import WalletAccount
+from pr_point.infrastructure.telegram import ADMIN_STATUSES
 
 TARGET_TYPES: dict[TaskType, CampaignTargetType] = {
     TaskType.SUBSCRIBE_CHANNEL: CampaignTargetType.CHANNEL,
@@ -454,7 +456,11 @@ def verifier_mode_for(
             raise CampaignError("verification_unavailable")
         return VerifierMode.WEB_APP
     if task_type is TaskType.PREMIUM_BOOST:
-        return VerifierMode.AUTOMATIC
+        if requested is None or requested is VerifierMode.AUTOMATIC:
+            return VerifierMode.AUTOMATIC
+        if requested is VerifierMode.MANUAL:
+            return VerifierMode.MANUAL
+        raise CampaignError("invalid_verification_mode")
     raise CampaignError("invalid_task_type")
 
 
@@ -530,7 +536,9 @@ class CampaignService:
         if draft.task_type is TaskType.REACTION and mode is VerifierMode.AUTOMATIC:
             limitations.append("reaction_updates")
         if draft.task_type is TaskType.PREMIUM_BOOST:
-            limitations.append("premium_boost_api")
+            limitations.append(
+                "premium_boost_api" if mode is VerifierMode.AUTOMATIC else "premium_boost_manual"
+            )
         if draft.task_type is TaskType.WEB_APP and mode is VerifierMode.WEB_APP:
             limitations.append("web_app_attestation")
         if draft.retention_days is not None:
@@ -658,8 +666,10 @@ class CampaignService:
 
         The Telegram calls already happened outside this transaction. This check
         binds the approval to the persisted campaign target, verifier mode, task
-        type, and a short time window, so a stale or unrelated approval can never
-        fund a different campaign.
+        type, required bot status, and a short time window, so a stale or
+        unrelated approval can never fund a different campaign. The approval is
+        an ordinary in-process dataclass, not a signed token; this revalidation
+        is the trust boundary.
         """
         if not requires_target_preflight(campaign.task_type):
             return
@@ -679,6 +689,13 @@ class CampaignService:
             else {"channel"}
         )
         if preflight.chat_type not in expected_types:
+            raise CampaignError("preflight_mismatch")
+        if requires_chat_admin(campaign.task_type, campaign.verification_mode) and (
+            preflight.bot_status not in ADMIN_STATUSES
+        ):
+            # A manual Premium Boost or reaction needs an accessible target, not
+            # administrator rights. Automatic modes do, and a fabricated or stale
+            # approval must not bypass that.
             raise CampaignError("preflight_mismatch")
         if preflight.checked_at.tzinfo is None:
             raise CampaignError("preflight_invalid")
