@@ -584,6 +584,38 @@
 
 **Consequences:** No new service, table, secret, or schema change is needed. Manual boost tasks are labelled in the Earn catalogue and preview and are reviewed by the campaign owner/moderator. The bot makes no `getUserChatBoosts` call for manual tasks, and manual evidence is not cryptographic proof.
 
+### ADR-092 — Cheque deep links open a confirmation screen, never an automatic credit
+
+**Decision:** A `cheque_<code>` start payload resolves the cheque and shows a preview with an explicit Claim button. The button carries a 24-character HMAC token bound to `(cheque_id, user_id, issued)` and the owner's Telegram id; it never contains the bearer code. The claim executes only on that callback, after ownership, freshness, token, and rate-limit checks.
+
+**Why:** Automatically crediting on link open would let a forwarded link or a duplicate Telegram delivery move money without an explicit user action. Keeping the code out of callback data limits replay and log exposure.
+
+**Consequences:** Claiming takes two taps. A stale or forwarded button is rejected with the normal expired-screen notice. The service still enforces self-claim, status, expiry, uniqueness, and capacity, so callback checks are not the only protection.
+
+### ADR-093 — Cheque expiry is fixed at 30 days in v1 and evaluated with the database clock
+
+**Decision:** The v1 UI does not offer a creator-selected expiry. `DEFAULT_CHEQUE_EXPIRY_DAYS = 30`; the service accepts a validated override of 1–90 days for tests and future UI. Claims compare `expires_at` with `DatabaseClock` inside the cheque transaction, and the worker sweeps due cheques with the same clock. A claim that finds an overdue cheque expires it and refunds the remainder instead of paying.
+
+**Why:** A fixed default keeps the first release simple and avoids an unvalidated date picker. The database clock is authoritative across processes and host clock skew.
+
+**Consequences:** Creators cannot shorten or extend a cheque in v1. Expiry can happen lazily during a claim or via the worker; both paths lock the cheque row and are exactly-once.
+
+### ADR-094 — Cheque codes are 160-bit opaque secrets with keyed lookup and reversible encryption
+
+**Decision:** Generate 20 random bytes with `secrets.token_bytes` and render lowercase, unpadded base32 (32 characters). Derive a lookup key, ciphertext key, and claim-token key from `CHEQUE_SECRET` with HKDF-SHA256 and distinct info labels. Store only `HMAC-SHA256(lookup_key, code)` and AES-256-GCM `nonce || ciphertext`. Decrypt only for the creator's own screens. `CHEQUE_SECRET` is at least 32 characters and required in production; without it, cheque operations are unavailable.
+
+**Why:** The code is a bearer secret: anyone with it can claim one activation. A keyed digest prevents offline guessing from a database dump, and ciphertext lets the creator re-open their screen without a plaintext column. `cheque_` plus 32 characters is 39 characters, inside Telegram's 64-character start-payload alphabet.
+
+**Consequences:** Key-version prefixes and online rotation are not implemented in v1. Rotating `CHEQUE_SECRET` makes outstanding codes unlookupable and their ciphertext undecryptable, so rotation is a planned reissue/migration. Code hashes are not reversible, so a lost code cannot be recovered except from the creator's encrypted copy.
+
+### ADR-095 — The pre-generated cheque code is also the creation idempotency key
+
+**Decision:** The wizard generates the code when the amount step starts and reuses it on confirmation. Because FSM data lives in Redis, the generated code is stored there sealed with AES-256-GCM (base64 for JSON), never in plaintext. Creation takes a transaction-scoped advisory lock on the code digest, then checks `cheques.code_hash`. If a cheque already exists for the same creator, the call returns that cheque and its decrypted code without posting again; a different creator with the same digest is rejected. The cheque identity value is allocated first so the escrow account can use `owner_id = cheque_id`, then the row is inserted with `OVERRIDING SYSTEM VALUE`.
+
+**Why:** Telegram may deliver the confirm callback twice, and a user may tap twice. A persisted unique key is the only reliable guard across processes. Reusing the generated code avoids a second wizard secret or a new column. Allocating the identity first satisfies the non-null escrow reference without a deferred constraint.
+
+**Consequences:** A duplicate confirm shows the same funded cheque and does not charge again. The advisory lock serializes only duplicate confirms carrying the same code; different cheques remain concurrent. The `code_hash` unique constraint remains the final backstop.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

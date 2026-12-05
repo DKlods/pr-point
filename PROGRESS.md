@@ -1130,3 +1130,44 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 - Live Telegram Premium Boost verification was **not executed**: no controlled boosted channel or admin bot was available. Fake-adapter and database tests are not live verification.
 - No Phase 8 work was started.
 
+---
+
+## 21. Phase 8 — Cheques
+
+**Status:** implemented and verified locally; live Telegram deep-link/claim verification not executed.
+
+### 21.1 Scope and rules
+
+- Creators fund a cheque from their available Points and share a Telegram deep link. Eligible users claim at most one activation; the unclaimed remainder is refundable on cancellation or expiry.
+- Minimum 10 Points; maximum 1,000,000 total; 1–1,000 activations; total must divide exactly by the activation count.
+- Personal cheques have one activation; multi-activation cheques are supported. The creator cannot claim their own cheque.
+- Expiry is mandatory and fixed at 30 days in the v1 UI; the service validates a 1–90 day override for tests/future use.
+- Full amount is reserved in `cheque_escrow` at creation. Claim, cancel, and expiry are transactional and row-locked. Cancel/expiry refund only the unclaimed remainder.
+
+### 21.2 Implementation
+
+- Added `core/cheque_tokens.py`: 160-bit lowercase base32 codes, keyed HMAC lookup digest, AES-256-GCM ciphertext, HKDF key derivation, and short-lived claim-token HMAC.
+- Added `application/cheques.py`: validation/preview/create/fund/claim/lookup/cancel/expire/refund/list/detail, plus the `expire_due_cheques` worker entry point. All money movement uses the existing `WalletLedgerService`.
+- Extended callbacks, screens, and the menu for cheque home, creation wizard, creator list/detail, cancel, claim preview, and claim result.
+- Added `bot/handlers/cheques.py`; wired the router, `menu.cheques`, `/start` claim preview, `bot_username`, and the expiry worker.
+- Added `CHEQUE_SECRET` (required in production, minimum 32 characters) and `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default 10).
+- Added RU/EN cheque and notification copy; catalogs compiled.
+- No Alembic migration was required: the existing cheque schema and ledger operation types were sufficient.
+
+### 21.3 Verification
+
+- Focused suite: `tests/test_cheques.py` (33), `tests/test_cheques_postgres.py` (15 per run), `tests/test_cheque_ui.py` (9), plus start-flow, locale, and config checks.
+- Concurrency file run three times: **15 passed** each run (last activation, over-capacity, duplicate request, claim vs cancel, claim vs expiry).
+- Full suite: **398 passed** in 107.42 s on Python 3.14.10 with PostgreSQL 18.7 and Redis 8.10.3.
+- Ruff check/format passed; RU/EN Babel compile passed; `alembic check` reported no new operations.
+- Live Telegram claim/deep-link verification was **not executed**. No CI pass is claimed.
+
+### 21.4 Known limitations
+
+- Cheque key-version prefixes and online `CHEQUE_SECRET` rotation are not implemented. Rotating the secret makes outstanding codes unlookupable; plan a reissue/migration instead.
+- Claim throttling is 10/minute per Telegram user. The planned per-hour and per-cheque buckets are not implemented.
+- The v1 UI does not let the creator choose expiry; only the internal validated override exists.
+- The SQLAlchemy C-extension wheels were blocked by host policy, so tests used the pure-Python fallback. The database and Redis are real.
+- GitHub Actions CI was not executed locally.
+- Phase 9 was not started.
+

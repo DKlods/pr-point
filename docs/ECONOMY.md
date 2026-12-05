@@ -3,7 +3,7 @@
 **Status:** Approved design — ledger implemented through Phase 2; Earn settlement implemented through Phase 6  
 **Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (30 November 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, and campaign reservation/settlement/release for all seven Earn task types are implemented and tested against PostgreSQL 18.7. Campaign creation/funding, cheque, Stars, and the multi-day retention hold are not implemented yet; their schema exists.
+**Implementation state (5 December 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, campaign reservation/settlement/release for all seven Earn task types, and cheque funding/claim/cancel/expiry are implemented and tested against PostgreSQL 18.7. Stars and the multi-day retention hold are not implemented yet; their schema exists.
 
 ---
 
@@ -499,6 +499,15 @@ amount_total = cheque_escrow_balance
              + sum(claims)
              + sum(refunds)
 ```
+
+### 8.5 Phase 8 implementation notes
+
+- Validation: minimum 10 Points, maximum 1,000,000 total, 1–1,000 activations, exact divisibility, and 1–90 days (default 30). A non-divisible amount is rejected before any wallet lock.
+- Creation: the full amount moves from `user/{creator}/available` to `cheque/{cheque_id}/escrow` in one `cheque_create:{cheque_id}` transaction. The cheque identity value is allocated first so the escrow owner id can reference it.
+- Claim: one `cheque_claim:{cheque_id}:{user_id}` transaction moves exactly `amount_per_activation` to the claimant and inserts one `cheque_claims` row under a unique `(cheque_id, user_id)`.
+- Status transitions: `active → partially_claimed → fully_claimed`; cancel/expiry move `active` or `partially_claimed` to a terminal status. Fully claimed cheques have no refundable remainder.
+- Cancel/expiry: refund only the current cheque-escrow balance, and assert it equals `(activation_limit − activation_count) × amount_per_activation` before posting. A zero remainder creates no refund row.
+- Duplicate confirmation, duplicate claim, repeated cancel, and repeated expiry are idempotent. Expiry uses the database clock and is also swept by the worker in short per-cheque transactions.
 
 ---
 

@@ -13,6 +13,7 @@ from aiogram.filters.callback_data import CallbackData
 
 from pr_point.application.campaigns import SUPPORTED_TASK_TYPES
 from pr_point.application.earn import COUNTRY_CHOICES, REPORT_REASONS
+from pr_point.core.cheque_tokens import CHEQUE_CLAIM_TOKEN_LENGTH
 from pr_point.core.locales import SUPPORTED_LOCALES
 from pr_point.core.security import VIEW_CONFIRM_TOKEN_LENGTH
 from pr_point.domain.policies import (
@@ -82,6 +83,10 @@ ADVERTISE_ACTIONS: frozenset[str] = frozenset(
 WIZARD_ACTIONS: frozenset[str] = frozenset(
     {"type", "premium", "verification", "skip", "back", "cancel", "confirm"}
 )
+CHEQUE_ACTIONS: frozenset[str] = frozenset(
+    {"home", "new", "list", "open", "cancel", "cancel_confirm", "back"}
+)
+CHEQUE_WIZARD_ACTIONS: frozenset[str] = frozenset({"back", "cancel", "confirm"})
 TASK_TYPE_VALUES: frozenset[str] = frozenset(task.value for task in SUPPORTED_TASK_TYPES)
 VERIFICATION_VALUES: frozenset[str] = frozenset({"automatic", "manual"})
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
@@ -161,6 +166,29 @@ class AdvertiseCallback(CallbackData, prefix="adv"):
 class WizardCallback(CallbackData, prefix="wz"):
     action: str
     value: str
+    owner: int
+    issued: int
+
+
+class ChequeCallback(CallbackData, prefix="chq"):
+    action: str
+    cheque_id: int
+    page: int
+    owner: int
+    issued: int
+
+
+class ChequeWizardCallback(CallbackData, prefix="chw"):
+    action: str
+    owner: int
+    issued: int
+
+
+class ChequeClaimCallback(CallbackData, prefix="cq"):
+    """A claim button never carries the bearer code, only a bound token."""
+
+    cheque_id: int
+    token: str
     owner: int
     issued: int
 
@@ -334,6 +362,58 @@ def advertise_callback(
     )
 
 
+def cheque_callback(
+    action: str,
+    telegram_id: int,
+    *,
+    cheque_id: int = 0,
+    page: int = 1,
+    issued: int | None = None,
+) -> ChequeCallback:
+    if action not in CHEQUE_ACTIONS:
+        raise ValueError(f"unknown cheque action: {action}")
+    if cheque_id < 0:
+        raise ValueError("invalid cheque id")
+    return ChequeCallback(
+        action=action,
+        cheque_id=cheque_id,
+        page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def cheque_wizard_callback(
+    action: str, telegram_id: int, *, issued: int | None = None
+) -> ChequeWizardCallback:
+    if action not in CHEQUE_WIZARD_ACTIONS:
+        raise ValueError(f"unknown cheque wizard action: {action}")
+    return ChequeWizardCallback(
+        action=action,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def cheque_claim_callback(
+    cheque_id: int,
+    token: str,
+    telegram_id: int,
+    *,
+    issued: int | None = None,
+) -> ChequeClaimCallback:
+    if cheque_id <= 0:
+        raise ValueError("invalid cheque id")
+    if len(token) != CHEQUE_CLAIM_TOKEN_LENGTH:
+        raise ValueError("invalid claim token")
+    return ChequeClaimCallback(
+        cheque_id=cheque_id,
+        token=token,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
 def wizard_callback(
     action: str,
     telegram_id: int,
@@ -495,3 +575,39 @@ def is_valid_wizard(
     if callback.action not in {"type", "premium", "verification"} and callback.value:
         return False
     return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+
+
+def is_valid_cheque(
+    callback: ChequeCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    return (
+        callback.action in CHEQUE_ACTIONS
+        and callback.cheque_id >= 0
+        and callback.page >= 1
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def is_valid_cheque_wizard(
+    callback: ChequeWizardCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    return callback.action in CHEQUE_WIZARD_ACTIONS and _owned_and_fresh(
+        callback.owner, callback.issued, actor_telegram_id, now
+    )
+
+
+def is_valid_cheque_claim(
+    callback: ChequeClaimCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    """Structural and ownership check only; the handler verifies the HMAC."""
+    return (
+        callback.cheque_id > 0
+        and len(callback.token) == CHEQUE_CLAIM_TOKEN_LENGTH
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )

@@ -457,6 +457,8 @@ Initial configurable defaults:
 | CHQ-10 | Duplicate deep links/updates are idempotent. |
 | CHQ-11 | Cancel/expiry refunds only unclaimed escrow. |
 
+**Phase 8 status (5 December 2026):** CHQ-01 to CHQ-11 are implemented. The menu offers Create and My Cheques. Creation is a three-step wizard (total, activations, preview/confirm) and funds the full amount at confirmation. The claim path opens a confirmation screen from `/start`; it never credits automatically. Expiry is fixed at 30 days in the v1 UI. The creator sees the deep link and can cancel an active or partially claimed cheque; the unclaimed remainder returns immediately. The creator cannot claim their own cheque. RU/EN copy and catalogs are complete. Live Telegram claim verification was not executed; see `docs/TEST_PLAN.md`.
+
 ---
 
 ## 9. Account, referrals, and levels requirements

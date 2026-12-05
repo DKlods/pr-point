@@ -116,6 +116,13 @@ confirmation callbacks and is required when `ENVIRONMENT=production`. Without
 it, view-post tasks cannot start and confirmation fails closed. Timed
 confirmation is not proof that a post was read.
 
+`CHEQUE_SECRET` (at least 32 characters) derives the cheque code lookup digest,
+AES-GCM ciphertext, and claim-token keys, and is required when
+`ENVIRONMENT=production`. Without it, cheque creation and claim-by-code are
+unavailable. Rotating it makes outstanding cheque codes unlookupable; see
+[`docs/SECURITY.md`](docs/SECURITY.md). `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE`
+(default `10`) limits claim attempts per user.
+
 ## Quality gates
 
 ```bash

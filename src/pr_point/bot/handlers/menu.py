@@ -17,6 +17,7 @@ from pr_point.bot.handlers.common import load_profile, reject_callback
 from pr_point.bot.menu import (
     ACCOUNT_ACTION,
     ADVERTISE_ACTION,
+    CHEQUES_ACTION,
     EARN_ACTION,
     IMPLEMENTED_ACTIONS,
     action_for_label,
@@ -86,6 +87,10 @@ async def handle_menu_text(
         from pr_point.bot.handlers.advertise import send_advertise_home
 
         await send_advertise_home(message, user, session_factory, locale, state)
+    elif action == CHEQUES_ACTION:
+        from pr_point.bot.handlers.cheques import send_cheques_home
+
+        await send_cheques_home(message, user, locale, state)
 
 
 async def handle_nav(

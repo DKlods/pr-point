@@ -5,6 +5,9 @@ from aiogram.filters import CommandStart, StateFilter
 
 from pr_point.bot.callbacks import (
     AdvertiseCallback,
+    ChequeCallback,
+    ChequeClaimCallback,
+    ChequeWizardCallback,
     CountrySelectCallback,
     EarnPageCallback,
     LocaleCallback,
@@ -20,7 +23,7 @@ from pr_point.bot.callbacks import (
 
 def setup_routers(dispatcher: Dispatcher) -> None:
     """Create fresh routers per dispatcher so tests can build several safely."""
-    from pr_point.bot.handlers import advertise, earn, menu, start
+    from pr_point.bot.handlers import advertise, cheques, earn, menu, start
 
     start_router = Router(name="start")
     start_router.message.register(start.handle_start, CommandStart())
@@ -63,8 +66,20 @@ def setup_routers(dispatcher: Dispatcher) -> None:
         advertise.handle_wizard_text, StateFilter(advertise.AdvertiseStates.waiting_value)
     )
 
+    cheque_router = Router(name="cheques")
+    cheque_router.callback_query.register(cheques.handle_cheque_callback, ChequeCallback.filter())
+    cheque_router.callback_query.register(
+        cheques.handle_cheque_wizard_callback, ChequeWizardCallback.filter()
+    )
+    cheque_router.callback_query.register(cheques.handle_cheque_claim, ChequeClaimCallback.filter())
+    cheque_router.message.register(
+        cheques.handle_cheque_wizard_text,
+        StateFilter(cheques.ChequeStates.waiting_value),
+    )
+
     # /start and the stateful report handler must run before the catch-all menu.
     dispatcher.include_router(start_router)
     dispatcher.include_router(earn_router)
     dispatcher.include_router(advertise_router)
+    dispatcher.include_router(cheque_router)
     dispatcher.include_router(menu_router)

@@ -3,7 +3,7 @@
 **Status:** Approved architecture — infrastructure and ledger implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (19 November 2026):** `bot`, `workers`, `core`, and `infrastructure` exist; PostgreSQL schema, wallet, ledger, idempotency, and reconciliation are implemented. Bot user flows, campaign/task/cheque/Stars/referral workflows, admin UI, and background jobs beyond the worker heartbeat are **not** implemented. Redis is used only for health/heartbeat and future FSM/cache needs.
+**Implementation state (5 December 2026):** `bot`, `workers`, `core`, and `infrastructure` exist; PostgreSQL schema, wallet, ledger, idempotency, reconciliation, registration/menu/profile, all seven Earn task types, advertiser campaign management, and the cheque funding/claim/cancel/expiry flow are implemented. Stars, referral payout UI, admin UI, and the multi-day retention hold are **not** implemented. Redis is used for health/heartbeat, FSM storage, and rate limiting.
 
 ---
 
@@ -606,7 +606,7 @@ Exact versions and test evidence: [`PHASE0_DEPENDENCY_VERIFICATION.md`](PHASE0_D
 | Settings | pydantic-settings 2.16.3 / pydantic 2.14.3 |
 | API | FastAPI 0.165.0 / uvicorn 0.54.0 (later phase) |
 | Localization | aiogram I18n + Babel 2.18.0 |
-| Secret encryption | cryptography 50.0.2 (dependency present; cheque/invite encryption not implemented) |
+| Secret encryption | cryptography 50.0.2 (cheque codes use HKDF-SHA256 + AES-256-GCM; invite-link encryption is not implemented) |
 | Tests | pytest 9.2.0 / pytest-asyncio 1.5.0 / httpx 0.28.1 |
 | Quality | Ruff 0.17.5; mypy 2.4.1 optional |
 | Dependency lock | uv 0.13.9 + `uv.lock` |
@@ -628,3 +628,15 @@ Open technical risks and fallbacks are recorded in `docs/DECISIONS.md`.
 - [x] Deployment and failure-mode model.
 - [x] Version matrix verified by install/import/live tests.
 - [x] Phase 1–6 business scope (infrastructure, ledger, registration/menu/profile, channel/group/view-post/reaction/bot-action/Web App/Premium Boost tasks); later phases deliberately not started.
+- [x] Phase 7 advertiser campaign management and Phase 8 cheques added without changing the ledger or schema boundaries.
+
+---
+
+## 17. Phase 8 architecture — cheques
+
+- `application/cheques.py` owns validation, funding, lookup, atomic claim, cancel, expiry, refund, and creator reads. Handlers are thin and only parse callbacks/text, render screens, and map stable error codes.
+- `core/cheque_tokens.py` owns code generation, normalization, keyed digest lookup, AES-GCM re-display encryption, and claim-token HMACs. Keys are derived from `CHEQUE_SECRET` with HKDF and separate domain labels.
+- A cheque deep link is `https://t.me/{bot_username}?start=cheque_{code}`. The claim button contains a short HMAC claim token bound to the cheque, user, and issue time, never the bearer code. The creation wizard stores the generated code sealed with AES-GCM in FSM state, not in plaintext.
+- Claim, cancel, and expiry all lock the `cheques` row first, then wallet accounts in ascending account-id order using the shared ledger service. Expiry uses `DatabaseClock`; the worker sweeps due cheques in short transactions.
+- The outbox records claim/cancel/expiry notifications in the same transaction. No code or deep link is stored in outbox parameters.
+- No new table, queue, or cache dependency was introduced. Redis remains ephemeral and is not authoritative for cheque state.

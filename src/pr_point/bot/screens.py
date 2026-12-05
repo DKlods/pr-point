@@ -12,6 +12,7 @@ from pr_point.application.campaigns import (
     CampaignPage,
     CampaignPreview,
 )
+from pr_point.application.cheques import ChequePage, ChequePreview, ChequeView
 from pr_point.application.earn import (
     COUNTRY_CHOICES,
     REPORT_REASONS,
@@ -22,6 +23,9 @@ from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
     LocaleCallback,
     advertise_callback,
+    cheque_callback,
+    cheque_claim_callback,
+    cheque_wizard_callback,
     country_callback,
     earn_page_callback,
     issued_now,
@@ -36,6 +40,12 @@ from pr_point.bot.callbacks import (
 from pr_point.core.i18n import translate
 from pr_point.core.locales import SUPPORTED_LOCALES
 from pr_point.core.security import view_confirm_token
+from pr_point.domain.policies import (
+    DEFAULT_CHEQUE_EXPIRY_DAYS,
+    MAX_CHEQUE_ACTIVATIONS,
+    MAX_CHEQUE_TOTAL_POINTS,
+    MIN_CHEQUE_POINTS,
+)
 
 _LEVEL_CODES = ("starter", "bronze", "silver", "gold", "platinum")
 
@@ -1524,5 +1534,513 @@ def cancel_confirm_keyboard(
                     ).pack(),
                 )
             ],
+        ]
+    )
+
+
+# ------------------------------------------------------------------- cheques
+
+
+def render_cheques_home(locale: str) -> str:
+    return "\n".join(
+        [
+            translate("cheque.home.title", locale=locale),
+            translate("cheque.home.hint", locale=locale),
+            translate(
+                "cheque.home.rules",
+                locale=locale,
+                min_points=MIN_CHEQUE_POINTS,
+                max_points=MAX_CHEQUE_TOTAL_POINTS,
+                max_activations=MAX_CHEQUE_ACTIVATIONS,
+                days=DEFAULT_CHEQUE_EXPIRY_DAYS,
+            ),
+        ]
+    )
+
+
+def cheques_home_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.new", locale=locale),
+                    callback_data=cheque_callback("new", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.list", locale=locale),
+                    callback_data=cheque_callback("list", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_cheque_wizard_amount(locale: str) -> str:
+    return "\n".join(
+        [
+            translate(
+                "cheque.wizard.amount.prompt",
+                locale=locale,
+                min_points=MIN_CHEQUE_POINTS,
+                max_points=MAX_CHEQUE_TOTAL_POINTS,
+            ),
+            translate("cheque.wizard.amount.hint", locale=locale),
+        ]
+    )
+
+
+def render_cheque_wizard_activations(amount_total: int, locale: str) -> str:
+    return "\n".join(
+        [
+            translate(
+                "cheque.wizard.activations.prompt",
+                locale=locale,
+                amount=amount_total,
+                max_activations=MAX_CHEQUE_ACTIVATIONS,
+            ),
+            translate("cheque.wizard.activations.hint", locale=locale),
+        ]
+    )
+
+
+def cheque_wizard_text_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=cheque_wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=cheque_wizard_callback(
+                        "cancel", telegram_id, issued=issued
+                    ).pack(),
+                ),
+            ]
+        ]
+    )
+
+
+def render_cheque_preview(
+    preview: ChequePreview, amount_total: int, activation_limit: int, locale: str
+) -> str:
+    return "\n".join(
+        [
+            translate("cheque.preview.title", locale=locale),
+            translate("cheque.preview.total", locale=locale, amount=amount_total),
+            translate(
+                "cheque.preview.activations",
+                locale=locale,
+                count=activation_limit,
+            ),
+            translate(
+                "cheque.preview.per_activation",
+                locale=locale,
+                amount=preview.amount_per_activation,
+            ),
+            translate(
+                "cheque.preview.expires",
+                locale=locale,
+                at=_format_time(preview.expires_at),
+            ),
+            translate("cheque.preview.reserve_note", locale=locale, amount=amount_total),
+        ]
+    )
+
+
+def cheque_preview_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.confirm", locale=locale),
+                    callback_data=cheque_wizard_callback(
+                        "confirm", telegram_id, issued=issued
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=cheque_wizard_callback("back", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=cheque_wizard_callback(
+                        "cancel", telegram_id, issued=issued
+                    ).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def render_cheque_created(
+    view: ChequeView,
+    *,
+    code: str,
+    deep_link: str | None,
+    locale: str,
+) -> str:
+    lines = [
+        translate("cheque.created.title", locale=locale),
+        translate("cheque.created.total", locale=locale, amount=view.amount_total),
+        translate(
+            "cheque.created.activations",
+            locale=locale,
+            count=view.activation_limit,
+        ),
+        translate(
+            "cheque.created.per_activation",
+            locale=locale,
+            amount=view.amount_per_activation,
+        ),
+        translate("cheque.created.expires", locale=locale, at=_format_time(view.expires_at)),
+    ]
+    if deep_link is not None:
+        lines.append(translate("cheque.created.link", locale=locale, link=deep_link))
+    else:
+        lines.append(translate("cheque.created.link_unavailable", locale=locale))
+    lines.append(translate("cheque.created.code", locale=locale, code=code))
+    lines.append(translate("cheque.created.share_hint", locale=locale))
+    return "\n".join(lines)
+
+
+def cheque_created_keyboard(cheque_id: int, locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.open", locale=locale),
+                    callback_data=cheque_callback(
+                        "open", telegram_id, cheque_id=cheque_id, issued=issued
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.list", locale=locale),
+                    callback_data=cheque_callback("list", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def render_cheque_list(page: ChequePage, locale: str) -> str:
+    lines = [translate("cheque.list.title", locale=locale)]
+    if not page.items:
+        lines.append(translate("cheque.list.empty", locale=locale))
+        return "\n".join(lines)
+    lines.append(
+        translate(
+            "cheque.list.page",
+            locale=locale,
+            page=page.page,
+            pages=page.pages,
+            total=page.total,
+        )
+    )
+    for item in page.items:
+        lines.append(
+            translate(
+                "cheque.list.item",
+                locale=locale,
+                cheque_id=item.cheque_id,
+                status=_status_label(item.status.value, locale),
+                claimed=item.activation_count,
+                limit=item.activation_limit,
+                remaining=item.remaining_amount,
+                expires=_format_time(item.expires_at),
+            )
+        )
+    return "\n".join(lines)
+
+
+def cheque_list_keyboard(page: ChequePage, locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in page.items:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(
+                        "cheque.button.open_item",
+                        locale=locale,
+                        cheque_id=item.cheque_id,
+                    ),
+                    callback_data=cheque_callback(
+                        "open",
+                        telegram_id,
+                        cheque_id=item.cheque_id,
+                        page=page.page,
+                        issued=issued,
+                    ).pack(),
+                )
+            ]
+        )
+    navigation: list[InlineKeyboardButton] = []
+    if page.has_previous:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("cheque.button.prev", locale=locale),
+                callback_data=cheque_callback(
+                    "list", telegram_id, page=page.page - 1, issued=issued
+                ).pack(),
+            )
+        )
+    if page.has_next:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("cheque.button.next", locale=locale),
+                callback_data=cheque_callback(
+                    "list", telegram_id, page=page.page + 1, issued=issued
+                ).pack(),
+            )
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("cheque.button.new", locale=locale),
+                callback_data=cheque_callback("new", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_cheque_detail(view: ChequeView, *, deep_link: str | None, locale: str) -> str:
+    lines = [
+        translate("cheque.detail.title", locale=locale, cheque_id=view.cheque_id),
+        translate(
+            "cheque.detail.status",
+            locale=locale,
+            status=_status_label(view.status.value, locale),
+        ),
+        translate("cheque.detail.total", locale=locale, amount=view.amount_total),
+        translate(
+            "cheque.detail.per_activation",
+            locale=locale,
+            amount=view.amount_per_activation,
+        ),
+        translate(
+            "cheque.detail.claimed",
+            locale=locale,
+            count=view.activation_count,
+            limit=view.activation_limit,
+        ),
+        translate("cheque.detail.remaining", locale=locale, amount=view.remaining_amount),
+        translate("cheque.detail.expires", locale=locale, at=_format_time(view.expires_at)),
+        translate("cheque.detail.created", locale=locale, at=_format_time(view.created_at)),
+    ]
+    if view.code is not None:
+        lines.append(translate("cheque.detail.code", locale=locale, code=view.code))
+    if deep_link is not None:
+        lines.append(translate("cheque.detail.link", locale=locale, link=deep_link))
+    if view.status.value == "cancelled":
+        lines.append(translate("cheque.detail.cancelled", locale=locale))
+    elif view.status.value == "expired":
+        lines.append(translate("cheque.detail.expired", locale=locale))
+    return "\n".join(lines)
+
+
+def cheque_detail_keyboard(
+    view: ChequeView, locale: str, telegram_id: int, *, page: int = 1
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    if view.status.value in {"active", "partially_claimed"} and view.remaining_amount > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.button.cancel", locale=locale),
+                    callback_data=cheque_callback(
+                        "cancel",
+                        telegram_id,
+                        cheque_id=view.cheque_id,
+                        page=page,
+                        issued=issued,
+                    ).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("cheque.button.list", locale=locale),
+                callback_data=cheque_callback("list", telegram_id, page=page, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_cheque_cancel_confirm(view: ChequeView, locale: str) -> str:
+    return "\n".join(
+        [
+            translate(
+                "cheque.cancel.confirm.title",
+                locale=locale,
+                cheque_id=view.cheque_id,
+            ),
+            translate(
+                "cheque.cancel.confirm.body",
+                locale=locale,
+                refund=view.remaining_amount,
+                claimed=view.activation_count,
+                limit=view.activation_limit,
+            ),
+        ]
+    )
+
+
+def cheque_cancel_confirm_keyboard(
+    cheque_id: int, locale: str, telegram_id: int, *, page: int = 1
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.cancel.yes", locale=locale),
+                    callback_data=cheque_callback(
+                        "cancel_confirm",
+                        telegram_id,
+                        cheque_id=cheque_id,
+                        page=page,
+                        issued=issued,
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=cheque_callback(
+                        "open",
+                        telegram_id,
+                        cheque_id=cheque_id,
+                        page=page,
+                        issued=issued,
+                    ).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_cheque_claim_preview(view: ChequeView, locale: str) -> str:
+    return "\n".join(
+        [
+            translate("cheque.claim.preview.title", locale=locale),
+            translate(
+                "cheque.claim.preview.amount",
+                locale=locale,
+                amount=view.amount_per_activation,
+            ),
+            translate("cheque.claim.preview.total", locale=locale, amount=view.amount_total),
+            translate(
+                "cheque.claim.preview.progress",
+                locale=locale,
+                claimed=view.activation_count,
+                limit=view.activation_limit,
+            ),
+            translate(
+                "cheque.claim.preview.expires",
+                locale=locale,
+                at=_format_time(view.expires_at),
+            ),
+            translate("cheque.claim.preview.hint", locale=locale),
+        ]
+    )
+
+
+def cheque_claim_keyboard(
+    cheque_id: int,
+    token: str,
+    locale: str,
+    telegram_id: int,
+    *,
+    issued: int | None = None,
+) -> InlineKeyboardMarkup:
+    issued_at = issued_now() if issued is None else issued
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("cheque.claim.button", locale=locale),
+                    callback_data=cheque_claim_callback(
+                        cheque_id, token, telegram_id, issued=issued_at
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued_at).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def render_cheque_claim_success(outcome, locale: str) -> str:
+    return translate(
+        "cheque.claim.success",
+        locale=locale,
+        amount=outcome.amount,
+        claimed=outcome.activation_count,
+        limit=outcome.activation_limit,
+    )
+
+
+def render_cheque_claim_already(outcome, locale: str) -> str:
+    return translate("cheque.claim.already", locale=locale, amount=outcome.amount)
+
+
+def render_cheque_claim_expired(locale: str) -> str:
+    return translate("cheque.claim.expired", locale=locale)
+
+
+def render_cheque_claim_self(locale: str) -> str:
+    return translate("cheque.claim.self", locale=locale)
+
+
+def cheque_result_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("earn.button.menu", locale=locale),
+                    callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+                )
+            ]
         ]
     )

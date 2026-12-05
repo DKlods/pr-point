@@ -1255,3 +1255,291 @@ msgstr "Telegram is temporarily unavailable. Try again later; no Points were tak
 
 msgid "advertise.error.preflight_telegram_error"
 msgstr "The target could not be checked in Telegram. No Points were taken."
+
+msgid "status.partially_claimed"
+msgstr "Partially claimed"
+
+msgid "status.fully_claimed"
+msgstr "Fully claimed"
+
+msgid "cheque.home.title"
+msgstr "🧾 Cheques"
+
+msgid "cheque.home.hint"
+msgstr "Create a cheque, share its link, and let others claim one activation each."
+
+msgid "cheque.home.rules"
+msgstr "Total {min_points}–{max_points} Points, up to {max_activations} activations, expires in {days} days. The full amount is reserved when you create it."
+
+msgid "cheque.button.new"
+msgstr "➕ Create a cheque"
+
+msgid "cheque.button.list"
+msgstr "📋 My cheques"
+
+msgid "cheque.button.open"
+msgstr "Open cheque"
+
+msgid "cheque.button.open_item"
+msgstr "Cheque #{cheque_id}"
+
+msgid "cheque.button.prev"
+msgstr "◀ Previous"
+
+msgid "cheque.button.next"
+msgstr "Next ▶"
+
+msgid "cheque.button.confirm"
+msgstr "✅ Create and fund"
+
+msgid "cheque.button.cancel"
+msgstr "Cancel cheque"
+
+msgid "cheque.wizard.amount.prompt"
+msgstr "How many Points should the cheque hold in total ({min_points}–{max_points})?"
+
+msgid "cheque.wizard.amount.hint"
+msgstr "The whole amount is reserved from your available balance when you confirm."
+
+msgid "cheque.wizard.activations.prompt"
+msgstr "How many activations should a {amount}-Point cheque have?"
+
+msgid "cheque.wizard.activations.hint"
+msgstr "Each activation receives an equal share. The total must divide exactly."
+
+msgid "cheque.wizard.cancelled"
+msgstr "Cheque creation cancelled."
+
+msgid "cheque.preview.title"
+msgstr "Cheque preview"
+
+msgid "cheque.preview.total"
+msgstr "Total: {amount} Points"
+
+msgid "cheque.preview.activations"
+msgstr "Activations: {count}"
+
+msgid "cheque.preview.per_activation"
+msgstr "Per activation: {amount} Points"
+
+msgid "cheque.preview.expires"
+msgstr "Expires: {at}"
+
+msgid "cheque.preview.reserve_note"
+msgstr "{amount} Points will be reserved in escrow. You can cancel later and get the unclaimed remainder back."
+
+msgid "cheque.created.title"
+msgstr "✅ Cheque created"
+
+msgid "cheque.created.total"
+msgstr "Total: {amount} Points"
+
+msgid "cheque.created.activations"
+msgstr "Activations: {count}"
+
+msgid "cheque.created.per_activation"
+msgstr "Per activation: {amount} Points"
+
+msgid "cheque.created.expires"
+msgstr "Expires: {at}"
+
+msgid "cheque.created.link"
+msgstr "Share this link: {link}"
+
+msgid "cheque.created.link_unavailable"
+msgstr "The bot username is not known, so the deep link cannot be rendered. Share the code below."
+
+msgid "cheque.created.code"
+msgstr "Code: {code}"
+
+msgid "cheque.created.share_hint"
+msgstr "Only share this link with people you want to receive the Points."
+
+msgid "cheque.created.done"
+msgstr "Cheque created and funded."
+
+msgid "cheque.list.title"
+msgstr "📋 My cheques"
+
+msgid "cheque.list.empty"
+msgstr "You have not created any cheques yet."
+
+msgid "cheque.list.page"
+msgstr "Page {page}/{pages} — {total} cheques"
+
+msgid "cheque.list.item"
+msgstr "#{cheque_id} — {status}; claimed {claimed}/{limit}; remaining {remaining} Points; expires {expires}"
+
+msgid "cheque.detail.title"
+msgstr "Cheque #{cheque_id}"
+
+msgid "cheque.detail.status"
+msgstr "Status: {status}"
+
+msgid "cheque.detail.total"
+msgstr "Total: {amount} Points"
+
+msgid "cheque.detail.per_activation"
+msgstr "Per activation: {amount} Points"
+
+msgid "cheque.detail.claimed"
+msgstr "Claimed: {count}/{limit}"
+
+msgid "cheque.detail.remaining"
+msgstr "Unclaimed remainder: {amount} Points"
+
+msgid "cheque.detail.expires"
+msgstr "Expires: {at}"
+
+msgid "cheque.detail.created"
+msgstr "Created: {at}"
+
+msgid "cheque.detail.code"
+msgstr "Code: {code}"
+
+msgid "cheque.detail.link"
+msgstr "Link: {link}"
+
+msgid "cheque.detail.cancelled"
+msgstr "This cheque is cancelled."
+
+msgid "cheque.detail.expired"
+msgstr "This cheque has expired."
+
+msgid "cheque.cancel.confirm.title"
+msgstr "Cancel cheque #{cheque_id}?"
+
+msgid "cheque.cancel.confirm.body"
+msgstr "{refund} Points will be returned to you. {claimed}/{limit} activations were claimed."
+
+msgid "cheque.cancel.yes"
+msgstr "Yes, cancel and refund"
+
+msgid "cheque.cancel.done"
+msgstr "Cheque cancelled. Refunded {amount} Points."
+
+msgid "cheque.cancel.already"
+msgstr "This cheque is already closed."
+
+msgid "cheque.cancel.expired"
+msgstr "The cheque expired first. Refunded {amount} Points."
+
+msgid "cheque.claim.preview.title"
+msgstr "🎁 Cheque"
+
+msgid "cheque.claim.preview.amount"
+msgstr "You will receive: {amount} Points"
+
+msgid "cheque.claim.preview.total"
+msgstr "Cheque total: {amount} Points"
+
+msgid "cheque.claim.preview.progress"
+msgstr "Claimed: {claimed}/{limit}"
+
+msgid "cheque.claim.preview.expires"
+msgstr "Expires: {at}"
+
+msgid "cheque.claim.preview.hint"
+msgstr "One activation per person. Tap the button to claim."
+
+msgid "cheque.claim.button"
+msgstr "🎁 Claim Points"
+
+msgid "cheque.claim.success"
+msgstr "✅ You claimed {amount} Points. Progress: {claimed}/{limit}."
+
+msgid "cheque.claim.already"
+msgstr "You already claimed {amount} Points from this cheque."
+
+msgid "cheque.claim.expired"
+msgstr "This cheque has expired. The unclaimed remainder was returned to the creator."
+
+msgid "cheque.claim.self"
+msgstr "You cannot claim your own cheque."
+
+msgid "cheque.claim.status.cancelled"
+msgstr "This cheque is cancelled."
+
+msgid "cheque.claim.status.expired"
+msgstr "This cheque has expired."
+
+msgid "cheque.claim.status.fully_claimed"
+msgstr "All activations have already been claimed."
+
+msgid "cheque.error.unavailable"
+msgstr "Cheques are temporarily unavailable."
+
+msgid "cheque.error.invalid_number"
+msgstr "Send a whole number."
+
+msgid "cheque.error.invalid_amount"
+msgstr "Enter a valid total amount."
+
+msgid "cheque.error.invalid_activations"
+msgstr "Enter a valid number of activations."
+
+msgid "cheque.error.amount_not_divisible"
+msgstr "The total must divide exactly by the number of activations."
+
+msgid "cheque.error.not_found"
+msgstr "Cheque not found. Check the link."
+
+msgid "cheque.error.insufficient_balance"
+msgstr "Not enough available Points to fund this cheque."
+
+msgid "cheque.error.self_claim"
+msgstr "You cannot claim your own cheque."
+
+msgid "cheque.error.cancelled"
+msgstr "This cheque was cancelled."
+
+msgid "cheque.error.expired"
+msgstr "This cheque has expired."
+
+msgid "cheque.error.exhausted"
+msgstr "All activations have already been claimed."
+
+msgid "cheque.error.fully_claimed"
+msgstr "A fully claimed cheque cannot be cancelled."
+
+msgid "cheque.error.claimant_inactive"
+msgstr "Your account cannot claim cheques right now."
+
+msgid "cheque.error.creator_inactive"
+msgstr "Your account cannot create cheques right now."
+
+msgid "cheque.error.creator_missing"
+msgstr "Account not found."
+
+msgid "cheque.error.claimant_missing"
+msgstr "Account not found."
+
+msgid "cheque.error.code_invalid"
+msgstr "The cheque code is invalid."
+
+msgid "cheque.error.code_conflict"
+msgstr "This cheque code is already in use."
+
+msgid "cheque.error.escrow_mismatch"
+msgstr "The cheque escrow is inconsistent. Contact support."
+
+msgid "cheque.error.escrow_missing"
+msgstr "The cheque escrow is inconsistent. Contact support."
+
+msgid "cheque.error.escrow_underfunded"
+msgstr "The cheque escrow is inconsistent. Contact support."
+
+msgid "cheque.error.invalid_expiry"
+msgstr "Invalid cheque expiry."
+
+msgid "notify.cheque.claimed"
+msgstr "You claimed {amount} Points from cheque #{cheque_id}."
+
+msgid "notify.cheque.claimed_creator"
+msgstr "Cheque #{cheque_id}: {amount} Points claimed ({activation_count}/{activation_limit})."
+
+msgid "notify.cheque.cancelled"
+msgstr "Cheque #{cheque_id} cancelled. Refunded {refunded} Points."
+
+msgid "notify.cheque.expired"
+msgstr "Cheque #{cheque_id} expired. Refunded {refunded} Points."

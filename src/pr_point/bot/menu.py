@@ -22,7 +22,10 @@ MENU_ACTIONS: tuple[str, ...] = (
 ACCOUNT_ACTION = "menu.account"
 EARN_ACTION = "menu.earn"
 ADVERTISE_ACTION = "menu.advertise"
-IMPLEMENTED_ACTIONS: frozenset[str] = frozenset({ACCOUNT_ACTION, EARN_ACTION, ADVERTISE_ACTION})
+CHEQUES_ACTION = "menu.cheques"
+IMPLEMENTED_ACTIONS: frozenset[str] = frozenset(
+    {ACCOUNT_ACTION, EARN_ACTION, ADVERTISE_ACTION, CHEQUES_ACTION}
+)
 
 
 def menu_label(action: str, locale: str) -> str:

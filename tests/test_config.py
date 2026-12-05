@@ -131,8 +131,35 @@ def test_view_confirm_secret_is_required_in_production() -> None:
     settings = make_settings(
         environment="production",
         view_confirm_secret=SecretStr("x" * 32),
+        cheque_secret=SecretStr("c" * 32),
     )
     assert settings.view_confirm_secret_value == "x" * 32
+
+
+def test_cheque_secret_is_required_in_production() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(
+            environment="production",
+            view_confirm_secret=SecretStr("x" * 32),
+        )
+    settings = make_settings(
+        environment="production",
+        view_confirm_secret=SecretStr("x" * 32),
+        cheque_secret=SecretStr("c" * 32),
+    )
+    assert settings.cheque_secret_value == "c" * 32
+    assert settings.cheque_configured is True
+    assert settings.safe_summary()["cheque_secret_set"] is True
+    assert "c" * 32 not in repr(settings.safe_summary())
+
+
+def test_cheque_secret_has_a_minimum_length() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(cheque_secret=SecretStr("short"))
+    secret = "q" * 32
+    settings = make_settings(cheque_secret=SecretStr(secret))
+    assert settings.cheque_secret_value == secret
+    assert settings.cheque_configured is True
 
 
 def test_view_confirm_secret_has_a_minimum_length_and_stays_secret() -> None:

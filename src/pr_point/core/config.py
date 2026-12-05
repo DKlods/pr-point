@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     # view-post attempts cannot start and confirmation callbacks are rejected.
     view_confirm_secret: SecretStr | None = None
 
+    # Master secret for cheque bearer codes. Keys for the lookup digest, the
+    # reversible ciphertext, and short-lived claim tokens are derived from it
+    # with HKDF. A missing secret disables cheque creation/claim-by-code and is
+    # rejected in production; it is never rendered or logged.
+    cheque_secret: SecretStr | None = None
+
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint"
     )
@@ -111,6 +117,7 @@ class Settings(BaseSettings):
     rate_limit_hide_per_minute: int = Field(default=10, ge=1, le=600)
     rate_limit_callback_per_minute: int = Field(default=60, ge=1, le=6000)
     rate_limit_screenshot_per_hour: int = Field(default=10, ge=1, le=600)
+    rate_limit_cheque_claim_per_minute: int = Field(default=10, ge=1, le=600)
 
     # Update types requested from Telegram. ``message_reaction`` is required for
     # automatic reaction tasks; removing it disables that mode instead of
@@ -163,6 +170,16 @@ class Settings(BaseSettings):
         if unknown:
             raise ValueError("SUPPORTED_LOCALES contains unsupported codes: " + ", ".join(unknown))
         return ",".join(dict.fromkeys(codes))
+
+    @field_validator("cheque_secret")
+    @classmethod
+    def _validate_cheque_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return value
+        secret = value.get_secret_value()
+        if len(secret) < 32:
+            raise ValueError("CHEQUE_SECRET must be at least 32 characters")
+        return value
 
     @field_validator("view_confirm_secret")
     @classmethod
@@ -222,6 +239,8 @@ class Settings(BaseSettings):
             raise ValueError("DEFAULT_LOCALE must be listed in SUPPORTED_LOCALES")
         if self.environment == "production" and self.view_confirm_secret is None:
             raise ValueError("VIEW_CONFIRM_SECRET is required in production")
+        if self.environment == "production" and self.cheque_secret is None:
+            raise ValueError("CHEQUE_SECRET is required in production")
         if self.web_app_enabled and self.web_app_attestation_secret is None:
             raise ValueError("WEB_APP_ATTESTATION_SECRET is required when WEB_APP_ENABLED is true")
         return self
@@ -243,6 +262,17 @@ class Settings(BaseSettings):
         if self.bot_token is None:
             return None
         return self.bot_token.get_secret_value()
+
+    @property
+    def cheque_secret_value(self) -> str | None:
+        """Return the cheque master secret for codec wiring, never for logs."""
+        if self.cheque_secret is None:
+            return None
+        return self.cheque_secret.get_secret_value()
+
+    @property
+    def cheque_configured(self) -> bool:
+        return self.cheque_secret is not None
 
     @property
     def web_app_attestation_secret_value(self) -> str | None:
@@ -286,6 +316,7 @@ class Settings(BaseSettings):
             "environment": self.environment,
             "bot_token_set": self.bot_token is not None,
             "view_confirm_secret_set": self.view_confirm_secret is not None,
+            "cheque_secret_set": self.cheque_secret is not None,
             "web_app_attestation_secret_set": self.web_app_attestation_secret is not None,
             "database_dsn": redact_dsn(self.database_url.get_secret_value()),
             "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),

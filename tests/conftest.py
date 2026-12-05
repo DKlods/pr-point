@@ -34,6 +34,7 @@ SETTINGS_ENV_VARS = (
     "ENVIRONMENT",
     "BOT_TOKEN",
     "VIEW_CONFIRM_SECRET",
+    "CHEQUE_SECRET",
     "DATABASE_URL",
     "REDIS_URL",
     "LOG_LEVEL",
@@ -61,6 +62,7 @@ SETTINGS_ENV_VARS = (
     "RATE_LIMIT_HIDE_PER_MINUTE",
     "RATE_LIMIT_CALLBACK_PER_MINUTE",
     "RATE_LIMIT_SCREENSHOT_PER_HOUR",
+    "RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE",
     "WEB_APP_AUTH_MAX_AGE_SECONDS",
     "WEB_APP_NONCE_TTL_SECONDS",
     "WEB_APP_ATTESTATION_SECRET",
@@ -145,6 +147,7 @@ async def clean_db(db_engine: AsyncEngine) -> None:
                 "campaigns, campaign_countries, campaign_funding_operations, "
                 "campaign_refund_operations, tasks, task_attempts, task_completions, "
                 "task_submissions, user_hidden_tasks, reports, notification_outbox, "
+                "cheques, cheque_claims, "
                 "fee_waivers, managed_chats, processed_updates, "
                 "auto_campaigns, auto_campaign_posts "
                 "RESTART IDENTITY CASCADE"

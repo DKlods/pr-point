@@ -53,6 +53,9 @@ Copy `.env.example` to `.env`. Never commit `.env`.
 | `WORKER_HEARTBEAT_TTL_SECONDS` | worker | `30` | Redis key expiry |
 | `HEALTH_HOST` | bot | `127.0.0.1` | Compose sets `0.0.0.0` |
 | `HEALTH_PORT` | bot | `8080` | Must be free on the host/container |
+| `VIEW_CONFIRM_SECRET` | bot | — | Required in production; at least 32 characters; signs timed view-post callbacks |
+| `CHEQUE_SECRET` | bot | — | Required in production; at least 32 characters; derives cheque lookup/ciphertext/claim-token keys. Rotating it invalidates outstanding codes. |
+| `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` | bot | `10` | Per-user cheque claim attempts; Redis unavailable fails closed |
 
 Secrets are parsed as `SecretStr`. `Settings.safe_summary()`, the JSON formatter, and configuration errors never print a token or DSN password. Validation errors are rendered without pydantic's `input_value`.
 

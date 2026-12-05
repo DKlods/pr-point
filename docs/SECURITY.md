@@ -3,7 +3,7 @@
 **Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (3 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, fail-closed Premium Boost checks, advertiser campaign preflight for target existence/access/admin rights, task-type URL validation, and explicit verification-mode selection. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, cheque/invite encryption at rest, incident tooling, automatic submission escalation, and the multi-day retention hold.
+**Implementation state (5 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, fail-closed Premium Boost checks, advertiser campaign preflight for target existence/access/admin rights, task-type URL validation, explicit verification-mode selection, cheque code HMAC lookup/AES-GCM storage with HKDF-derived keys, and atomic row-locked cheque claims/refunds. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, invite-link encryption at rest, cheque key-version rotation, incident tooling, automatic submission escalation, and the multi-day retention hold.
 
 ---
 
@@ -110,13 +110,13 @@
 
 ### 4.3 Cheque code handling
 
-- Generate 20 random bytes with `secrets.token_bytes`.
-- Encode base32 lowercase without padding (32 chars).
-- Store `HMAC-SHA256(pepper, code)` for lookup and AES-GCM ciphertext for creator re-display.
-- Use constant-time comparison for any direct secret comparison.
-- Never log the code, hash input, ciphertext, or full deep link.
-- Rate-limit claims per user and per cheque.
-- Rotate the pepper/key with a version prefix so old codes can still be verified during a migration window.
+- Generate 20 random bytes with `secrets.token_bytes` and encode them as lowercase, unpadded base32 (32 characters). `cheque_` plus the code is 39 characters, inside Telegram's 64-character `A-Za-z0-9_-` start-payload limit.
+- Derive three 32-byte keys from the configured `CHEQUE_SECRET` (minimum 32 characters) with HKDF-SHA256 and distinct `lookup`, `ciphertext`, and `claim-token` info labels.
+- Store `HMAC-SHA256(lookup_key, code)` in `cheques.code_hash` and AES-256-GCM `nonce || ciphertext` in `cheques.code_ciphertext`. Decrypt only for the creator's own cheque screens.
+- The claim button carries a 24-character HMAC token bound to `(cheque_id, user_id, issued)`; the bearer code never appears in callback data.
+- Use constant-time comparison for claim-token checks. Never log the code, hash input, ciphertext, claim token, or full deep link.
+- Rate-limit claims. Phase 8 enforces `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default 10) per Telegram user. The per-hour and per-cheque buckets described in section 7 are not yet implemented.
+- Key-version prefixes and online rotation are **not** implemented in v1. Rotating `CHEQUE_SECRET` makes outstanding codes unlookupable and their ciphertext undecryptable; treat rotation as a planned reissue/migration, not a background key roll.
 
 ### 4.4 Private invite links
 
@@ -197,8 +197,7 @@ Default limits (configurable; Redis token buckets):
 | Callback queries | 60/minute per user |
 | Task verification checks | 20/minute per user |
 | Screenshot submissions | 10/hour per user (configurable; Phase 6 implementation) |
-| Cheque claim attempts | 5/minute and 20/hour per user |
-| Cheque claim attempts per cheque | 30/hour across users |
+| Cheque claim attempts | 10/minute per user (implemented; configurable). The planned 20/hour per-user and 30/hour per-cheque buckets are not implemented. |
 | Campaign creation | 5/hour per user |
 | Support tickets | 5/hour per user |
 | Admin broadcasts | Throttled per Telegram limits; explicit confirmation |
@@ -528,3 +527,38 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Full suite: **327 passed** with real PostgreSQL 18.7 and Redis 8.10.3.
 - Preflight unit tests use a fake `TelegramGateway`; the real `getMe` call succeeded once but the full live target flow (real channel/group admin checks, reaction updates, boost prerequisites) was **not executed**. No CI pass is claimed.
 - Retention is informational only: no multi-day hold or enforcement exists in this phase.
+
+---
+
+## 17. Phase 8 security record — cheques
+
+### 17.1 Threat model and controls
+
+| Threat | Control |
+|---|---|
+| Guessing a cheque code | 160-bit random code; Telegram-safe opaque payload; keyed HMAC lookup; no sequential ids |
+| Code leaking from the database or logs | No plaintext column; HMAC digest for lookup; AES-256-GCM for creator re-display; code/token never logged |
+| Reusing a creator's callback in another account | Every cheque callback binds the Telegram id and issue time; handlers reject foreign owners and stale callbacks |
+| Forging a claim button | Claim callback carries an HMAC token bound to `(cheque_id, user_id, issued)`, verified before the service call |
+| Double-claiming or over-claiming | `SELECT ... FOR UPDATE` on the cheque; unique `(cheque_id, user_id)`; activation-count predicate; ledger idempotency key |
+| Claim vs cancel/expiry races | Both paths lock the same cheque row and use the database clock; the loser observes the terminal state and does not move money twice |
+| Creator claiming their own cheque | Rejected in the service before any ledger posting |
+| Duplicate confirm charging twice | The pre-generated code doubles as an idempotency key under a transaction advisory lock on its digest; a duplicate returns the funded cheque |
+| Bearer code leaking through Telegram callback data | Claim buttons contain only the short HMAC token; the deep link is sent only on the creator's own screen |
+| Refunding claimed value | Only `cheque_escrow.balance` is refunded; the service additionally asserts the escrow equals the unclaimed expected amount |
+
+### 17.2 Operational notes
+
+- `CHEQUE_SECRET` is required in production (minimum 32 characters) and is validated at startup. Without it, cheque creation and claim-by-code are unavailable rather than silently using a weak default.
+- The code is encrypted so the creator can re-open their own cheque; the service never decrypts a code for a claimant or for list pages.
+- The creation wizard keeps the generated code between steps so a duplicate confirm reuses the same idempotency key. FSM data lives in Redis, so the code is sealed with AES-256-GCM (base64 for JSON) rather than stored in plaintext.
+- Notifications are written to the outbox in the same transaction as the claim, cancel, or expiry; they contain the cheque id and amount, never the code.
+- Cheque creation, claim, and refund use the existing ledger service and the same ascending-account-id lock order as campaigns. No direct balance edit exists in the cheque module.
+- Expiry uses `DatabaseClock` inside the transaction and is also swept by the worker. A claim and the expiry worker can race; the row lock and terminal-status checks make the outcome exactly-once.
+
+### 17.3 Verification and limitations
+
+- Cheque tests cover token secrecy, validation, funding, idempotent duplicate confirmation, self-claim rejection, duplicate-claim idempotency, refunds, list/detail, and the expiry worker.
+- Real-PostgreSQL concurrency tests cover last-activation, over-capacity, duplicate requests, claim vs cancel, and claim vs expiry, repeated three times.
+- Live Telegram deep-link/claim verification was **not executed**; no bot token was used for a live run and no CI pass is claimed.
+- Key rotation and per-cheque/hour claim throttling remain future work.

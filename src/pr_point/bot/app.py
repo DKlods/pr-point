@@ -134,6 +134,7 @@ async def run_bot(settings: Settings, token: str) -> None:
                 "Could not reach the Telegram Bot API. Check network access to api.telegram.org."
             ) from exc
         logger.info("bot.authenticated bot_id=%s username=%s", me.id, me.username)
+        dispatcher["bot_username"] = me.username
         await redis_client.client.set(
             "pr_point:bot:identity",
             f"{me.id}",

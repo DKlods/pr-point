@@ -792,3 +792,54 @@ The correction suite uses a fake `TelegramGateway` for target checks. That is un
 | CI | GitHub Actions | **not executed; no pass claimed** |
 
 Manual Premium Boost evidence is a screenshot reviewed by the campaign owner/moderator; it is not cryptographic proof and the bot does not call `getUserChatBoosts` for manual tasks.
+
+---
+
+## 19. Phase 8 executed test record — cheques (5 December 2026)
+
+### 19.1 Service, security, and UI
+
+| Layer / scenario | Test | Result |
+|---|---|---|
+| Unit — code generation, normalization, keyed digest, AES-GCM round-trip, claim-token binding | `tests/test_cheques.py` | passed |
+| Unit — validation: minimum, maximum, activations, divisibility, expiry bounds | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — creation funds escrow and debits the creator exactly once | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — duplicate confirmation with the same code returns the funded cheque | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — claim credits one activation, sets status, and refuses a second claim | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — self-claim, cancelled, expired, exhausted, and underfunded rejections; a retry after the last activation stays idempotent | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — cancel/expiry refunds only the unclaimed remainder | `tests/test_cheques.py` | passed |
+| Security — plaintext code absent from the cheque row and ledger metadata | `tests/test_cheques.py` | passed |
+| Real PostgreSQL — creator list/detail isolation and pagination | `tests/test_cheques.py` | passed |
+| Worker — due cheques expire and refund, non-due cheques do not | `tests/test_cheques.py` | passed |
+| UI — menu opens cheque home | `tests/test_cheque_ui.py` | passed |
+| UI — wizard amount → activations → preview → confirm → deep link | `tests/test_cheque_ui.py` | passed |
+| UI — duplicate confirm does not double fund | `tests/test_cheque_ui.py` | passed |
+| UI — claim preview then claim callback credits once and shows already-claimed | `tests/test_cheque_ui.py` | passed |
+| UI — callback token bound to another user is rejected without editing the screen | `tests/test_cheque_ui.py` | passed |
+| UI — cancel confirm refunds the unclaimed remainder | `tests/test_cheque_ui.py` | passed |
+| Config — cheque secret required in production, minimum length, redacted summary | `tests/test_config.py` | passed |
+
+### 19.2 Real-PostgreSQL concurrency
+
+`tests/test_cheques_postgres.py` contains five scenarios, each parametrized over three iterations (15 tests per run). The file was run three times: **15 passed** each run, 45 scenario executions total.
+
+| Scenario | Invariant |
+|---|---|
+| Last activation | Exactly one claimant wins; the loser sees exhausted; escrow and claims reconcile |
+| Over-capacity | Claims never exceed `activation_limit`; no negative escrow |
+| Duplicate request | The same user is credited once under concurrent retries |
+| Claim vs cancel | Exactly one terminal outcome; total value is conserved |
+| Claim vs expiry | Exactly one terminal outcome; no claim and refund both pay the same amount |
+
+### 19.3 Repository-wide checks
+
+| Check | Result |
+|---|---|
+| Full suite | **398 passed** (107.42 s) on Python 3.14.10, PostgreSQL 18.7, Redis 8.10.3 |
+| Ruff | `ruff check src tests` and `ruff format --check src tests` passed |
+| Babel | RU/EN catalogs compiled |
+| Alembic | `alembic current`/`heads` at `9f2c7a1b4d6e`; `alembic check` reported no new operations |
+| Live Telegram deep-link/claim | **not executed — no live bot run was performed** |
+| CI | GitHub Actions | **not executed; no pass claimed** |
+
+The test environment uses real PostgreSQL and Redis; the SQLAlchemy C-extension wheels were unavailable under host policy, so the pure-Python fallback was used. That is a local environment limitation, not a test-only mock of the database.

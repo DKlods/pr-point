@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from pr_point.application.campaigns import finalize_pending_cancellations
+from pr_point.application.cheques import expire_due_cheques
 from pr_point.application.outbox import process_due_notifications
 from pr_point.application.settlement import expire_due_attempts
 from pr_point.bot.app import build_bot
@@ -71,6 +72,9 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
                 finalized = await finalize_pending_cancellations(database.session_factory)
                 if finalized:
                     logger.info("worker.campaigns_cancelled count=%s", finalized)
+                cheques_expired = await expire_due_cheques(database.session_factory)
+                if cheques_expired:
+                    logger.info("worker.cheques_expired count=%s", cheques_expired)
                 if sender is not None:
                     delivered = await process_due_notifications(database.session_factory, sender)
                     if delivered:

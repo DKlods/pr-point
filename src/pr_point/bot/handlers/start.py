@@ -38,6 +38,7 @@ async def handle_start(
     user=None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
+    settings=None,
 ) -> None:
     if session_factory is None or message.from_user is None:
         return
@@ -66,4 +67,13 @@ async def handle_start(
         reply_markup=build_main_menu(user.locale),
     )
     if payload.kind == "cheque":
-        await message.answer(translate("start.cheque_unavailable", locale=user.locale))
+        from pr_point.bot.handlers.cheques import send_claim_preview
+
+        await send_claim_preview(
+            message,
+            user,
+            payload.value or "",
+            user.locale,
+            session_factory,
+            settings,
+        )

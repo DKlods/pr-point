@@ -26,6 +26,19 @@ MAX_CAMPAIGN_INSTRUCTIONS_LENGTH = 1000
 MAX_CAMPAIGN_COUNTRIES = 20
 REFERRAL_RATE_BPS = 1000
 
+# Cheques (Phase 8). The canonical product rule is a minimum of 10 Points and
+# exact division by the activation count. The upper bounds are safety limits,
+# not product promises: they keep one request from creating an unreasonable
+# number of rows or an unbounded escrow. The v1 UI fixes expiry at 30 days
+# (ADR-093); the service keeps a validated override for tests and future admin
+# tooling.
+MIN_CHEQUE_POINTS = 10
+MAX_CHEQUE_TOTAL_POINTS = 1_000_000
+MAX_CHEQUE_ACTIVATIONS = 1000
+DEFAULT_CHEQUE_EXPIRY_DAYS = 30
+MAX_CHEQUE_EXPIRY_DAYS = 90
+CHEQUE_PAGE_SIZE = 5
+
 # Every inline callback carries an issue time. The bot uses these bounds for a
 # cheap early rejection, and the application service re-checks them against the
 # authoritative database clock before any financial or lifecycle mutation.

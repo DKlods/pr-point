@@ -3,7 +3,7 @@
 **Status:** Approved design — implemented through Phase 6 for the Earn flows  
 **Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (30 November 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, reconciliation, all seven Earn task types, `task_attempts`, `task_submissions`, and `task_completions` are implemented and tested against PostgreSQL 18.7. No Phase 6 migration was required. Campaign creation/funding, cheque, Stars, retention, and full moderation escalation *workflows* are not implemented; their schema exists. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
+**Implementation state (5 December 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, reconciliation, all seven Earn task types, `task_attempts`, `task_submissions`, `task_completions`, and the cheque funding/claim/cancel/expiry workflow are implemented and tested against PostgreSQL 18.7. No Phase 6 or Phase 8 migration was required; the Phase 8 workflow uses the existing cheque schema. Stars, retention, and full moderation escalation *workflows* are not implemented. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
 
 > This is the logical and physical baseline for implementation. Field names may be adjusted only if the invariants, indexes, constraints, and deletion policies in this document are preserved and the change is recorded in `docs/DECISIONS.md`.
 
@@ -1585,3 +1585,31 @@ Phase 7 reuses the existing campaign, task, country, funding-operation, and refu
 - `status <> 'draining' OR activated_at IS NOT NULL`.
 - `pause_reason IS NULL OR status = 'paused'` on campaigns and tasks.
 - One manual task per campaign (`tasks_one_manual_per_campaign`).
+
+---
+
+## 21. Phase 8 cheque workflow — reused schema
+
+### 21.1 Tables and columns
+
+No schema change was needed. Phase 8 uses the existing cheque tables:
+
+- `cheques`: `id`, `creator_id`, `code_hash` (HMAC-SHA256 digest), `code_ciphertext` (AES-256-GCM `nonce || ciphertext`), `amount_total`, `activation_limit`, `activation_count`, `amount_per_activation`, `status`, `escrow_account_id`, `expires_at`, `created_at`, `cancelled_at`, `cancel_reason_code`.
+- `cheque_claims`: `cheque_id`, `user_id`, `amount`, `claim_transaction_id`, `claimed_at`, with unique `(cheque_id, user_id)`.
+- `wallet_accounts`: one `cheque_escrow` account per cheque, `owner_type = 'cheque'`, `owner_id = cheque.id`.
+- `ledger_transactions` / `ledger_entries`: `cheque_create`, `cheque_claim`, and `cheque_refund` postings.
+
+### 21.2 Invariants preserved
+
+- `amount_total = activation_limit × amount_per_activation`; the total must divide exactly.
+- `0 <= activation_count <= activation_limit`.
+- `activation_count = count(cheque_claims)` for the cheque.
+- The cheque escrow starts at `amount_total` and holds exactly the unclaimed remainder.
+- `(cheque_id, user_id)` is unique, so one user gets at most one activation.
+- A cancelled or expired cheque has no active escrow and no further claims.
+- The creator cannot claim their own cheque.
+- Expiry is evaluated with the database clock; the worker and a concurrent claim serialize on the cheque row.
+
+### 21.3 Status and terminal values
+
+`active` and `partially_claimed` are the only claimable statuses. `fully_claimed` is terminal with a zero remainder. `cancelled` and `expired` are terminal and record `cancel_reason_code = 'creator_cancelled'` or `'expired'`. Duplicate cancel/expiry returns the terminal state without a second posting.

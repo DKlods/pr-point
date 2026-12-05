@@ -1255,3 +1255,291 @@ msgstr "Telegram временно недоступен. Повторите по�
 
 msgid "advertise.error.preflight_telegram_error"
 msgstr "Не удалось проверить цель в Telegram. Points не списаны."
+
+msgid "status.partially_claimed"
+msgstr "Частично активирован"
+
+msgid "status.fully_claimed"
+msgstr "Полностью активирован"
+
+msgid "cheque.home.title"
+msgstr "🧾 Чеки"
+
+msgid "cheque.home.hint"
+msgstr "Создайте чек, поделитесь ссылкой, и другие получат по одной активации."
+
+msgid "cheque.home.rules"
+msgstr "Сумма от {min_points} до {max_points} Points, до {max_activations} активаций, срок — {days} дней. При создании вся сумма резервируется."
+
+msgid "cheque.button.new"
+msgstr "➕ Создать чек"
+
+msgid "cheque.button.list"
+msgstr "📋 Мои чеки"
+
+msgid "cheque.button.open"
+msgstr "Открыть чек"
+
+msgid "cheque.button.open_item"
+msgstr "Чек #{cheque_id}"
+
+msgid "cheque.button.prev"
+msgstr "◀ Назад"
+
+msgid "cheque.button.next"
+msgstr "Вперёд ▶"
+
+msgid "cheque.button.confirm"
+msgstr "✅ Создать и оплатить"
+
+msgid "cheque.button.cancel"
+msgstr "Отменить чек"
+
+msgid "cheque.wizard.amount.prompt"
+msgstr "Сколько Points должно быть в чеке всего ({min_points}–{max_points})?"
+
+msgid "cheque.wizard.amount.hint"
+msgstr "При подтверждении вся сумма резервируется из доступного баланса."
+
+msgid "cheque.wizard.activations.prompt"
+msgstr "На сколько активаций разделить чек на {amount} Points?"
+
+msgid "cheque.wizard.activations.hint"
+msgstr "Каждая активация получает равную долю. Сумма должна делиться без остатка."
+
+msgid "cheque.wizard.cancelled"
+msgstr "Создание чека отменено."
+
+msgid "cheque.preview.title"
+msgstr "Предпросмотр чека"
+
+msgid "cheque.preview.total"
+msgstr "Всего: {amount} Points"
+
+msgid "cheque.preview.activations"
+msgstr "Активаций: {count}"
+
+msgid "cheque.preview.per_activation"
+msgstr "За активацию: {amount} Points"
+
+msgid "cheque.preview.expires"
+msgstr "Истекает: {at}"
+
+msgid "cheque.preview.reserve_note"
+msgstr "{amount} Points будут зарезервированы в эскроу. Чек можно отменить, и неиспользованный остаток вернётся вам."
+
+msgid "cheque.created.title"
+msgstr "✅ Чек создан"
+
+msgid "cheque.created.total"
+msgstr "Всего: {amount} Points"
+
+msgid "cheque.created.activations"
+msgstr "Активаций: {count}"
+
+msgid "cheque.created.per_activation"
+msgstr "За активацию: {amount} Points"
+
+msgid "cheque.created.expires"
+msgstr "Истекает: {at}"
+
+msgid "cheque.created.link"
+msgstr "Поделитесь ссылкой: {link}"
+
+msgid "cheque.created.link_unavailable"
+msgstr "Имя бота неизвестно, поэтому ссылку сформировать нельзя. Поделитесь кодом ниже."
+
+msgid "cheque.created.code"
+msgstr "Код: {code}"
+
+msgid "cheque.created.share_hint"
+msgstr "Делитесь ссылкой только с теми, кто должен получить Points."
+
+msgid "cheque.created.done"
+msgstr "Чек создан и оплачен."
+
+msgid "cheque.list.title"
+msgstr "📋 Мои чеки"
+
+msgid "cheque.list.empty"
+msgstr "Вы ещё не создавали чеки."
+
+msgid "cheque.list.page"
+msgstr "Страница {page}/{pages} — всего чеков: {total}"
+
+msgid "cheque.list.item"
+msgstr "#{cheque_id} — {status}; активировано {claimed}/{limit}; остаток {remaining} Points; истекает {expires}"
+
+msgid "cheque.detail.title"
+msgstr "Чек #{cheque_id}"
+
+msgid "cheque.detail.status"
+msgstr "Статус: {status}"
+
+msgid "cheque.detail.total"
+msgstr "Всего: {amount} Points"
+
+msgid "cheque.detail.per_activation"
+msgstr "За активацию: {amount} Points"
+
+msgid "cheque.detail.claimed"
+msgstr "Активировано: {count}/{limit}"
+
+msgid "cheque.detail.remaining"
+msgstr "Неиспользованный остаток: {amount} Points"
+
+msgid "cheque.detail.expires"
+msgstr "Истекает: {at}"
+
+msgid "cheque.detail.created"
+msgstr "Создан: {at}"
+
+msgid "cheque.detail.code"
+msgstr "Код: {code}"
+
+msgid "cheque.detail.link"
+msgstr "Ссылка: {link}"
+
+msgid "cheque.detail.cancelled"
+msgstr "Этот чек отменён."
+
+msgid "cheque.detail.expired"
+msgstr "Срок этого чека истёк."
+
+msgid "cheque.cancel.confirm.title"
+msgstr "Отменить чек #{cheque_id}?"
+
+msgid "cheque.cancel.confirm.body"
+msgstr "Вам вернётся {refund} Points. Активировано {claimed}/{limit}."
+
+msgid "cheque.cancel.yes"
+msgstr "Да, отменить и вернуть"
+
+msgid "cheque.cancel.done"
+msgstr "Чек отменён. Возвращено {amount} Points."
+
+msgid "cheque.cancel.already"
+msgstr "Этот чек уже закрыт."
+
+msgid "cheque.cancel.expired"
+msgstr "Срок чека истёк раньше. Возвращено {amount} Points."
+
+msgid "cheque.claim.preview.title"
+msgstr "🎁 Чек"
+
+msgid "cheque.claim.preview.amount"
+msgstr "Вы получите: {amount} Points"
+
+msgid "cheque.claim.preview.total"
+msgstr "Сумма чека: {amount} Points"
+
+msgid "cheque.claim.preview.progress"
+msgstr "Активировано: {claimed}/{limit}"
+
+msgid "cheque.claim.preview.expires"
+msgstr "Истекает: {at}"
+
+msgid "cheque.claim.preview.hint"
+msgstr "Одна активация на человека. Нажмите кнопку, чтобы получить."
+
+msgid "cheque.claim.button"
+msgstr "🎁 Получить Points"
+
+msgid "cheque.claim.success"
+msgstr "✅ Вы получили {amount} Points. Прогресс: {claimed}/{limit}."
+
+msgid "cheque.claim.already"
+msgstr "Вы уже получили {amount} Points из этого чека."
+
+msgid "cheque.claim.expired"
+msgstr "Срок чека истёк. Неиспользованный остаток возвращён создателю."
+
+msgid "cheque.claim.self"
+msgstr "Нельзя активировать собственный чек."
+
+msgid "cheque.claim.status.cancelled"
+msgstr "Этот чек отменён."
+
+msgid "cheque.claim.status.expired"
+msgstr "Срок этого чека истёк."
+
+msgid "cheque.claim.status.fully_claimed"
+msgstr "Все активации уже получены."
+
+msgid "cheque.error.unavailable"
+msgstr "Чеки временно недоступны."
+
+msgid "cheque.error.invalid_number"
+msgstr "Отправьте целое число."
+
+msgid "cheque.error.invalid_amount"
+msgstr "Введите корректную сумму."
+
+msgid "cheque.error.invalid_activations"
+msgstr "Введите корректное число активаций."
+
+msgid "cheque.error.amount_not_divisible"
+msgstr "Сумма должна делиться на число активаций без остатка."
+
+msgid "cheque.error.not_found"
+msgstr "Чек не найден. Проверьте ссылку."
+
+msgid "cheque.error.insufficient_balance"
+msgstr "Недостаточно доступных Points для этого чека."
+
+msgid "cheque.error.self_claim"
+msgstr "Нельзя активировать собственный чек."
+
+msgid "cheque.error.cancelled"
+msgstr "Этот чек отменён."
+
+msgid "cheque.error.expired"
+msgstr "Срок этого чека истёк."
+
+msgid "cheque.error.exhausted"
+msgstr "Все активации уже получены."
+
+msgid "cheque.error.fully_claimed"
+msgstr "Полностью активированный чек нельзя отменить."
+
+msgid "cheque.error.claimant_inactive"
+msgstr "Ваш аккаунт сейчас не может получать чеки."
+
+msgid "cheque.error.creator_inactive"
+msgstr "Ваш аккаунт сейчас не может создавать чеки."
+
+msgid "cheque.error.creator_missing"
+msgstr "Аккаунт не найден."
+
+msgid "cheque.error.claimant_missing"
+msgstr "Аккаунт не найден."
+
+msgid "cheque.error.code_invalid"
+msgstr "Код чека неверен."
+
+msgid "cheque.error.code_conflict"
+msgstr "Этот код чека уже используется."
+
+msgid "cheque.error.escrow_mismatch"
+msgstr "Эскроу чека несогласован. Обратитесь в поддержку."
+
+msgid "cheque.error.escrow_missing"
+msgstr "Эскроу чека несогласован. Обратитесь в поддержку."
+
+msgid "cheque.error.escrow_underfunded"
+msgstr "Эскроу чека несогласован. Обратитесь в поддержку."
+
+msgid "cheque.error.invalid_expiry"
+msgstr "Некорректный срок чека."
+
+msgid "notify.cheque.claimed"
+msgstr "Вы получили {amount} Points из чека #{cheque_id}."
+
+msgid "notify.cheque.claimed_creator"
+msgstr "Чек #{cheque_id}: получено {amount} Points ({activation_count}/{activation_limit})."
+
+msgid "notify.cheque.cancelled"
+msgstr "Чек #{cheque_id} отменён. Возвращено {refunded} Points."
+
+msgid "notify.cheque.expired"
+msgstr "Срок чека #{cheque_id} истёк. Возвращено {refunded} Points."
