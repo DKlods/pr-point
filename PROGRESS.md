@@ -21,7 +21,7 @@
 | **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
 | **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — final hardening applied** |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | **Complete — correction pass applied** |
-| Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Not started |
+| Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Implemented; live Telegram smoke test not run |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | Not started |
 | Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | Not started |
 | Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | Not started |
@@ -1146,28 +1146,30 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 
 ### 21.2 Implementation
 
-- Added `core/cheque_tokens.py`: 160-bit lowercase base32 codes, keyed HMAC lookup digest, AES-256-GCM ciphertext, HKDF key derivation, and short-lived claim-token HMAC.
+- Added `core/cheque_tokens.py`: 160-bit lowercase base32 codes, keyed HMAC lookup digest, AES-256-GCM ciphertext, per-version HKDF key derivation, versioned seal/claim tokens, and short-lived claim-token HMAC.
 - Added `application/cheques.py`: validation/preview/create/fund/claim/lookup/cancel/expire/refund/list/detail, plus the `expire_due_cheques` worker entry point. All money movement uses the existing `WalletLedgerService`.
 - Extended callbacks, screens, and the menu for cheque home, creation wizard, creator list/detail, cancel, claim preview, and claim result.
 - Added `bot/handlers/cheques.py`; wired the router, `menu.cheques`, `/start` claim preview, `bot_username`, and the expiry worker.
-- Added `CHEQUE_SECRET` (required in production, minimum 32 characters) and `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default 10).
+- Added `CHEQUE_SECRET` (version 0, required in production unless replaced by `CHEQUE_KEYS`), retained `CHEQUE_KEYS`, `CHEQUE_ACTIVE_KEY_VERSION`, and `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default 10).
+- Added `code_key_version` with an additive Alembic migration (`c4e1a9b7d2f0`); legacy rows default to version 0. No existing cheque schema or ledger operation type was removed.
+- Version 0 preserves the original derivation and link format. New non-zero links carry a non-secret version hint, and all decrypts use the row's stored version.
 - Added RU/EN cheque and notification copy; catalogs compiled.
-- No Alembic migration was required: the existing cheque schema and ledger operation types were sufficient.
 
 ### 21.3 Verification
 
-- Focused suite: `tests/test_cheques.py` (33), `tests/test_cheques_postgres.py` (15 per run), `tests/test_cheque_ui.py` (9), plus start-flow, locale, and config checks.
+- Focused hardening suite: **111 passed** (`tests/test_cheques.py` 45, `tests/test_cheque_ui.py` 11, `tests/test_config.py` 28, `tests/test_start_flow.py` 27).
 - Concurrency file run three times: **15 passed** each run (last activation, over-capacity, duplicate request, claim vs cancel, claim vs expiry).
-- Full suite: **398 passed** in 107.42 s on Python 3.14.10 with PostgreSQL 18.7 and Redis 8.10.3.
-- Ruff check/format passed; RU/EN Babel compile passed; `alembic check` reported no new operations.
-- Live Telegram claim/deep-link verification was **not executed**. No CI pass is claimed.
+- Full suite: **415 passed** in 145.25 s on Python 3.14.10 with PostgreSQL 18.7 and Redis 8.10.3; the previous Phase 8 baseline was 398.
+- Fresh-database migration test passed; `alembic current` is `c4e1a9b7d2f0` and `alembic check` reported no new operations.
+- Ruff check/format passed; RU/EN Babel compile passed.
+- Live Telegram claim/deep-link verification was **not executed**. CI is checked after push; no result is claimed before it is observed.
 
 ### 21.4 Known limitations
 
-- Cheque key-version prefixes and online `CHEQUE_SECRET` rotation are not implemented. Rotating the secret makes outstanding codes unlookupable; plan a reissue/migration instead.
-- Claim throttling is 10/minute per Telegram user. The planned per-hour and per-cheque buckets are not implemented.
+- Historical ciphertext is not re-encrypted online. Retain old key versions until every dependent cheque is terminal, then retire them; a compromised old key requires reissuing affected cheques.
+- Unhinted legacy links cannot report a missing old key explicitly because the key version cannot be recovered without the key; they fail closed as not found. New non-zero links carry a version hint.
+- Claim throttling is 10/minute per Telegram user. The planned per-hour per-user and per-hour per-cheque buckets are not implemented, so sustained distributed or multi-cheque attempts are not separately limited.
 - The v1 UI does not let the creator choose expiry; only the internal validated override exists.
 - The SQLAlchemy C-extension wheels were blocked by host policy, so tests used the pure-Python fallback. The database and Redis are real.
-- GitHub Actions CI was not executed locally.
 - Phase 9 was not started.
 

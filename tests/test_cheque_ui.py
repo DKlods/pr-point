@@ -6,8 +6,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 
-from tests.db_helpers import fund_from_clearing, make_user, make_user_account
-
+from db_helpers import fund_from_clearing, make_user, make_user_account
 from pr_point.application.cheques import (
     ChequeDraft,
     ChequePreview,
@@ -25,6 +24,8 @@ from pr_point.bot.callbacks import (
     is_valid_cheque_wizard,
 )
 from pr_point.bot.handlers.cheques import (
+    _codec,
+    _deep_link,
     handle_cheque_callback,
     handle_cheque_claim,
     handle_cheque_wizard_callback,
@@ -157,6 +158,31 @@ def test_cheque_callback_validation() -> None:
     assert not is_valid_cheque_claim(
         ChequeClaimCallback(cheque_id=5, token="short", owner=7001, issued=now), 7001
     )
+
+
+def test_deep_link_keeps_legacy_format_and_adds_version_hint() -> None:
+    code = "a" * 32
+    assert _deep_link("testbot", code) == f"https://t.me/testbot?start=cheque_{code}"
+    assert _deep_link("testbot", code, 0) == f"https://t.me/testbot?start=cheque_{code}"
+    assert _deep_link("testbot", code, 2) == f"https://t.me/testbot?start=cheque_2_{code}"
+    longest = _deep_link("testbot", code, 65535)
+    assert longest is not None
+    payload = longest.split("start=", 1)[1]
+    assert payload == f"cheque_65535_{code}"
+    assert len(payload) <= 64
+
+
+def test_handler_codec_uses_configured_active_version() -> None:
+    settings = Settings(
+        _env_file=None,
+        cheque_secret=SECRET,
+        cheque_keys={2: "v2-" + "q" * 32},
+        cheque_active_key_version=2,
+    )
+    codec = _codec(settings)
+    assert codec is not None
+    assert codec.active_version == 2
+    assert codec.key_versions == (0, 2)
 
 
 def test_cheque_screens_render_amounts_and_status() -> None:

@@ -1469,6 +1469,12 @@ msgstr "Все активации уже получены."
 msgid "cheque.error.unavailable"
 msgstr "Чеки временно недоступны."
 
+msgid "cheque.error.key_unavailable"
+msgstr "Для этого чека нужен старый ключ безопасности. Обратитесь в поддержку."
+
+msgid "cheque.error.key_invalid"
+msgstr "Ключ безопасности этого чека неверен. Обратитесь в поддержку."
+
 msgid "cheque.error.invalid_number"
 msgstr "Отправьте целое число."
 

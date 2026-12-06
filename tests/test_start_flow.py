@@ -118,6 +118,26 @@ def test_parse_start_payload(raw: str | None, kind: str, value: str | None) -> N
     assert payload.value == value
 
 
+def test_parse_versioned_cheque_payload_keeps_legacy_format() -> None:
+    legacy = parse_start_payload("cheque_" + "a" * 32)
+    assert legacy.kind == "cheque"
+    assert legacy.value == "a" * 32
+    assert legacy.key_version is None
+
+    versioned = parse_start_payload("cheque_2_" + "a" * 32)
+    assert versioned.kind == "cheque"
+    assert versioned.value == "a" * 32
+    assert versioned.key_version == 2
+
+    for raw in (
+        "cheque_0_" + "a" * 32,
+        "cheque_65536_" + "a" * 32,
+        "cheque_2_",
+        "cheque_x_" + "a" * 32,
+    ):
+        assert parse_start_payload(raw).kind == "invalid"
+
+
 def test_menu_registry_maps_every_localized_label_to_action() -> None:
     for action in MENU_ACTIONS:
         for locale in SUPPORTED_LOCALES:

@@ -74,9 +74,22 @@ class Settings(BaseSettings):
 
     # Master secret for cheque bearer codes. Keys for the lookup digest, the
     # reversible ciphertext, and short-lived claim tokens are derived from it
-    # with HKDF. A missing secret disables cheque creation/claim-by-code and is
-    # rejected in production; it is never rendered or logged.
+    # with HKDF. This is key version 0, the original format; keeping it means
+    # already-issued cheques and deep links remain valid. A missing secret
+    # disables cheque creation/claim-by-code and is rejected in production
+    # unless a replacement version is configured. It is never rendered/logged.
     cheque_secret: SecretStr | None = None
+
+    # Additional retained cheque key versions, as a JSON object of
+    # ``{"1": "<at-least-32-characters>", ...}``. Version 0 is always
+    # ``CHEQUE_SECRET`` and must not be repeated here. Keep old versions until
+    # no outstanding cheque depends on them (see docs/SECURITY.md).
+    cheque_keys: dict[int, SecretStr] = Field(default_factory=dict)
+
+    # Key version used for newly created cheques. It must exist in
+    # ``CHEQUE_SECRET`` (0) or ``CHEQUE_KEYS``. Existing cheques always use the
+    # version stored on their row.
+    cheque_active_key_version: int = Field(default=0, ge=0, le=65535)
 
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://prpoint:prpoint@127.0.0.1:5432/prpoint"
@@ -181,6 +194,16 @@ class Settings(BaseSettings):
             raise ValueError("CHEQUE_SECRET must be at least 32 characters")
         return value
 
+    @field_validator("cheque_keys")
+    @classmethod
+    def _validate_cheque_keys(cls, value: dict[int, SecretStr]) -> dict[int, SecretStr]:
+        for version, secret in value.items():
+            if not 1 <= version <= 65535:
+                raise ValueError("CHEQUE_KEYS version must be between 1 and 65535")
+            if len(secret.get_secret_value()) < 32:
+                raise ValueError(f"CHEQUE_KEYS version {version} must be at least 32 characters")
+        return value
+
     @field_validator("view_confirm_secret")
     @classmethod
     def _validate_view_confirm_secret(cls, value: SecretStr | None) -> SecretStr | None:
@@ -239,8 +262,13 @@ class Settings(BaseSettings):
             raise ValueError("DEFAULT_LOCALE must be listed in SUPPORTED_LOCALES")
         if self.environment == "production" and self.view_confirm_secret is None:
             raise ValueError("VIEW_CONFIRM_SECRET is required in production")
-        if self.environment == "production" and self.cheque_secret is None:
-            raise ValueError("CHEQUE_SECRET is required in production")
+        material = self.cheque_key_material()
+        if material and self.cheque_active_key_version not in material:
+            raise ValueError(
+                "CHEQUE_ACTIVE_KEY_VERSION has no matching CHEQUE_SECRET/CHEQUE_KEYS entry"
+            )
+        if self.environment == "production" and not material:
+            raise ValueError("CHEQUE_SECRET or CHEQUE_KEYS is required in production")
         if self.web_app_enabled and self.web_app_attestation_secret is None:
             raise ValueError("WEB_APP_ATTESTATION_SECRET is required when WEB_APP_ENABLED is true")
         return self
@@ -265,14 +293,23 @@ class Settings(BaseSettings):
 
     @property
     def cheque_secret_value(self) -> str | None:
-        """Return the cheque master secret for codec wiring, never for logs."""
+        """Return the legacy (version 0) cheque secret, never for logs."""
         if self.cheque_secret is None:
             return None
         return self.cheque_secret.get_secret_value()
 
+    def cheque_key_material(self) -> dict[int, str]:
+        """Return ``{version: secret}`` for codec wiring. Never log the result."""
+        material: dict[int, str] = {}
+        if self.cheque_secret is not None:
+            material[0] = self.cheque_secret.get_secret_value()
+        for version, secret in self.cheque_keys.items():
+            material[version] = secret.get_secret_value()
+        return material
+
     @property
     def cheque_configured(self) -> bool:
-        return self.cheque_secret is not None
+        return self.cheque_active_key_version in self.cheque_key_material()
 
     @property
     def web_app_attestation_secret_value(self) -> str | None:
@@ -317,6 +354,8 @@ class Settings(BaseSettings):
             "bot_token_set": self.bot_token is not None,
             "view_confirm_secret_set": self.view_confirm_secret is not None,
             "cheque_secret_set": self.cheque_secret is not None,
+            "cheque_key_versions": sorted(self.cheque_key_material()),
+            "cheque_active_key_version": self.cheque_active_key_version,
             "web_app_attestation_secret_set": self.web_app_attestation_secret is not None,
             "database_dsn": redact_dsn(self.database_url.get_secret_value()),
             "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),

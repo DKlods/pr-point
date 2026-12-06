@@ -34,6 +34,10 @@ class InvalidLocaleError(ValueError):
 class StartPayload:
     kind: Literal["none", "referral", "cheque", "invalid"]
     value: str | None = None
+    # Newer cheque links carry a non-secret key-version hint so a missing
+    # historical key fails as an explicit operational error. Legacy
+    # ``cheque_<code>`` links have no hint and still work.
+    key_version: int | None = None
 
 
 def parse_start_payload(raw: str | None) -> StartPayload:
@@ -48,7 +52,17 @@ def parse_start_payload(raw: str | None) -> StartPayload:
         return StartPayload(kind="invalid")
     if prefix == "ref" and len(value) <= REFERRAL_CODE_MAX_LENGTH:
         return StartPayload(kind="referral", value=value)
-    if prefix == "cheque" and len(value) <= START_PAYLOAD_MAX_LENGTH - len("cheque_"):
+    if prefix == "cheque":
+        if len(value) > START_PAYLOAD_MAX_LENGTH - len("cheque_"):
+            return StartPayload(kind="invalid")
+        version_text, version_separator, code = value.partition("_")
+        if version_separator:
+            if not version_text.isdigit() or not code:
+                return StartPayload(kind="invalid")
+            version = int(version_text)
+            if not 1 <= version <= 65535:
+                return StartPayload(kind="invalid")
+            return StartPayload(kind="cheque", value=code, key_version=version)
         return StartPayload(kind="cheque", value=value)
     return StartPayload(kind="invalid")
 

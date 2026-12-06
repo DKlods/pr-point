@@ -606,7 +606,7 @@
 
 **Why:** The code is a bearer secret: anyone with it can claim one activation. A keyed digest prevents offline guessing from a database dump, and ciphertext lets the creator re-open their screen without a plaintext column. `cheque_` plus 32 characters is 39 characters, inside Telegram's 64-character start-payload alphabet.
 
-**Consequences:** Key-version prefixes and online rotation are not implemented in v1. Rotating `CHEQUE_SECRET` makes outstanding codes unlookupable and their ciphertext undecryptable, so rotation is a planned reissue/migration. Code hashes are not reversible, so a lost code cannot be recovered except from the creator's encrypted copy.
+**Consequences:** The original single-secret format remains version 0 so already-issued links and rows stay valid. Key-versioned rotation was added later in ADR-096; the code hash is still not reversible, so a lost code cannot be recovered except from the creator's encrypted copy.
 
 ### ADR-095 — The pre-generated cheque code is also the creation idempotency key
 
@@ -615,6 +615,14 @@
 **Why:** Telegram may deliver the confirm callback twice, and a user may tap twice. A persisted unique key is the only reliable guard across processes. Reusing the generated code avoids a second wizard secret or a new column. Allocating the identity first satisfies the non-null escrow reference without a deferred constraint.
 
 **Consequences:** A duplicate confirm shows the same funded cheque and does not charge again. The advisory lock serializes only duplicate confirms carrying the same code; different cheques remain concurrent. The `code_hash` unique constraint remains the final backstop.
+
+### ADR-096 — Cheque keys are versioned, with version 0 preserving the original format
+
+**Decision:** Keep `CHEQUE_SECRET` as version 0 and derive its lookup, ciphertext, and claim-token keys with the original HKDF labels. Add retained versions through the JSON `CHEQUE_KEYS` map and select new-cheque version with `CHEQUE_ACTIVE_KEY_VERSION`. Versioned derivations include the version in the HKDF `info` and AES-GCM associated data, and use separate domain labels for each purpose. Store the selected version in `cheques.code_key_version`; legacy rows default to 0 through an additive migration. New non-zero deep links add a non-secret `cheque_<version>_<code>` hint; version-0 and pre-existing links keep `cheque_<code>`. Lookup verifies the row's stored version in constant time. Missing versions, failed authentication tags, and wrong keys fail closed without trying another key.
+
+**Why:** Rotating a single `CHEQUE_SECRET` would silently strand every outstanding cheque. Operators need an online, backward-compatible rotation path that does not require rewriting rows or invalidating links. A row-level version also lets decryption use exactly the key that produced the ciphertext, instead of guessing from the active key.
+
+**Consequences:** A new additive migration adds `code_key_version`. Operators must retain every old version while any active or partially-claimed cheque depends on it, and should wait out the 15-minute callback window before retirement. Historical ciphertext is not re-encrypted online; a compromised old key requires reissuing affected cheques after the retention window. Unhinted legacy links cannot report a missing key explicitly because the version is unknowable without the key; they fail closed as not found. The `CHEQUE_KEYS` map is secret material and must never be logged or committed.
 
 ---
 

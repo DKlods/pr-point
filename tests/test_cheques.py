@@ -6,8 +6,8 @@ import uuid
 
 import pytest
 from sqlalchemy import select, text
-from tests.db_helpers import fund_from_clearing, make_user, make_user_account
 
+from db_helpers import fund_from_clearing, make_user, make_user_account
 from pr_point.application.cheques import (
     ChequeDraft,
     ChequeError,
@@ -15,6 +15,8 @@ from pr_point.application.cheques import (
 )
 from pr_point.core.cheque_tokens import (
     CHEQUE_CODE_LENGTH,
+    CHEQUE_LEGACY_KEY_VERSION,
+    ChequeKeyError,
     ChequeTokenCodec,
     ChequeTokenError,
     generate_cheque_code,
@@ -33,7 +35,13 @@ from pr_point.infrastructure.db.models.wallet import LedgerTransaction, WalletAc
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 
 SECRET = "test-cheque-secret-" + "x" * 32
+V1_SECRET = "test-cheque-secret-v1-" + "w" * 32
+V2_SECRET = "test-cheque-secret-v2-" + "y" * 32
+WRONG_SECRET = "test-cheque-secret-wrong-" + "z" * 32
 CODEC = ChequeTokenCodec(SECRET)
+V1_CODEC = ChequeTokenCodec(keys={1: V1_SECRET}, active_version=1)
+V2_CODEC = ChequeTokenCodec(keys={2: V2_SECRET}, active_version=2)
+ROTATED_CODEC = ChequeTokenCodec(keys={0: SECRET, 1: V1_SECRET, 2: V2_SECRET}, active_version=2)
 
 
 async def _fund(session, user_id: int, amount: int) -> int:
@@ -113,6 +121,72 @@ def test_short_secret_fails_closed() -> None:
         ChequeTokenCodec("too-short")
 
 
+def test_legacy_version_derivation_is_unchanged_by_rotation() -> None:
+    code = generate_cheque_code()
+    assert ROTATED_CODEC.digest(code, version=0) == CODEC.digest(code)
+    legacy_payload = CODEC.encrypt(code)
+    assert ROTATED_CODEC.decrypt(legacy_payload, version=0) == code
+    assert ROTATED_CODEC.active_version == 2
+
+
+def test_key_versions_are_domain_separated_even_with_the_same_secret() -> None:
+    code = generate_cheque_code()
+    same_material = ChequeTokenCodec(keys={0: SECRET, 1: SECRET}, active_version=1)
+    assert same_material.digest(code, version=0) != same_material.digest(code, version=1)
+    payload = same_material.encrypt(code, version=0)
+    with pytest.raises(ChequeTokenError):
+        same_material.decrypt(payload, version=1)
+    assert same_material.claim_token(
+        cheque_id=1, user_id=2, issued=3, version=0
+    ) != same_material.claim_token(cheque_id=1, user_id=2, issued=3, version=1)
+
+
+def test_unknown_key_version_fails_closed_without_leaking_material() -> None:
+    code = generate_cheque_code()
+    with pytest.raises(ChequeKeyError) as excinfo:
+        ROTATED_CODEC.digest(code, version=9)
+    assert "9" in str(excinfo.value)
+    assert SECRET not in str(excinfo.value)
+    assert V2_SECRET not in str(excinfo.value)
+    with pytest.raises(ChequeKeyError):
+        ROTATED_CODEC.encrypt(code, version=9)
+    with pytest.raises(ChequeKeyError):
+        ROTATED_CODEC.claim_token(cheque_id=1, user_id=2, issued=3, version=9)
+    with pytest.raises(ChequeKeyError):
+        ChequeTokenCodec(keys={1: V2_SECRET}, active_version=9)
+
+
+def test_wrong_key_or_tampered_ciphertext_never_returns_plaintext() -> None:
+    code = generate_cheque_code()
+    payload = V2_CODEC.encrypt(code)
+    with pytest.raises(ChequeTokenError):
+        CODEC.decrypt(payload, version=0)
+    with pytest.raises(ChequeTokenError):
+        ChequeTokenCodec(keys={2: WRONG_SECRET}, active_version=2).decrypt(payload, version=2)
+    tampered = bytearray(payload)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ChequeTokenError):
+        V2_CODEC.decrypt(bytes(tampered), version=2)
+
+
+def test_sealed_wizard_state_survives_rotation_and_keeps_its_version() -> None:
+    code = generate_cheque_code()
+    sealed = V2_CODEC.seal_for_state(code)
+    recovered, version = ROTATED_CODEC.unseal_state(sealed)
+    assert (recovered, version) == (code, 2)
+    legacy_sealed = CODEC.seal_for_state(code)
+    legacy_recovered, legacy_version = ROTATED_CODEC.unseal_state(legacy_sealed)
+    assert (legacy_recovered, legacy_version) == (code, CHEQUE_LEGACY_KEY_VERSION)
+
+
+def test_claim_token_accepts_retained_versions_after_rotation() -> None:
+    token = V2_CODEC.claim_token(cheque_id=7, user_id=11, issued=1000)
+    assert ROTATED_CODEC.valid_claim_token(token, cheque_id=7, user_id=11, issued=1000)
+    assert not ROTATED_CODEC.valid_claim_token(token, cheque_id=7, user_id=11, issued=1001)
+    legacy_token = CODEC.claim_token(cheque_id=7, user_id=11, issued=1000)
+    assert ROTATED_CODEC.valid_claim_token(legacy_token, cheque_id=7, user_id=11, issued=1000)
+
+
 # ---------------------------------------------------------------- validation
 
 
@@ -178,6 +252,183 @@ async def test_funding_reserves_escrow_and_duplicate_code_is_idempotent(
     async with session_factory() as session:
         assert await _balance(session, creator_account_id) == 0
         assert await _balance(session, escrow_id) == 100
+
+
+async def _create_with_codec(
+    session_factory,
+    creator_id: int,
+    amount: int,
+    limit: int,
+    *,
+    codec: ChequeTokenCodec,
+    code: str | None = None,
+    key_version: int | None = None,
+) -> tuple[int, str]:
+    async with UnitOfWork(session_factory) as uow:
+        created = await ChequeService(uow.session, codec=codec).create_cheque(
+            creator_id,
+            ChequeDraft(amount_total=amount, activation_limit=limit),
+            code=code,
+            key_version=key_version,
+        )
+        return created.cheque.id, created.code
+
+
+async def test_v1_cheque_remains_claimable_under_active_v2(clean_db, session_factory) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9201)
+        claimant = await make_user(uow.session, 9202)
+        await _fund(uow.session, creator.id, 100)
+        creator_id, claimant_id = creator.id, claimant.id
+
+    cheque_id, code = await _create_with_codec(session_factory, creator_id, 100, 2, codec=V1_CODEC)
+
+    async with UnitOfWork(session_factory) as uow:
+        outcome = await ChequeService(uow.session, codec=ROTATED_CODEC).claim_by_code(
+            code, user_id=claimant_id
+        )
+        assert outcome.amount == 50
+        assert outcome.duplicate is False
+
+    async with session_factory() as session:
+        cheque = await session.get(Cheque, cheque_id)
+        assert cheque is not None
+        assert cheque.code_key_version == 1
+        assert cheque.status is ChequeStatus.PARTIALLY_CLAIMED
+
+
+async def test_new_cheques_use_active_version_and_legacy_links_keep_working(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9211)
+        first_claimant = await make_user(uow.session, 9212)
+        second_claimant = await make_user(uow.session, 9213)
+        await _fund(uow.session, creator.id, 200)
+        creator_id = creator.id
+        first_id, second_id = first_claimant.id, second_claimant.id
+
+    legacy_id, legacy_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=CODEC
+    )
+    current_id, current_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=ROTATED_CODEC
+    )
+
+    async with session_factory() as session:
+        legacy = await session.get(Cheque, legacy_id)
+        current = await session.get(Cheque, current_id)
+        assert legacy is not None and legacy.code_key_version == 0
+        assert current is not None and current.code_key_version == 2
+        assert legacy.code_hash == ROTATED_CODEC.digest(legacy_code, version=0)
+        assert current.code_hash == ROTATED_CODEC.digest(current_code, version=2)
+
+    async with UnitOfWork(session_factory) as uow:
+        service = ChequeService(uow.session, codec=ROTATED_CODEC)
+        assert (await service.claim_by_code(legacy_code, user_id=first_id)).amount == 100
+        assert (await service.claim_by_code(current_code, user_id=second_id)).amount == 100
+
+
+async def test_creator_detail_decrypts_retained_version_after_rotation(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9221)
+        await _fund(uow.session, creator.id, 100)
+        creator_id = creator.id
+
+    cheque_id, code = await _create_with_codec(session_factory, creator_id, 100, 1, codec=V1_CODEC)
+
+    async with UnitOfWork(session_factory) as uow:
+        detail = await ChequeService(uow.session, codec=ROTATED_CODEC).get_creator_cheque(
+            creator_id, cheque_id
+        )
+        assert detail.code == code
+        assert detail.key_version == 1
+
+    async with UnitOfWork(session_factory) as uow:
+        items = await ChequeService(uow.session, codec=V2_CODEC).list_creator_cheques(creator_id)
+        assert len(items) == 1
+        assert items[0].code is None
+        with pytest.raises(ChequeError) as excinfo:
+            await ChequeService(uow.session, codec=V2_CODEC).get_creator_cheque(
+                creator_id, cheque_id
+            )
+        assert excinfo.value.code == "cheque_key_unavailable"
+
+
+async def test_missing_historical_key_is_an_explicit_operational_error(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9231)
+        claimant = await make_user(uow.session, 9232)
+        await _fund(uow.session, creator.id, 100)
+        creator_id, claimant_id = creator.id, claimant.id
+
+    _, code = await _create_with_codec(session_factory, creator_id, 100, 1, codec=V1_CODEC)
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(ChequeError) as excinfo:
+            await ChequeService(uow.session, codec=V2_CODEC).lookup_by_code(code, key_version=1)
+        assert excinfo.value.code == "cheque_key_unavailable"
+
+        # A legacy link has no version hint. Without the old key there is no
+        # digest to search, so it must fail closed as not found.
+        with pytest.raises(ChequeError) as legacy_excinfo:
+            await ChequeService(uow.session, codec=V2_CODEC).lookup_by_code(code)
+        assert legacy_excinfo.value.code == "cheque_not_found"
+
+        with pytest.raises(ChequeError) as claim_excinfo:
+            await ChequeService(uow.session, codec=V2_CODEC).claim_by_code(
+                code, user_id=claimant_id, key_version=1
+            )
+        assert claim_excinfo.value.code == "cheque_key_unavailable"
+
+
+async def test_wrong_key_for_stored_version_fails_closed(clean_db, session_factory) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9241)
+        await _fund(uow.session, creator.id, 100)
+        creator_id = creator.id
+
+    cheque_id, code = await _create_with_codec(session_factory, creator_id, 100, 1, codec=V1_CODEC)
+    wrong_codec = ChequeTokenCodec(keys={1: WRONG_SECRET}, active_version=1)
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(ChequeError) as excinfo:
+            await ChequeService(uow.session, codec=wrong_codec).get_creator_cheque(
+                creator_id, cheque_id
+            )
+        assert excinfo.value.code == "cheque_key_invalid"
+        assert code not in str(excinfo.value)
+
+
+async def test_duplicate_creation_across_rotation_does_not_charge_twice(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9251)
+        creator_account_id = await _fund(uow.session, creator.id, 100)
+        creator_id = creator.id
+
+    cheque_id, code = await _create_with_codec(session_factory, creator_id, 100, 1, codec=V1_CODEC)
+
+    async with UnitOfWork(session_factory) as uow:
+        duplicate = await ChequeService(uow.session, codec=ROTATED_CODEC).create_cheque(
+            creator_id,
+            ChequeDraft(amount_total=100, activation_limit=1),
+            code=code,
+            key_version=1,
+        )
+        assert duplicate.duplicate is True
+        assert duplicate.cheque.id == cheque_id
+        assert duplicate.code == code
+
+    async with session_factory() as session:
+        assert await _balance(session, creator_account_id) == 0
+        rows = (await session.execute(select(Cheque))).scalars().all()
+        assert [row.id for row in rows] == [cheque_id]
 
 
 async def test_insufficient_balance_rejects_without_rows(clean_db, session_factory) -> None:

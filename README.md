@@ -116,12 +116,15 @@ confirmation callbacks and is required when `ENVIRONMENT=production`. Without
 it, view-post tasks cannot start and confirmation fails closed. Timed
 confirmation is not proof that a post was read.
 
-`CHEQUE_SECRET` (at least 32 characters) derives the cheque code lookup digest,
-AES-GCM ciphertext, and claim-token keys, and is required when
-`ENVIRONMENT=production`. Without it, cheque creation and claim-by-code are
-unavailable. Rotating it makes outstanding cheque codes unlookupable; see
-[`docs/SECURITY.md`](docs/SECURITY.md). `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE`
-(default `10`) limits claim attempts per user.
+`CHEQUE_SECRET` (at least 32 characters, key version 0) derives the original
+cheque lookup digest, AES-GCM ciphertext, and claim-token keys. Additional
+retained versions are supplied through the JSON `CHEQUE_KEYS` map and selected
+for new cheques with `CHEQUE_ACTIVE_KEY_VERSION`. Production requires either
+`CHEQUE_SECRET` or a matching active entry in `CHEQUE_KEYS`. Version 0 remains
+valid for already-issued cheques, and each cheque row records the version that
+made it. See [`docs/SECURITY.md`](docs/SECURITY.md) for rotation and safe
+retirement. `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default `10`) limits claim
+attempts per user.
 
 ## Quality gates
 

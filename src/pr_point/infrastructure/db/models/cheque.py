@@ -13,6 +13,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     Text,
     UniqueConstraint,
     text,
@@ -33,6 +34,9 @@ class Cheque(Base, TimestampMixin):
     )
     code_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, unique=True)
     code_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    code_key_version: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default=text("0"), default=0
+    )
     amount_total: Mapped[int] = mapped_column(BigInteger, nullable=False)
     activation_limit: Mapped[int] = mapped_column(Integer, nullable=False)
     activation_count: Mapped[int] = mapped_column(
@@ -67,6 +71,7 @@ class Cheque(Base, TimestampMixin):
             name="per_activation_matches_total",
         ),
         CheckConstraint("expires_at > created_at", name="expires_after_creation"),
+        CheckConstraint("code_key_version >= 0", name="code_key_version_non_negative"),
         Index("ix_cheques_creator_status", "creator_id", "status"),
         Index("ix_cheques_status_expires", "status", "expires_at"),
     )

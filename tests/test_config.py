@@ -162,6 +162,52 @@ def test_cheque_secret_has_a_minimum_length() -> None:
     assert settings.cheque_configured is True
 
 
+def test_cheque_key_versions_are_validated_and_never_rendered() -> None:
+    legacy = "l" * 32
+    current = "n" * 32
+    settings = make_settings(
+        cheque_secret=SecretStr(legacy),
+        cheque_keys={2: SecretStr(current)},
+        cheque_active_key_version=2,
+    )
+    assert settings.cheque_key_material() == {0: legacy, 2: current}
+    assert settings.cheque_configured is True
+    summary = repr(settings.safe_summary())
+    assert legacy not in summary
+    assert current not in summary
+    assert settings.safe_summary()["cheque_key_versions"] == [0, 2]
+    assert settings.safe_summary()["cheque_active_key_version"] == 2
+
+    with pytest.raises(ValidationError):
+        make_settings(cheque_keys={0: SecretStr(current)})
+    with pytest.raises(ValidationError):
+        make_settings(cheque_keys={65536: SecretStr(current)})
+    short_key = "short-key-value-that-must-not-leak"
+    with pytest.raises(ValidationError) as key_excinfo:
+        make_settings(cheque_keys={1: SecretStr(short_key)})
+    assert short_key not in format_validation_error(key_excinfo.value)
+    with pytest.raises(ValidationError):
+        make_settings(
+            cheque_secret=SecretStr(legacy),
+            cheque_keys={2: SecretStr(current)},
+            cheque_active_key_version=3,
+        )
+
+
+def test_cheque_keys_can_replace_the_legacy_secret_in_production() -> None:
+    current = "k" * 32
+    settings = make_settings(
+        environment="production",
+        view_confirm_secret=SecretStr("x" * 32),
+        cheque_keys={4: SecretStr(current)},
+        cheque_active_key_version=4,
+    )
+    assert settings.cheque_secret_value is None
+    assert settings.cheque_configured is True
+    assert settings.cheque_key_material() == {4: current}
+    assert current not in repr(settings.safe_summary())
+
+
 def test_view_confirm_secret_has_a_minimum_length_and_stays_secret() -> None:
     with pytest.raises(ValidationError):
         make_settings(view_confirm_secret=SecretStr("short"))

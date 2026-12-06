@@ -1469,6 +1469,12 @@ msgstr "All activations have already been claimed."
 msgid "cheque.error.unavailable"
 msgstr "Cheques are temporarily unavailable."
 
+msgid "cheque.error.key_unavailable"
+msgstr "This cheque needs an older security key. Contact support."
+
+msgid "cheque.error.key_invalid"
+msgstr "This cheque's security key is invalid. Contact support."
+
 msgid "cheque.error.invalid_number"
 msgstr "Send a whole number."
 

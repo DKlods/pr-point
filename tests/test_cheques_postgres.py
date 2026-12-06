@@ -12,8 +12,8 @@ import uuid
 
 import pytest
 from sqlalchemy import func, select, text
-from tests.db_helpers import fund_from_clearing, make_user, make_user_account
 
+from db_helpers import fund_from_clearing, make_user, make_user_account
 from pr_point.application.cheques import (
     ChequeDraft,
     ChequeError,

@@ -891,6 +891,7 @@ Index: `INDEX (task_id)`.
 | `creator_id` | `BIGINT` | NOT NULL, FK `users(id)` `ON DELETE RESTRICT` |
 | `code_hash` | `BYTEA` | NOT NULL, UNIQUE; keyed lookup hash |
 | `code_ciphertext` | `BYTEA` | NOT NULL; encrypted bearer code for creator re-display |
+| `code_key_version` | `SMALLINT` | NOT NULL, default `0`; key version for both `code_hash` and `code_ciphertext` |
 | `amount_total` | `BIGINT` | NOT NULL, `> 0` |
 | `activation_limit` | `INTEGER` | NOT NULL, `>= 1` |
 | `activation_count` | `INTEGER` | NOT NULL, default 0 |
@@ -918,9 +919,9 @@ Indexes: `INDEX (creator_id, status)`, `INDEX (status, expires_at)`, `UNIQUE (co
 
 Code handling:
 
-- Generate 160 bits with `secrets.token_bytes(20)`, encode lowercase base32 without padding (32 chars). Deep link: `https://t.me/<bot>?start=cheque_<code>`; total start payload is within Telegram's 64-character limit (`cheque_` = 7 + 32 = 39).
-- Store `code_hash = HMAC-SHA256(pepper, code)` for lookup, and `code_ciphertext = AES-GCM(secret, code)` for creator re-display. Never log the code, hash input, or ciphertext.
-- `code_ciphertext` is decrypted only on the creator's own cheque screen.
+- Generate 160 bits with `secrets.token_bytes(20)`, encode lowercase base32 without padding (32 chars). Version-0 links are `https://t.me/<bot>?start=cheque_<code>` (39-character payload); non-zero versions use `cheque_<version>_<code>` (at most 45 characters), still inside Telegram's 64-character limit.
+- Store `code_hash = HMAC-SHA256(lookup_key[version], code)` and `code_ciphertext = AES-GCM(cipher_key[version], code)` for creator re-display. `code_key_version` records the version used for both; legacy rows default to 0. Never log the code, hash input, ciphertext, or key material.
+- `code_ciphertext` is decrypted only on the creator's own cheque screen and only with the row's stored version. A missing or incorrect key is a controlled failure; it never falls back to another version.
 
 Deletion policy: never delete. Expire/cancel and retain ledger records.
 
@@ -1594,7 +1595,7 @@ Phase 7 reuses the existing campaign, task, country, funding-operation, and refu
 
 No schema change was needed. Phase 8 uses the existing cheque tables:
 
-- `cheques`: `id`, `creator_id`, `code_hash` (HMAC-SHA256 digest), `code_ciphertext` (AES-256-GCM `nonce || ciphertext`), `amount_total`, `activation_limit`, `activation_count`, `amount_per_activation`, `status`, `escrow_account_id`, `expires_at`, `created_at`, `cancelled_at`, `cancel_reason_code`.
+- `cheques`: `id`, `creator_id`, `code_hash` (HMAC-SHA256 digest), `code_ciphertext` (AES-256-GCM `nonce || ciphertext`), `code_key_version` (key version for both code fields), `amount_total`, `activation_limit`, `activation_count`, `amount_per_activation`, `status`, `escrow_account_id`, `expires_at`, `created_at`, `cancelled_at`, `cancel_reason_code`.
 - `cheque_claims`: `cheque_id`, `user_id`, `amount`, `claim_transaction_id`, `claimed_at`, with unique `(cheque_id, user_id)`.
 - `wallet_accounts`: one `cheque_escrow` account per cheque, `owner_type = 'cheque'`, `owner_id = cheque.id`.
 - `ledger_transactions` / `ledger_entries`: `cheque_create`, `cheque_claim`, and `cheque_refund` postings.

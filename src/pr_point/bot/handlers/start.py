@@ -76,4 +76,5 @@ async def handle_start(
             user.locale,
             session_factory,
             settings,
+            key_version=payload.key_version,
         )

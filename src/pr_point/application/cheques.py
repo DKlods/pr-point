@@ -17,6 +17,7 @@ exactly one ``amount_per_activation`` from cheque escrow to the claimant.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.outbox import enqueue_notification
 from pr_point.core.cheque_tokens import (
+    ChequeKeyError,
     ChequeTokenCodec,
     ChequeTokenError,
     generate_cheque_code,
@@ -103,6 +105,7 @@ class ChequeView:
     code: str | None
     remaining_amount: int
     remaining_activations: int
+    key_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +209,7 @@ class ChequeService:
         draft: ChequeDraft,
         *,
         code: str | None = None,
+        key_version: int | None = None,
     ) -> ChequeCreated:
         """Reserve the full amount and create one cheque.
 
@@ -214,6 +218,10 @@ class ChequeService:
         unique ``code_hash`` plus a transaction-scoped advisory lock make a
         repeated request return the already-funded cheque instead of charging
         the creator twice.
+
+        ``key_version`` defaults to the codec's active version. The wizard passes
+        the version sealed with its in-flight code so a rotation between the
+        preview and confirm does not create a second cheque for the same code.
         """
         if self.codec is None:
             raise ChequeError("cheque_unavailable")
@@ -227,31 +235,56 @@ class ChequeService:
         normalized = normalize_cheque_code(code) if code is not None else generate_cheque_code()
         if normalized is None:
             raise ChequeError("cheque_code_invalid")
+        selected_version = self.codec.active_version if key_version is None else key_version
         try:
-            digest = self.codec.digest(normalized)
-            ciphertext = self.codec.encrypt(normalized)
+            digest = self.codec.digest(normalized, version=selected_version)
+            ciphertext = self.codec.encrypt(normalized, version=selected_version)
+            candidates = self.codec.candidate_digests(normalized)
+        except ChequeKeyError as exc:
+            raise ChequeError("cheque_key_unavailable") from exc
         except ChequeTokenError as exc:
             raise ChequeError("cheque_code_invalid") from exc
 
         # Serialize duplicate confirms that carry the same pre-generated code.
+        # The lock key is a plain SHA-256 of the code, not a versioned HMAC, so
+        # a confirm that crosses a key rotation still serializes with the first
+        # attempt. It is never persisted or logged.
+        lock_key = hashlib.sha256(normalized.encode("ascii")).hexdigest()
         await self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": digest.hex()},
+            {"key": lock_key},
         )
-        existing = (
-            await self.session.execute(select(Cheque).where(Cheque.code_hash == digest))
-        ).scalar_one_or_none()
-        if existing is not None:
+        existing_rows = list(
+            (
+                await self.session.execute(
+                    select(Cheque).where(Cheque.code_hash.in_(candidates.values()))
+                )
+            ).scalars()
+        )
+        existing_matches = [
+            row
+            for row in existing_rows
+            if row.code_key_version in candidates
+            and self.codec.matches(normalized, version=row.code_key_version, digest=row.code_hash)
+        ]
+        if len(existing_matches) > 1:
+            raise ChequeError("cheque_code_conflict")
+        if existing_matches:
+            existing = existing_matches[0]
             if existing.creator_id != creator_id:
                 raise ChequeError("cheque_code_conflict")
             try:
                 return ChequeCreated(
                     cheque=existing,
-                    code=self.codec.decrypt(existing.code_ciphertext),
+                    code=self.codec.decrypt(
+                        existing.code_ciphertext, version=existing.code_key_version
+                    ),
                     duplicate=True,
                 )
+            except ChequeKeyError as exc:
+                raise ChequeError("cheque_key_unavailable") from exc
             except ChequeTokenError as exc:
-                raise ChequeError("cheque_code_invalid") from exc
+                raise ChequeError("cheque_key_invalid") from exc
 
         now = await self.clock.now(self.session)
         expires_at = now + timedelta(days=days)
@@ -280,13 +313,13 @@ class ChequeService:
             text(
                 """
                 INSERT INTO cheques
-                    (id, creator_id, code_hash, code_ciphertext, amount_total,
-                     activation_limit, activation_count, amount_per_activation,
-                     status, escrow_account_id, expires_at)
+                    (id, creator_id, code_hash, code_ciphertext, code_key_version,
+                     amount_total, activation_limit, activation_count,
+                     amount_per_activation, status, escrow_account_id, expires_at)
                 OVERRIDING SYSTEM VALUE
                 VALUES
-                    (:id, :creator_id, :code_hash, :code_ciphertext, :amount_total,
-                     :activation_limit, 0, :amount_per_activation,
+                    (:id, :creator_id, :code_hash, :code_ciphertext, :code_key_version,
+                     :amount_total, :activation_limit, 0, :amount_per_activation,
                      'active', :escrow_account_id, :expires_at)
                 """
             ),
@@ -295,6 +328,7 @@ class ChequeService:
                 "creator_id": creator_id,
                 "code_hash": digest,
                 "code_ciphertext": ciphertext,
+                "code_key_version": selected_version,
                 "amount_total": draft.amount_total,
                 "activation_limit": draft.activation_limit,
                 "amount_per_activation": per_activation,
@@ -338,44 +372,74 @@ class ChequeService:
 
     # ------------------------------------------------------------------ claim
 
-    async def lookup_by_code(self, code: str) -> ChequeView:
-        """Resolve a deep-link code for the confirmation screen without claiming."""
+    async def _cheque_for_code(
+        self,
+        code: str,
+        *,
+        lock: bool = False,
+        key_version: int | None = None,
+    ) -> Cheque:
+        """Find one cheque by key version, or by every retained version.
+
+        New deep links carry a non-secret key-version hint, which makes a
+        missing historical key an explicit ``cheque_key_unavailable`` error.
+        Legacy links have no hint; they try every configured version and the
+        matched row's own version is verified with a constant-time comparison.
+        """
         if self.codec is None:
             raise ChequeError("cheque_unavailable")
         normalized = normalize_cheque_code(code)
         if normalized is None:
             raise ChequeError("cheque_not_found")
+
+        if key_version is not None:
+            try:
+                digest = self.codec.digest(normalized, version=key_version)
+            except ChequeKeyError as exc:
+                raise ChequeError("cheque_key_unavailable") from exc
+            except ChequeTokenError as exc:
+                raise ChequeError("cheque_not_found") from exc
+            statement = select(Cheque).where(Cheque.code_hash == digest)
+            if lock:
+                statement = statement.with_for_update().execution_options(populate_existing=True)
+            cheque = (await self.session.execute(statement)).scalar_one_or_none()
+            if cheque is None or cheque.code_key_version != key_version:
+                raise ChequeError("cheque_not_found")
+            if not self.codec.matches(normalized, version=key_version, digest=cheque.code_hash):
+                raise ChequeError("cheque_not_found")
+            return cheque
+
         try:
-            digest = self.codec.digest(normalized)
+            candidates = self.codec.candidate_digests(normalized)
         except ChequeTokenError as exc:
             raise ChequeError("cheque_not_found") from exc
-        cheque = (
-            await self.session.execute(select(Cheque).where(Cheque.code_hash == digest))
-        ).scalar_one_or_none()
-        if cheque is None:
+        statement = select(Cheque).where(Cheque.code_hash.in_(candidates.values()))
+        if lock:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        rows = list((await self.session.execute(statement)).scalars())
+        matches = [
+            row
+            for row in rows
+            if row.code_key_version in candidates
+            and self.codec.matches(normalized, version=row.code_key_version, digest=row.code_hash)
+        ]
+        if not matches:
             raise ChequeError("cheque_not_found")
+        if len(matches) > 1:
+            # Two rows with the same code across versions should be impossible
+            # under the creation guard; fail closed rather than guess.
+            raise ChequeError("cheque_code_conflict")
+        return matches[0]
+
+    async def lookup_by_code(self, code: str, *, key_version: int | None = None) -> ChequeView:
+        """Resolve a deep-link code for the confirmation screen without claiming."""
+        cheque = await self._cheque_for_code(code, key_version=key_version)
         return self._view(cheque, code=None)
 
-    async def claim_by_code(self, code: str, *, user_id: int) -> ChequeClaimOutcome:
-        if self.codec is None:
-            raise ChequeError("cheque_unavailable")
-        normalized = normalize_cheque_code(code)
-        if normalized is None:
-            raise ChequeError("cheque_not_found")
-        try:
-            digest = self.codec.digest(normalized)
-        except ChequeTokenError as exc:
-            raise ChequeError("cheque_not_found") from exc
-        cheque = (
-            await self.session.execute(
-                select(Cheque)
-                .where(Cheque.code_hash == digest)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
-        if cheque is None:
-            raise ChequeError("cheque_not_found")
+    async def claim_by_code(
+        self, code: str, *, user_id: int, key_version: int | None = None
+    ) -> ChequeClaimOutcome:
+        cheque = await self._cheque_for_code(code, lock=True, key_version=key_version)
         return await self._claim_locked(cheque, user_id=user_id)
 
     async def claim_by_id(self, cheque_id: int, *, user_id: int) -> ChequeClaimOutcome:
@@ -708,14 +772,24 @@ class ChequeService:
         ).scalar_one_or_none()
         if cheque is None:
             raise ChequeError("cheque_not_found")
-        return self._view(cheque, code=self._decrypt_for_creator(cheque))
+        return self._view(cheque, code=self._decrypt_for_creator(cheque, strict=True))
 
-    def _decrypt_for_creator(self, cheque: Cheque) -> str | None:
+    def _decrypt_for_creator(self, cheque: Cheque, *, strict: bool = False) -> str | None:
         if self.codec is None:
             return None
         try:
-            return self.codec.decrypt(cheque.code_ciphertext)
-        except ChequeTokenError:
+            return self.codec.decrypt(cheque.code_ciphertext, version=cheque.code_key_version)
+        except ChequeKeyError as exc:
+            # The row depends on a key this process does not have. Do not try
+            # another version: a wrong key must never produce accepted
+            # plaintext. The detail screen surfaces a controlled error; list
+            # pages simply omit the code.
+            if strict:
+                raise ChequeError("cheque_key_unavailable") from exc
+            return None
+        except ChequeTokenError as exc:
+            if strict:
+                raise ChequeError("cheque_key_invalid") from exc
             return None
 
     @staticmethod
@@ -734,6 +808,7 @@ class ChequeService:
             code=code,
             remaining_amount=remaining_activations * cheque.amount_per_activation,
             remaining_activations=remaining_activations,
+            key_version=cheque.code_key_version,
         )
 
     async def _lock_cheque(self, cheque_id: int) -> Cheque | None:

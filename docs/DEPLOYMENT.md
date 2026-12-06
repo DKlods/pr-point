@@ -54,8 +54,10 @@ Copy `.env.example` to `.env`. Never commit `.env`.
 | `HEALTH_HOST` | bot | `127.0.0.1` | Compose sets `0.0.0.0` |
 | `HEALTH_PORT` | bot | `8080` | Must be free on the host/container |
 | `VIEW_CONFIRM_SECRET` | bot | — | Required in production; at least 32 characters; signs timed view-post callbacks |
-| `CHEQUE_SECRET` | bot | — | Required in production; at least 32 characters; derives cheque lookup/ciphertext/claim-token keys. Rotating it invalidates outstanding codes. |
-| `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` | bot | `10` | Per-user cheque claim attempts; Redis unavailable fails closed |
+| `CHEQUE_SECRET` | bot | — | Version-0 cheque key; at least 32 characters. Required in production unless `CHEQUE_KEYS` supplies the active version. Keep while version-0 cheques are outstanding. |
+| `CHEQUE_KEYS` | bot | `{}` | JSON map of retained non-zero key versions, for example `{"1":"<32+ chars>"}`. Never commit real values. |
+| `CHEQUE_ACTIVE_KEY_VERSION` | bot | `0` | Version used for new cheques; must exist in `CHEQUE_SECRET` or `CHEQUE_KEYS`. Existing rows keep their stored version. |
+| `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` | bot | `10` | Per-user cheque claim attempts; Redis unavailable fails closed. Per-hour/per-cheque buckets are not implemented. |
 
 Secrets are parsed as `SecretStr`. `Settings.safe_summary()`, the JSON formatter, and configuration errors never print a token or DSN password. Validation errors are rendered without pydantic's `input_value`.
 

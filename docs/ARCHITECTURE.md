@@ -635,8 +635,8 @@ Open technical risks and fallbacks are recorded in `docs/DECISIONS.md`.
 ## 17. Phase 8 architecture — cheques
 
 - `application/cheques.py` owns validation, funding, lookup, atomic claim, cancel, expiry, refund, and creator reads. Handlers are thin and only parse callbacks/text, render screens, and map stable error codes.
-- `core/cheque_tokens.py` owns code generation, normalization, keyed digest lookup, AES-GCM re-display encryption, and claim-token HMACs. Keys are derived from `CHEQUE_SECRET` with HKDF and separate domain labels.
-- A cheque deep link is `https://t.me/{bot_username}?start=cheque_{code}`. The claim button contains a short HMAC claim token bound to the cheque, user, and issue time, never the bearer code. The creation wizard stores the generated code sealed with AES-GCM in FSM state, not in plaintext.
+- `core/cheque_tokens.py` owns code generation, normalization, keyed digest lookup, AES-GCM re-display encryption, and claim-token HMACs. Keys are derived per version from `CHEQUE_SECRET` (version 0) or `CHEQUE_KEYS` (versions 1–65535) with HKDF and separate domain labels. Each cheque row stores `code_key_version`; `CHEQUE_ACTIVE_KEY_VERSION` selects the version for new cheques.
+- A version-0 cheque deep link is `https://t.me/{bot_username}?start=cheque_{code}`. Non-zero versions add a non-secret hint, `cheque_{version}_{code}`. The claim button contains a short HMAC claim token bound to the cheque, user, and issue time, never the bearer code. The creation wizard stores the generated code sealed with AES-GCM (including its key version) in FSM state, not in plaintext.
 - Claim, cancel, and expiry all lock the `cheques` row first, then wallet accounts in ascending account-id order using the shared ledger service. Expiry uses `DatabaseClock`; the worker sweeps due cheques in short transactions.
 - The outbox records claim/cancel/expiry notifications in the same transaction. No code or deep link is stored in outbox parameters.
 - No new table, queue, or cache dependency was introduced. Redis remains ephemeral and is not authoritative for cheque state.

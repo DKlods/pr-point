@@ -82,11 +82,15 @@ def _settings(settings: Settings | None) -> Settings:
 
 
 def _codec(settings: Settings | None) -> ChequeTokenCodec | None:
-    secret = _settings(settings).cheque_secret_value
-    if secret is None:
+    config = _settings(settings)
+    material = config.cheque_key_material()
+    if not material:
         return None
     try:
-        return ChequeTokenCodec(secret)
+        return ChequeTokenCodec(
+            keys=material,
+            active_version=config.cheque_active_key_version,
+        )
     except ChequeTokenError:
         return None
 
@@ -95,10 +99,13 @@ def _service(session: AsyncSession, settings: Settings | None) -> ChequeService:
     return ChequeService(session, codec=_codec(settings))
 
 
-def _deep_link(bot_username: str | None, code: str) -> str | None:
+def _deep_link(bot_username: str | None, code: str, key_version: int = 0) -> str | None:
     if not bot_username:
         return None
-    return f"https://t.me/{bot_username}?start=cheque_{code}"
+    # Version 0 keeps the original link format exactly. Newer versions add a
+    # non-secret hint so a missing historical key is reported explicitly.
+    payload = f"cheque_{code}" if key_version == 0 else f"cheque_{key_version}_{code}"
+    return f"https://t.me/{bot_username}?start={payload}"
 
 
 def _error_text(exc: ChequeError, locale: str) -> str:
@@ -285,7 +292,7 @@ async def _edit_detail(
 ) -> None:
     text = render_cheque_detail(
         view,
-        deep_link=_deep_link(bot_username, view.code or ""),
+        deep_link=_deep_link(bot_username, view.code or "", view.key_version),
         locale=locale,
     )
     if prefix:
@@ -513,7 +520,7 @@ async def handle_cheque_wizard_callback(
             sealed = data.get("code_sealed")
             if not isinstance(sealed, str):
                 raise ValueError("missing sealed cheque code")
-            code_for_create = codec.unseal_from_state(sealed)
+            code_for_create, code_key_version = codec.unseal_state(sealed)
         except KeyError, TypeError, ValueError, ChequeTokenError:
             await callback.answer(
                 translate("cheque.error.unavailable", locale=locale), show_alert=True
@@ -522,7 +529,12 @@ async def handle_cheque_wizard_callback(
         try:
             async with UnitOfWork(session_factory) as uow:
                 service = ChequeService(uow.session, codec=codec)
-                created = await service.create_cheque(user.id, draft, code=code_for_create)
+                created = await service.create_cheque(
+                    user.id,
+                    draft,
+                    code=code_for_create,
+                    key_version=code_key_version,
+                )
                 view = await service.get_creator_cheque(user.id, created.cheque.id)
                 code = created.code
         except ChequeError as exc:
@@ -536,7 +548,7 @@ async def handle_cheque_wizard_callback(
                 render_cheque_created(
                     view,
                     code=code,
-                    deep_link=_deep_link(bot_username, code),
+                    deep_link=_deep_link(bot_username, code, view.key_version),
                     locale=locale,
                 ),
                 reply_markup=cheque_created_keyboard(view.cheque_id, locale, callback.from_user.id),
@@ -616,6 +628,8 @@ async def send_claim_preview(
     locale: str,
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings | None,
+    *,
+    key_version: int | None = None,
 ) -> None:
     codec = _codec(settings)
     if codec is None:
@@ -623,7 +637,9 @@ async def send_claim_preview(
         return
     try:
         async with session_factory() as session:
-            view = await ChequeService(session, codec=codec).lookup_by_code(code)
+            view = await ChequeService(session, codec=codec).lookup_by_code(
+                code, key_version=key_version
+            )
     except ChequeError as exc:
         await message.answer(_error_text(exc, locale))
         return
