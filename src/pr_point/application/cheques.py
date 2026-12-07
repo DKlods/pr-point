@@ -772,7 +772,15 @@ class ChequeService:
         ).scalar_one_or_none()
         if cheque is None:
             raise ChequeError("cheque_not_found")
-        return self._view(cheque, code=self._decrypt_for_creator(cheque, strict=True))
+        # Only a still-claimable cheque needs its historical key to produce a
+        # shareable link. Once a cheque is terminal, financial and historical
+        # details stay inspectable after that key has been retired; the code is
+        # simply omitted instead of raising or substituting another key.
+        still_claimable = cheque.status in ACTIVE_CHEQUE_STATUSES
+        return self._view(
+            cheque,
+            code=self._decrypt_for_creator(cheque, strict=still_claimable),
+        )
 
     def _decrypt_for_creator(self, cheque: Cheque, *, strict: bool = False) -> str | None:
         if self.codec is None:

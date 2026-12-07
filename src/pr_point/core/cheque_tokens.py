@@ -24,8 +24,10 @@ already-issued cheques.
 Codes are 160 random bits rendered as lowercase, unpadded base32. That is 32
 characters from ``[a-z2-7]``, all inside Telegram's ``A-Za-z0-9_-`` start
 payload alphabet. ``cheque_`` plus 32 characters is 39 characters, comfortably
-below Telegram's 64-character limit. The deep-link format does not carry the
-key version; the database row does.
+below Telegram's 64-character limit. Version-0 links keep that original format.
+Non-zero versions add a non-secret ``cheque_<version>_<code>`` hint, at most 45
+characters, so a missing historical key can be reported explicitly. The
+database row remains authoritative for the version used by a cheque.
 """
 
 from __future__ import annotations

@@ -37,10 +37,13 @@ from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 SECRET = "test-cheque-secret-" + "x" * 32
 V1_SECRET = "test-cheque-secret-v1-" + "w" * 32
 V2_SECRET = "test-cheque-secret-v2-" + "y" * 32
+HIGH_SECRET = "test-cheque-secret-high-" + "h" * 32
 WRONG_SECRET = "test-cheque-secret-wrong-" + "z" * 32
 CODEC = ChequeTokenCodec(SECRET)
 V1_CODEC = ChequeTokenCodec(keys={1: V1_SECRET}, active_version=1)
 V2_CODEC = ChequeTokenCodec(keys={2: V2_SECRET}, active_version=2)
+HIGH_CODEC = ChequeTokenCodec(keys={32768: HIGH_SECRET}, active_version=32768)
+MAX_CODEC = ChequeTokenCodec(keys={65535: HIGH_SECRET}, active_version=65535)
 ROTATED_CODEC = ChequeTokenCodec(keys={0: SECRET, 1: V1_SECRET, 2: V2_SECRET}, active_version=2)
 
 
@@ -429,6 +432,106 @@ async def test_duplicate_creation_across_rotation_does_not_charge_twice(
         assert await _balance(session, creator_account_id) == 0
         rows = (await session.execute(select(Cheque))).scalars().all()
         assert [row.id for row in rows] == [cheque_id]
+
+
+async def test_key_versions_above_smallint_round_trip(clean_db, session_factory) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9261)
+        first_claimant = await make_user(uow.session, 9262)
+        second_claimant = await make_user(uow.session, 9263)
+        await _fund(uow.session, creator.id, 200)
+        creator_id = creator.id
+        first_claimant_id, second_claimant_id = first_claimant.id, second_claimant.id
+
+    high_id, high_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=HIGH_CODEC
+    )
+    max_id, max_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=MAX_CODEC
+    )
+
+    async with session_factory() as session:
+        high = await session.get(Cheque, high_id)
+        maximum = await session.get(Cheque, max_id)
+        assert high is not None and high.code_key_version == 32768
+        assert maximum is not None and maximum.code_key_version == 65535
+
+    async with UnitOfWork(session_factory) as uow:
+        high_detail = await ChequeService(uow.session, codec=HIGH_CODEC).get_creator_cheque(
+            creator_id, high_id
+        )
+        max_detail = await ChequeService(uow.session, codec=MAX_CODEC).get_creator_cheque(
+            creator_id, max_id
+        )
+        assert high_detail.code == high_code and high_detail.key_version == 32768
+        assert max_detail.code == max_code and max_detail.key_version == 65535
+        assert (
+            await ChequeService(uow.session, codec=HIGH_CODEC).claim_by_code(
+                high_code, user_id=first_claimant_id
+            )
+        ).amount == 100
+        assert (
+            await ChequeService(uow.session, codec=MAX_CODEC).claim_by_code(
+                max_code, user_id=second_claimant_id
+            )
+        ).amount == 100
+
+
+async def test_terminal_cheque_details_survive_key_retirement(clean_db, session_factory) -> None:
+    from pr_point.application.cheques import expire_due_cheques
+
+    async with UnitOfWork(session_factory) as uow:
+        creator = await make_user(uow.session, 9271)
+        claimant = await make_user(uow.session, 9272)
+        await _fund(uow.session, creator.id, 400)
+        creator_id, claimant_id = creator.id, claimant.id
+
+    cancelled_id, cancelled_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=V1_CODEC
+    )
+    claimed_id, claimed_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=V1_CODEC
+    )
+    expired_id, _ = await _create_with_codec(session_factory, creator_id, 100, 1, codec=V1_CODEC)
+    active_id, active_code = await _create_with_codec(
+        session_factory, creator_id, 100, 1, codec=V1_CODEC
+    )
+
+    assert cancelled_code and claimed_code and active_code
+    async with UnitOfWork(session_factory) as uow:
+        service = ChequeService(uow.session, codec=V1_CODEC)
+        assert (await service.cancel(creator_id, cancelled_id)).status is ChequeStatus.CANCELLED
+        assert (await service.claim_by_code(claimed_code, user_id=claimant_id)).amount == 100
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE cheques SET created_at = clock_timestamp() - interval '2 days', "
+                "expires_at = clock_timestamp() - interval '1 minute' WHERE id = :id"
+            ),
+            {"id": expired_id},
+        )
+        await session.commit()
+    assert await expire_due_cheques(session_factory) == 1
+
+    async with UnitOfWork(session_factory) as uow:
+        # The retired version is absent, but terminal financial history remains
+        # inspectable without a code or an invalid deep link.
+        terminal_service = ChequeService(uow.session, codec=V2_CODEC)
+        cancelled = await terminal_service.get_creator_cheque(creator_id, cancelled_id)
+        claimed = await terminal_service.get_creator_cheque(creator_id, claimed_id)
+        expired = await terminal_service.get_creator_cheque(creator_id, expired_id)
+        assert cancelled.code is None and cancelled.key_version == 1
+        assert claimed.code is None and claimed.key_version == 1
+        assert expired.code is None and expired.key_version == 1
+        assert cancelled.status is ChequeStatus.CANCELLED
+        assert claimed.status is ChequeStatus.FULLY_CLAIMED
+        assert expired.status is ChequeStatus.EXPIRED
+
+        # A still-claimable cheque cannot silently lose its shareable link.
+        with pytest.raises(ChequeError) as excinfo:
+            await terminal_service.get_creator_cheque(creator_id, active_id)
+        assert excinfo.value.code == "cheque_key_unavailable"
 
 
 async def test_insufficient_balance_rejects_without_rows(clean_db, session_factory) -> None:

@@ -891,7 +891,7 @@ Index: `INDEX (task_id)`.
 | `creator_id` | `BIGINT` | NOT NULL, FK `users(id)` `ON DELETE RESTRICT` |
 | `code_hash` | `BYTEA` | NOT NULL, UNIQUE; keyed lookup hash |
 | `code_ciphertext` | `BYTEA` | NOT NULL; encrypted bearer code for creator re-display |
-| `code_key_version` | `SMALLINT` | NOT NULL, default `0`; key version for both `code_hash` and `code_ciphertext` |
+| `code_key_version` | `INTEGER` | NOT NULL, default `0`; key version for both `code_hash` and `code_ciphertext`; contract range 0–65535 |
 | `amount_total` | `BIGINT` | NOT NULL, `> 0` |
 | `activation_limit` | `INTEGER` | NOT NULL, `>= 1` |
 | `activation_count` | `INTEGER` | NOT NULL, default 0 |

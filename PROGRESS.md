@@ -2,8 +2,8 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 7 complete — correction pass applied
-**Last updated:** 3 December 2026
+**Current phase:** Phase 8 complete with security hardening; Phase 9 next
+**Last updated:** 6 December 2026
 
 > Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics.
 
@@ -21,8 +21,8 @@
 | **Phase 5** | View-post timed attempts, public post targets, confirmation gate, early/expired handling, hide/report, rate limits | **Complete — correction pass applied** |
 | **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — final hardening applied** |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | **Complete — correction pass applied** |
-| Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | Implemented; live Telegram smoke test not run |
-| Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | Not started |
+| Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | **Complete — security hardening applied (`1e28b46`); live Telegram smoke test not run** |
+| Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | In progress |
 | Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | Not started |
 | Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | Not started |
 | Phase 12 | Auto tasks: channel connection, `channel_post`, duplicate prevention, budgets, availability | Not started |
@@ -1151,8 +1151,9 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 - Extended callbacks, screens, and the menu for cheque home, creation wizard, creator list/detail, cancel, claim preview, and claim result.
 - Added `bot/handlers/cheques.py`; wired the router, `menu.cheques`, `/start` claim preview, `bot_username`, and the expiry worker.
 - Added `CHEQUE_SECRET` (version 0, required in production unless replaced by `CHEQUE_KEYS`), retained `CHEQUE_KEYS`, `CHEQUE_ACTIVE_KEY_VERSION`, and `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` (default 10).
-- Added `code_key_version` with an additive Alembic migration (`c4e1a9b7d2f0`); legacy rows default to version 0. No existing cheque schema or ledger operation type was removed.
+- Added `code_key_version` with an additive Alembic migration (`c4e1a9b7d2f0`); legacy rows default to version 0. A follow-up migration (`e7a4c2d9b1f6`) widened the column to PostgreSQL `INTEGER` so the documented 0–65535 range fits. No existing cheque schema or ledger operation type was removed.
 - Version 0 preserves the original derivation and link format. New non-zero links carry a non-secret version hint, and all decrypts use the row's stored version.
+- Active and partially claimed cheque details require their historical key so the shareable link stays valid. Terminal `fully_claimed`, `cancelled`, and `expired` details remain inspectable after retirement without a code or deep link.
 - Added RU/EN cheque and notification copy; catalogs compiled.
 
 ### 21.3 Verification
@@ -1162,6 +1163,7 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 - Full suite: **415 passed** in 145.25 s on Python 3.14.10 with PostgreSQL 18.7 and Redis 8.10.3; the previous Phase 8 baseline was 398.
 - Fresh-database migration test passed; `alembic current` is `c4e1a9b7d2f0` and `alembic check` reported no new operations.
 - Ruff check/format passed; RU/EN Babel compile passed.
+- Security hardening commit: `1e28b46` (`fix: add backward-compatible cheque key rotation`).
 - Live Telegram claim/deep-link verification was **not executed**. CI is checked after push; no result is claimed before it is observed.
 
 ### 21.4 Known limitations

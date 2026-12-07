@@ -622,7 +622,7 @@
 
 **Why:** Rotating a single `CHEQUE_SECRET` would silently strand every outstanding cheque. Operators need an online, backward-compatible rotation path that does not require rewriting rows or invalidating links. A row-level version also lets decryption use exactly the key that produced the ciphertext, instead of guessing from the active key.
 
-**Consequences:** A new additive migration adds `code_key_version`. Operators must retain every old version while any active or partially-claimed cheque depends on it, and should wait out the 15-minute callback window before retirement. Historical ciphertext is not re-encrypted online; a compromised old key requires reissuing affected cheques after the retention window. Unhinted legacy links cannot report a missing key explicitly because the version is unknowable without the key; they fail closed as not found. The `CHEQUE_KEYS` map is secret material and must never be logged or committed.
+**Consequences:** A new additive migration adds `code_key_version`; a follow-up migration widens it to PostgreSQL `INTEGER` so the documented 0–65535 range fits. Operators must retain every old version while any active or partially-claimed cheque depends on it, and should wait out the 15-minute callback window before retirement. Historical ciphertext is not re-encrypted online; a compromised old key requires reissuing affected cheques after the retention window. Terminal `fully_claimed`, `cancelled`, and `expired` details stay inspectable after retirement without their code or a deep link. Unhinted legacy links cannot report a missing key explicitly because the version is unknowable without the key; they fail closed as not found. The `CHEQUE_KEYS` map is secret material and must never be logged or committed.
 
 ---
 

@@ -13,7 +13,6 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
-    SmallInteger,
     Text,
     UniqueConstraint,
     text,
@@ -35,7 +34,7 @@ class Cheque(Base, TimestampMixin):
     code_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, unique=True)
     code_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     code_key_version: Mapped[int] = mapped_column(
-        SmallInteger, nullable=False, server_default=text("0"), default=0
+        Integer, nullable=False, server_default=text("0"), default=0
     )
     amount_total: Mapped[int] = mapped_column(BigInteger, nullable=False)
     activation_limit: Mapped[int] = mapped_column(Integer, nullable=False)

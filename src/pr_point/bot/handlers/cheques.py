@@ -99,8 +99,8 @@ def _service(session: AsyncSession, settings: Settings | None) -> ChequeService:
     return ChequeService(session, codec=_codec(settings))
 
 
-def _deep_link(bot_username: str | None, code: str, key_version: int = 0) -> str | None:
-    if not bot_username:
+def _deep_link(bot_username: str | None, code: str | None, key_version: int = 0) -> str | None:
+    if not bot_username or not code:
         return None
     # Version 0 keeps the original link format exactly. Newer versions add a
     # non-secret hint so a missing historical key is reported explicitly.
@@ -292,7 +292,7 @@ async def _edit_detail(
 ) -> None:
     text = render_cheque_detail(
         view,
-        deep_link=_deep_link(bot_username, view.code or "", view.key_version),
+        deep_link=_deep_link(bot_username, view.code, view.key_version),
         locale=locale,
     )
     if prefix:

@@ -170,6 +170,8 @@ def test_deep_link_keeps_legacy_format_and_adds_version_hint() -> None:
     payload = longest.split("start=", 1)[1]
     assert payload == f"cheque_65535_{code}"
     assert len(payload) <= 64
+    assert _deep_link("testbot", None) is None
+    assert _deep_link("testbot", "") is None
 
 
 def test_handler_codec_uses_configured_active_version() -> None:

@@ -114,7 +114,7 @@
 - Derive three 32-byte keys per version with HKDF-SHA256 and distinct `lookup`, `ciphertext`, and `claim-token` info labels. Never reuse one derived key for another purpose.
 - **Version 0** is the original format. Its keys are derived only from `CHEQUE_SECRET` using the original labels, so rows and links issued before versioning remain valid. **Versions 1–65535** come from the JSON `CHEQUE_KEYS` map. Their HKDF `info` and AES-GCM associated data include the version, so the same secret accidentally supplied for two versions still derives different keys.
 - `CHEQUE_ACTIVE_KEY_VERSION` selects the version for newly created cheques. It must exist in `CHEQUE_SECRET` (0) or `CHEQUE_KEYS`; startup fails otherwise. There is no default production key. A missing secret disables cheque operations rather than falling back.
-- Store `HMAC-SHA256(lookup_key, code)` in `cheques.code_hash`, AES-256-GCM `nonce || ciphertext` in `cheques.code_ciphertext`, and the version in `cheques.code_key_version` (legacy rows default to 0). Decrypt only for the creator's own cheque screens and always with the row's stored version.
+- Store `HMAC-SHA256(lookup_key, code)` in `cheques.code_hash`, AES-256-GCM `nonce || ciphertext` in `cheques.code_ciphertext`, and the version in `cheques.code_key_version` (legacy rows default to 0). Decrypt only for the creator's own cheque screens and always with the row's stored version. Active and partially claimed cheques require that version so their shareable link can be shown; terminal cheques remain inspectable without the code after retirement.
 - The claim button carries a 24-character HMAC token bound to `(cheque_id, user_id, issued)`; the bearer code never appears in callback data. Retained versions can validate a short-lived token issued just before rotation.
 - New deep links for non-zero versions add a non-secret hint: `cheque_<version>_<code>`. Version-0 links keep the original `cheque_<code>` format. If a hinted link names a version this process does not have, the user gets a controlled key-unavailable error. An unhinted legacy link must test every retained digest; if the old key is gone it fails closed as “not found” because the row cannot be identified without that key.
 - Use constant-time comparison for claim-token checks and row-digest verification. Never log the code, hash input, ciphertext, claim token, full deep link, key material, or derivation input.
@@ -136,7 +136,7 @@
    ```
 
    Every version returned must remain configured. Never remove a version based only on this query while a wizard preview or claim callback is in flight.
-5. Removing a version with dependent rows is a controlled failure for hinted links and creator detail screens, and a “not found” for unhinted legacy links. It never guesses another key or returns plaintext from a failed authentication tag.
+5. Removing a version with dependent rows is a controlled failure for hinted links and for active/partially claimed creator detail screens. Terminal `fully_claimed`, `cancelled`, and `expired` details remain readable without the code or a deep link; unhinted legacy links fail as “not found”. It never guesses another key or returns plaintext from a failed authentication tag.
 6. Online re-encryption of historical rows is **not** implemented. If a key is believed compromised, rotate, retain the old key only as long as necessary for outstanding claims, then reissue affected cheques rather than assuming the old ciphertext is safe forever.
 
 ### 4.4 Private invite links
