@@ -24,7 +24,10 @@ CAMPAIGN_PAGE_SIZE = 5
 MAX_CAMPAIGN_TITLE_LENGTH = 120
 MAX_CAMPAIGN_INSTRUCTIONS_LENGTH = 1000
 MAX_CAMPAIGN_COUNTRIES = 20
-REFERRAL_RATE_BPS = 1000
+
+# Account transaction history (Phase 9). Referral rates are not constants: they
+# are operator settings loaded through ``application.economy``.
+HISTORY_PAGE_SIZE = 5
 
 # Cheques (Phase 8). The canonical product rule is a minimum of 10 Points and
 # exact division by the activation count. The upper bounds are safety limits,

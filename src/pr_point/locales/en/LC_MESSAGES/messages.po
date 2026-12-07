@@ -44,6 +44,12 @@ msgstr "Cancel"
 msgid "common.not_available"
 msgstr "Not available"
 
+msgid "common.previous"
+msgstr "◀️ Previous"
+
+msgid "common.next"
+msgstr "Next ▶️"
+
 msgid "menu.title"
 msgstr "Hi, {name}! Choose a section."
 
@@ -101,11 +107,17 @@ msgstr "Telegram: {telegram}"
 msgid "account.language"
 msgstr "Language: {language}"
 
+msgid "account.country"
+msgstr "Country: {country}"
+
 msgid "account.premium"
 msgstr "Telegram Premium: {premium}"
 
 msgid "account.points"
 msgstr "Available Points: {points}"
+
+msgid "account.points_reserved"
+msgstr "Reserved Points: {points}"
 
 msgid "account.level"
 msgstr "Level: {level} ({completed} tasks completed)"
@@ -113,8 +125,113 @@ msgstr "Level: {level} ({completed} tasks completed)"
 msgid "account.next_level"
 msgstr "Next level: {level} at {threshold} completed tasks"
 
+msgid "account.campaigns"
+msgstr "Campaigns created: {count}"
+
+msgid "account.referral_invited"
+msgstr "Invited users: {count}"
+
+msgid "account.referral_link"
+msgstr "Referral link: {link}"
+
+msgid "account.referral_code"
+msgstr "Referral code: {code}"
+
 msgid "account.button.language"
 msgstr "🌐 Language"
+
+msgid "account.button.history"
+msgstr "📜 Transaction History"
+
+msgid "account.button.referral"
+msgstr "👥 Referrals"
+
+msgid "referral.title"
+msgstr "👥 Referrals and Levels"
+
+msgid "referral.link"
+msgstr "Your link: {link}"
+
+msgid "referral.code"
+msgstr "Your code: {code}"
+
+msgid "referral.invited"
+msgstr "Invited users: {count}"
+
+msgid "referral.paid"
+msgstr "Points paid: {points}"
+
+msgid "referral.accrued"
+msgstr "Pending accrual: {points}"
+
+msgid "referral.hint"
+msgstr "Rewards are earned only when invited users complete settled tasks. Pending accruals are not part of your available balance."
+
+msgid "history.title"
+msgstr "📜 Transaction History"
+
+msgid "history.empty"
+msgstr "No transactions yet."
+
+msgid "history.item"
+msgstr "{date} · {label}: {amount}"
+
+msgid "history.page"
+msgstr "Page {page} of {pages}"
+
+msgid "history.operation.campaign_fund"
+msgstr "Campaign funding"
+
+msgid "history.operation.attempt_reserve"
+msgstr "Task reservation"
+
+msgid "history.operation.attempt_settle"
+msgstr "Task reward"
+
+msgid "history.operation.attempt_release"
+msgstr "Reservation release"
+
+msgid "history.operation.campaign_refund"
+msgstr "Campaign refund"
+
+msgid "history.operation.cheque_create"
+msgstr "Cheque created"
+
+msgid "history.operation.cheque_claim"
+msgstr "Cheque claimed"
+
+msgid "history.operation.cheque_refund"
+msgstr "Cheque refund"
+
+msgid "history.operation.stars_topup"
+msgstr "Balance top-up"
+
+msgid "history.operation.stars_refund"
+msgstr "Top-up refund"
+
+msgid "history.operation.refund_reserve"
+msgstr "Refund reserved"
+
+msgid "history.operation.refund_release"
+msgstr "Refund released"
+
+msgid "history.operation.referral_reward"
+msgstr "Referral reward"
+
+msgid "history.operation.referral_accrual"
+msgstr "Referral accrual"
+
+msgid "history.operation.referral_settlement"
+msgstr "Referral payout"
+
+msgid "history.operation.marketing_allocation"
+msgstr "Marketing allocation"
+
+msgid "history.operation.admin_adjustment"
+msgstr "Administrator adjustment"
+
+msgid "history.operation.reversal"
+msgstr "Transaction reversal"
 
 msgid "language.title"
 msgstr "🌐 Interface Language"

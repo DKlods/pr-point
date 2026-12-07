@@ -3,7 +3,7 @@
 **Status:** Approved design — ledger implemented through Phase 2; Earn settlement implemented through Phase 6  
 **Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (5 December 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, campaign reservation/settlement/release for all seven Earn task types, and cheque funding/claim/cancel/expiry are implemented and tested against PostgreSQL 18.7. Stars and the multi-day retention hold are not implemented yet; their schema exists.
+**Implementation state (7 December 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, campaign reservation/settlement/release for all seven Earn task types, cheque funding/claim/cancel/expiry, the account read model, posted-transaction history, configurable referral rates, and data-driven level assignment are implemented and tested against PostgreSQL 18.7. Stars and the multi-day retention hold are not implemented yet; their schema exists.
 
 ---
 
@@ -123,6 +123,12 @@ Let:
 - `R` = settled performer reward (after fee and after any waiver);
 - `ref_bps` = referral rate for this referrer/referee (standard or Premium);
 - `carry` = previous numerator in ten-thousandths of a Point, `0..9999`.
+
+`ref_bps` is read at settlement from `economy.referral_standard_bps` or
+`economy.referral_premium_bps`, selected by the referred user's `is_premium`
+snapshot. Missing or invalid settings fall back to 1000 bps per key. The chosen
+rate is stored on the reward row, so later setting changes never recalculate
+historical rewards.
 
 ```text
 raw       = R * ref_bps + carry

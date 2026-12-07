@@ -30,6 +30,7 @@ from pr_point.application.earn import (
     safe_post_url,
     safe_web_app_url,
 )
+from pr_point.application.economy import load_referral_rates
 from pr_point.application.outbox import enqueue_notification
 from pr_point.application.target_preflight import (
     PREFLIGHT_CLOCK_SKEW_SECONDS,
@@ -65,7 +66,6 @@ from pr_point.domain.policies import (
     MIN_GROSS_COST_POINTS,
     PERFORMER_SHARE_BPS,
     PLATFORM_FEE_BPS,
-    REFERRAL_RATE_BPS,
 )
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.campaign import (
@@ -601,6 +601,7 @@ class CampaignService:
         if owner is None or owner.status is not UserStatus.ACTIVE:
             raise CampaignError("owner_not_active")
         preview = self.preview(draft)
+        referral_rates = await load_referral_rates(self.session)
         campaign = Campaign(
             owner_id=owner_id,
             title=preview.title,
@@ -618,7 +619,8 @@ class CampaignService:
             fee_policy_snapshot={
                 "fee_rate_bps": PLATFORM_FEE_BPS,
                 "performer_share_bps": PERFORMER_SHARE_BPS,
-                "referral_rate_bps": REFERRAL_RATE_BPS,
+                "referral_standard_bps": referral_rates.standard_bps,
+                "referral_premium_bps": referral_rates.premium_bps,
                 "referral_funding": "marketing_budget_then_accrual",
                 "source": "phase7_defaults",
             },

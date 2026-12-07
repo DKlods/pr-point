@@ -8,13 +8,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
+from pr_point.application.levels import level_at_or_below, next_level_above
+from pr_point.application.referrals import referral_overview_for_user
 from pr_point.core.locales import normalize_locale
 from pr_point.domain.enums import LocaleSource, WalletAccountType, WalletOwnerType
+from pr_point.infrastructure.db.models.campaign import Campaign, Task
+from pr_point.infrastructure.db.models.cheque import Cheque
 from pr_point.infrastructure.db.models.identity import Level, User
+from pr_point.infrastructure.db.models.task_execution import TaskAttempt
 from pr_point.infrastructure.db.models.wallet import WalletAccount
 
 START_PAYLOAD_MAX_LENGTH = 64
@@ -85,13 +91,20 @@ class ProfileView:
     first_name: str | None
     last_name: str | None
     locale: str
+    country_code: str | None
     is_premium: bool
     balance: int
+    reserved_points: int
     completed_tasks_count: int
+    campaigns_created: int
     level_code: str | None
     level_threshold: int | None
     next_level_code: str | None
     next_level_threshold: int | None
+    referral_code: str
+    referral_count: int
+    referral_paid_points: int
+    referral_accrued_points: int
 
 
 def _generate_referral_code() -> str:
@@ -209,28 +222,74 @@ class UserService:
                 )
             )
         ).scalar_one_or_none()
-        level = (
-            await self.session.execute(
-                select(Level)
+
+        owned_campaigns = select(Campaign.id).where(Campaign.owner_id == user.id)
+        owned_attempts = (
+            select(TaskAttempt.id)
+            .join(Task, Task.id == TaskAttempt.task_id)
+            .where(Task.campaign_id.in_(owned_campaigns))
+        )
+        owned_cheques = select(Cheque.id).where(Cheque.creator_id == user.id)
+
+        def escrow_total(
+            owner_type: WalletOwnerType,
+            account_type: WalletAccountType,
+            owner_ids,
+        ) -> ColumnElement[int]:
+            return func.coalesce(
+                select(func.sum(WalletAccount.balance))
                 .where(
-                    Level.is_active.is_(True),
-                    Level.threshold_completed_tasks <= user.completed_tasks_count,
+                    WalletAccount.owner_type == owner_type,
+                    WalletAccount.account_type == account_type,
+                    WalletAccount.owner_id.in_(owner_ids),
+                    WalletAccount.currency == "PTS",
                 )
-                .order_by(Level.threshold_completed_tasks.desc())
-                .limit(1)
+                .scalar_subquery(),
+                0,
             )
-        ).scalar_one_or_none()
-        next_level = (
-            await self.session.execute(
-                select(Level)
-                .where(
-                    Level.is_active.is_(True),
-                    Level.threshold_completed_tasks > user.completed_tasks_count,
+
+        # Reserved Points are escrow balances the user still owns. Referral
+        # payables and accrued rewards are system obligations, not the user's
+        # spendable or reserved balance, so they are deliberately excluded.
+        reserved_points = int(
+            (
+                await self.session.execute(
+                    select(
+                        escrow_total(
+                            WalletOwnerType.CAMPAIGN,
+                            WalletAccountType.CAMPAIGN_ESCROW,
+                            owned_campaigns,
+                        )
+                        + escrow_total(
+                            WalletOwnerType.ATTEMPT,
+                            WalletAccountType.ATTEMPT_ESCROW,
+                            owned_attempts,
+                        )
+                        + escrow_total(
+                            WalletOwnerType.CHEQUE,
+                            WalletAccountType.CHEQUE_ESCROW,
+                            owned_cheques,
+                        )
+                    )
                 )
-                .order_by(Level.threshold_completed_tasks.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
+            ).scalar_one()
+        )
+
+        campaigns_created = int(
+            (
+                await self.session.execute(
+                    select(func.count()).select_from(Campaign).where(Campaign.owner_id == user.id)
+                )
+            ).scalar_one()
+        )
+
+        level = None
+        if user.current_level_id is not None:
+            level = await self.session.get(Level, user.current_level_id)
+        if level is None:
+            level = await level_at_or_below(self.session, user.completed_tasks_count)
+        next_level = await next_level_above(self.session, user.completed_tasks_count)
+        referrals = await referral_overview_for_user(self.session, user)
 
         return ProfileView(
             user_id=user.id,
@@ -239,11 +298,18 @@ class UserService:
             first_name=user.first_name,
             last_name=user.last_name,
             locale=user.locale,
+            country_code=user.country_code,
             is_premium=user.is_premium,
             balance=balance or 0,
+            reserved_points=reserved_points,
             completed_tasks_count=user.completed_tasks_count,
+            campaigns_created=campaigns_created,
             level_code=level.code if level else None,
             level_threshold=level.threshold_completed_tasks if level else None,
             next_level_code=next_level.code if next_level else None,
             next_level_threshold=next_level.threshold_completed_tasks if next_level else None,
+            referral_code=referrals.referral_code,
+            referral_count=referrals.invited_count,
+            referral_paid_points=referrals.paid_points,
+            referral_accrued_points=referrals.accrued_points,
         )

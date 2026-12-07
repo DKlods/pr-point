@@ -19,6 +19,8 @@ from pr_point.application.earn import (
     EarnPage,
     EarnTaskCard,
 )
+from pr_point.application.history import HistoryPage
+from pr_point.application.referrals import build_referral_link
 from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
     LocaleCallback,
@@ -28,6 +30,7 @@ from pr_point.bot.callbacks import (
     cheque_wizard_callback,
     country_callback,
     earn_page_callback,
+    history_callback,
     issued_now,
     nav_callback,
     report_reason_callback,
@@ -73,19 +76,26 @@ def render_main_menu(locale: str, name: str | None = None) -> str:
     )
 
 
-def render_account(profile: ProfileView, locale: str) -> str:
+def render_account(profile: ProfileView, locale: str, *, bot_username: str | None = None) -> str:
     language = translate(f"common.language.{profile.locale}", locale=locale)
     premium = translate(
         "common.yes" if profile.is_premium else "common.no",
         locale=locale,
+    )
+    country = (
+        country_name(profile.country_code, locale)
+        if profile.country_code
+        else translate("common.not_available", locale=locale)
     )
     lines = [
         translate("account.title", locale=locale),
         translate("account.id", locale=locale, user_id=profile.user_id),
         translate("account.telegram", locale=locale, telegram=telegram_display(profile)),
         translate("account.language", locale=locale, language=language),
+        translate("account.country", locale=locale, country=country),
         translate("account.premium", locale=locale, premium=premium),
         translate("account.points", locale=locale, points=profile.balance),
+        translate("account.points_reserved", locale=locale, points=profile.reserved_points),
         translate(
             "account.level",
             locale=locale,
@@ -102,6 +112,18 @@ def render_account(profile: ProfileView, locale: str) -> str:
                 threshold=profile.next_level_threshold,
             )
         )
+    lines.append(translate("account.campaigns", locale=locale, count=profile.campaigns_created))
+    lines.append(translate("account.referral_invited", locale=locale, count=profile.referral_count))
+    if bot_username:
+        lines.append(
+            translate(
+                "account.referral_link",
+                locale=locale,
+                link=build_referral_link(bot_username, profile.referral_code),
+            )
+        )
+    else:
+        lines.append(translate("account.referral_code", locale=locale, code=profile.referral_code))
     return "\n".join(lines)
 
 
@@ -117,6 +139,18 @@ def account_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=translate("account.button.history", locale=locale),
+                    callback_data=nav_callback("history", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("account.button.referral", locale=locale),
+                    callback_data=nav_callback("referral", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=translate("common.back", locale=locale),
                     callback_data=nav_callback("menu", telegram_id).pack(),
                 ),
@@ -127,6 +161,102 @@ def account_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def render_referral(profile: ProfileView, locale: str, *, bot_username: str | None = None) -> str:
+    lines = [translate("referral.title", locale=locale)]
+    if bot_username:
+        lines.append(
+            translate(
+                "referral.link",
+                locale=locale,
+                link=build_referral_link(bot_username, profile.referral_code),
+            )
+        )
+    else:
+        lines.append(translate("referral.code", locale=locale, code=profile.referral_code))
+    lines.extend(
+        [
+            translate("referral.invited", locale=locale, count=profile.referral_count),
+            translate("referral.paid", locale=locale, points=profile.referral_paid_points),
+            translate(
+                "referral.accrued",
+                locale=locale,
+                points=profile.referral_accrued_points,
+            ),
+            translate("referral.hint", locale=locale),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def referral_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=nav_callback("account", telegram_id).pack(),
+                )
+            ]
+        ]
+    )
+
+
+def _operation_label(operation_type: str, locale: str) -> str:
+    key = f"history.operation.{operation_type}"
+    text = translate(key, locale=locale)
+    return operation_type if text == key else text
+
+
+def render_history(page: HistoryPage, locale: str) -> str:
+    lines = [translate("history.title", locale=locale)]
+    if not page.items:
+        lines.append(translate("history.empty", locale=locale))
+    else:
+        for item in page.items:
+            amount = f"+{item.amount}" if item.amount > 0 else str(item.amount)
+            lines.append(
+                translate(
+                    "history.item",
+                    locale=locale,
+                    date=_format_time(item.posted_at),
+                    label=_operation_label(item.operation_type, locale),
+                    amount=amount,
+                )
+            )
+    lines.append(translate("history.page", locale=locale, page=page.page, pages=page.pages))
+    return "\n".join(lines)
+
+
+def history_keyboard(page: HistoryPage, telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    navigation: list[InlineKeyboardButton] = []
+    if page.has_previous:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("common.previous", locale=locale),
+                callback_data=history_callback(page.page - 1, telegram_id).pack(),
+            )
+        )
+    if page.has_next:
+        navigation.append(
+            InlineKeyboardButton(
+                text=translate("common.next", locale=locale),
+                callback_data=history_callback(page.page + 1, telegram_id).pack(),
+            )
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=nav_callback("account", telegram_id).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def render_language(locale: str) -> str:

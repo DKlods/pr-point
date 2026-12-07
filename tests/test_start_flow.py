@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 
 import pytest
 from aiogram.filters import CommandObject
 from aiogram.types import User as TelegramUser
 
+from pr_point.application.history import HistoryEntry, HistoryPage
 from pr_point.application.users import ProfileView, parse_start_payload
 from pr_point.bot.app import build_dispatcher
 from pr_point.bot.callbacks import (
     LocaleCallback,
     NavCallback,
+    history_callback,
+    is_valid_history,
     is_valid_locale,
     is_valid_nav,
     issued_now,
@@ -29,9 +33,12 @@ from pr_point.bot.menu import (
 )
 from pr_point.bot.screens import (
     account_keyboard,
+    history_keyboard,
     language_keyboard,
     render_account,
+    render_history,
     render_language,
+    render_referral,
 )
 from pr_point.core.config import Settings
 from pr_point.core.i18n import translate
@@ -87,13 +94,20 @@ def profile(**overrides) -> ProfileView:
         "first_name": "Bob",
         "last_name": None,
         "locale": "en",
+        "country_code": "RU",
         "is_premium": False,
         "balance": 120,
+        "reserved_points": 30,
         "completed_tasks_count": 10,
+        "campaigns_created": 2,
         "level_code": "bronze",
         "level_threshold": 10,
         "next_level_code": "silver",
         "next_level_threshold": 50,
+        "referral_code": "abc123",
+        "referral_count": 3,
+        "referral_paid_points": 40,
+        "referral_accrued_points": 5,
     }
     values.update(overrides)
     return ProfileView(**values)
@@ -194,22 +208,99 @@ def test_account_render_uses_profile_and_locale() -> None:
 
     assert "Internal ID: 12" in english
     assert "Telegram: @bob" in english
+    assert "Country: Russia" in english
     assert "Available Points: 120" in english
+    assert "Reserved Points: 30" in english
     assert "Level: Bronze (10 tasks completed)" in english
     assert "Next level: Silver at 50 completed tasks" in english
+    assert "Campaigns created: 2" in english
+    assert "Invited users: 3" in english
+    assert "Referral code: abc123" in english
     assert "Внутренний ID: 12" in russian
     assert "Уровень: Бронзовый (заданий: 10)" in russian
+
+    with_link = render_account(profile(), "en", bot_username="pr_point_bot")
+    assert "Referral link: https://t.me/pr_point_bot?start=ref_abc123" in with_link
 
 
 def test_account_and_language_keyboards_have_back_and_cancel() -> None:
     account = account_keyboard(7002, "en")
     labels = [button.text for row in account.inline_keyboard for button in row]
-    assert labels == ["🌐 Language", "Back", "Cancel"]
+    assert labels == [
+        "🌐 Language",
+        "📜 Transaction History",
+        "👥 Referrals",
+        "Back",
+        "Cancel",
+    ]
 
     language = language_keyboard("en", 7002)
     labels = [button.text for row in language.inline_keyboard for button in row]
     assert labels == ["Russian", "✅ English", "Back", "Cancel"]
     assert "🌐 Interface Language" in render_language("en")
+
+
+def test_referral_screen_shows_link_and_totals() -> None:
+    text = render_referral(profile(), "en", bot_username="pr_point_bot")
+    assert "Your link: https://t.me/pr_point_bot?start=ref_abc123" in text
+    assert "Invited users: 3" in text
+    assert "Points paid: 40" in text
+    assert "Pending accrual: 5" in text
+    assert "Your code: abc123" in render_referral(profile(), "en")
+
+
+def test_history_screen_localizes_and_paginates() -> None:
+    page = HistoryPage(
+        items=[
+            HistoryEntry(
+                transaction_id=2,
+                operation_type="attempt_settle",
+                amount=90,
+                status="posted",
+                reference_type="task_attempt",
+                reference_id=5,
+                posted_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+            ),
+            HistoryEntry(
+                transaction_id=1,
+                operation_type="cheque_create",
+                amount=-10,
+                status="posted",
+                reference_type="cheque",
+                reference_id=4,
+                posted_at=datetime(2026, 11, 30, 9, 30, tzinfo=UTC),
+            ),
+        ],
+        page=1,
+        pages=2,
+        total=7,
+        page_size=5,
+    )
+    text = render_history(page, "en")
+    assert "Task reward: +90" in text
+    assert "Cheque created: -10" in text
+    assert "Page 1 of 2" in text
+
+    first = history_keyboard(page, 7002, "en")
+    labels = [button.text for row in first.inline_keyboard for button in row]
+    assert labels == ["Next ▶️", "Back"]
+
+    last = HistoryPage(
+        items=[],
+        page=2,
+        pages=2,
+        total=7,
+        page_size=5,
+    )
+    last_keyboard = history_keyboard(last, 7002, "en")
+    last_labels = [button.text for row in last_keyboard.inline_keyboard for button in row]
+    assert last_labels == ["◀️ Previous", "Back"]
+
+
+def test_history_callback_validation() -> None:
+    callback = history_callback(2, 7001)
+    assert is_valid_history(callback, 7001)
+    assert not is_valid_history(callback, 7002)
 
 
 def test_translate_formats_placeholders() -> None:

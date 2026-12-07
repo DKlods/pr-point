@@ -27,6 +27,8 @@ _FUTURE_SKEW_SECONDS = MAX_CALLBACK_FUTURE_SKEW_SECONDS
 SCREENS: frozenset[str] = frozenset(
     {
         "account",
+        "history",
+        "referral",
         "language",
         "menu",
         "earn",
@@ -100,6 +102,12 @@ class NavCallback(CallbackData, prefix="nav"):
 
 class LocaleCallback(CallbackData, prefix="loc"):
     locale: str
+    owner: int
+    issued: int
+
+
+class HistoryCallback(CallbackData, prefix="hist"):
+    page: int
     owner: int
     issued: int
 
@@ -212,6 +220,14 @@ def locale_callback(locale: str, telegram_id: int, *, issued: int | None = None)
         raise ValueError(f"unsupported locale: {locale}")
     return LocaleCallback(
         locale=locale,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def history_callback(page: int, telegram_id: int, *, issued: int | None = None) -> HistoryCallback:
+    return HistoryCallback(
+        page=max(1, page),
         owner=telegram_id,
         issued=issued_now() if issued is None else issued,
     )
@@ -466,6 +482,14 @@ def is_valid_locale(
     callback: LocaleCallback, actor_telegram_id: int, now: int | None = None
 ) -> bool:
     return callback.locale in SUPPORTED_LOCALES and _owned_and_fresh(
+        callback.owner, callback.issued, actor_telegram_id, now
+    )
+
+
+def is_valid_history(
+    callback: HistoryCallback, actor_telegram_id: int, now: int | None = None
+) -> bool:
+    return callback.page >= 1 and _owned_and_fresh(
         callback.owner, callback.issued, actor_telegram_id, now
     )
 

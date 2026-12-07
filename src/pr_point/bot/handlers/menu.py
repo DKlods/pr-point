@@ -6,10 +6,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from pr_point.application.history import TransactionHistoryService
 from pr_point.application.users import UserService
 from pr_point.bot.callbacks import (
+    HistoryCallback,
     LocaleCallback,
     NavCallback,
+    is_valid_history,
     is_valid_locale,
     is_valid_nav,
 )
@@ -26,10 +29,14 @@ from pr_point.bot.menu import (
 )
 from pr_point.bot.screens import (
     account_keyboard,
+    history_keyboard,
     language_keyboard,
+    referral_keyboard,
     render_account,
+    render_history,
     render_language,
     render_main_menu,
+    render_referral,
 )
 from pr_point.core.i18n import translate
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
@@ -40,10 +47,11 @@ async def _send_account(
     user,
     session_factory: async_sessionmaker[AsyncSession],
     locale: str,
+    bot_username: str | None = None,
 ) -> None:
     profile = await load_profile(session_factory, user.id)
     await message.answer(
-        render_account(profile, locale),
+        render_account(profile, locale, bot_username=bot_username),
         reply_markup=account_keyboard(message.from_user.id, locale),
     )
 
@@ -54,6 +62,7 @@ async def handle_menu_text(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
     state: FSMContext | None = None,
+    bot_username: str | None = None,
 ) -> None:
     action = action_for_label(message.text)
     if action is None:
@@ -78,7 +87,7 @@ async def handle_menu_text(
         await state.clear()
 
     if action == ACCOUNT_ACTION:
-        await _send_account(message, user, session_factory, locale)
+        await _send_account(message, user, session_factory, locale, bot_username)
     elif action == EARN_ACTION:
         from pr_point.bot.handlers.earn import send_earn_home
 
@@ -100,6 +109,7 @@ async def handle_nav(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
     state: FSMContext | None = None,
+    bot_username: str | None = None,
 ) -> None:
     if (
         user is None
@@ -116,8 +126,21 @@ async def handle_nav(
     if callback_data.screen == "account":
         profile = await load_profile(session_factory, user.id)
         await callback.message.edit_text(
-            render_account(profile, locale),
+            render_account(profile, locale, bot_username=bot_username),
             reply_markup=account_keyboard(callback.from_user.id, locale),
+        )
+    elif callback_data.screen == "history":
+        async with session_factory() as session:
+            page = await TransactionHistoryService(session).list_user_transactions(user.id)
+        await callback.message.edit_text(
+            render_history(page, locale),
+            reply_markup=history_keyboard(page, callback.from_user.id, locale),
+        )
+    elif callback_data.screen == "referral":
+        profile = await load_profile(session_factory, user.id)
+        await callback.message.edit_text(
+            render_referral(profile, locale, bot_username=bot_username),
+            reply_markup=referral_keyboard(callback.from_user.id, locale),
         )
     elif callback_data.screen == "language":
         await callback.message.edit_text(
@@ -145,6 +168,33 @@ async def handle_nav(
             render_main_menu(locale),
             reply_markup=build_main_menu(locale),
         )
+    await callback.answer()
+
+
+async def handle_history(
+    callback: CallbackQuery,
+    callback_data: HistoryCallback,
+    user=None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    locale: str = "ru",
+) -> None:
+    if (
+        user is None
+        or session_factory is None
+        or callback.message is None
+        or not is_valid_history(callback_data, callback.from_user.id)
+    ):
+        await reject_callback(callback, locale)
+        return
+
+    async with session_factory() as session:
+        page = await TransactionHistoryService(session).list_user_transactions(
+            user.id, page=callback_data.page
+        )
+    await callback.message.edit_text(
+        render_history(page, locale),
+        reply_markup=history_keyboard(page, callback.from_user.id, locale),
+    )
     await callback.answer()
 
 

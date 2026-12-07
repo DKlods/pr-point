@@ -44,6 +44,12 @@ msgstr "Отмена"
 msgid "common.not_available"
 msgstr "—"
 
+msgid "common.previous"
+msgstr "◀️ Назад"
+
+msgid "common.next"
+msgstr "Вперёд ▶️"
+
 msgid "menu.title"
 msgstr "Привет, {name}! Выберите раздел."
 
@@ -101,11 +107,17 @@ msgstr "Telegram: {telegram}"
 msgid "account.language"
 msgstr "Язык: {language}"
 
+msgid "account.country"
+msgstr "Страна: {country}"
+
 msgid "account.premium"
 msgstr "Telegram Premium: {premium}"
 
 msgid "account.points"
 msgstr "Доступные баллы: {points}"
+
+msgid "account.points_reserved"
+msgstr "Зарезервированные баллы: {points}"
 
 msgid "account.level"
 msgstr "Уровень: {level} (заданий: {completed})"
@@ -113,8 +125,113 @@ msgstr "Уровень: {level} (заданий: {completed})"
 msgid "account.next_level"
 msgstr "Следующий уровень: {level} — при {threshold} заданиях"
 
+msgid "account.campaigns"
+msgstr "Создано кампаний: {count}"
+
+msgid "account.referral_invited"
+msgstr "Приглашено пользователей: {count}"
+
+msgid "account.referral_link"
+msgstr "Реферальная ссылка: {link}"
+
+msgid "account.referral_code"
+msgstr "Реферальный код: {code}"
+
 msgid "account.button.language"
 msgstr "🌐 Язык"
+
+msgid "account.button.history"
+msgstr "📜 История операций"
+
+msgid "account.button.referral"
+msgstr "👥 Рефералы"
+
+msgid "referral.title"
+msgstr "👥 Рефералы и уровни"
+
+msgid "referral.link"
+msgstr "Ваша ссылка: {link}"
+
+msgid "referral.code"
+msgstr "Ваш код: {code}"
+
+msgid "referral.invited"
+msgstr "Приглашено пользователей: {count}"
+
+msgid "referral.paid"
+msgstr "Начислено баллов: {points}"
+
+msgid "referral.accrued"
+msgstr "Начислено в ожидании: {points}"
+
+msgid "referral.hint"
+msgstr "Награда начисляется только за итоговые выполненные задания приглашённых. Ожидающие начисления не являются доступным балансом."
+
+msgid "history.title"
+msgstr "📜 История операций"
+
+msgid "history.empty"
+msgstr "Операций пока нет."
+
+msgid "history.item"
+msgstr "{date} · {label}: {amount}"
+
+msgid "history.page"
+msgstr "Страница {page} из {pages}"
+
+msgid "history.operation.campaign_fund"
+msgstr "Пополнение кампании"
+
+msgid "history.operation.attempt_reserve"
+msgstr "Резервирование задания"
+
+msgid "history.operation.attempt_settle"
+msgstr "Оплата за задание"
+
+msgid "history.operation.attempt_release"
+msgstr "Освобождение резерва"
+
+msgid "history.operation.campaign_refund"
+msgstr "Возврат по кампании"
+
+msgid "history.operation.cheque_create"
+msgstr "Создание чека"
+
+msgid "history.operation.cheque_claim"
+msgstr "Получение чека"
+
+msgid "history.operation.cheque_refund"
+msgstr "Возврат чека"
+
+msgid "history.operation.stars_topup"
+msgstr "Пополнение баланса"
+
+msgid "history.operation.stars_refund"
+msgstr "Возврат пополнения"
+
+msgid "history.operation.refund_reserve"
+msgstr "Резервирование возврата"
+
+msgid "history.operation.refund_release"
+msgstr "Освобождение возврата"
+
+msgid "history.operation.referral_reward"
+msgstr "Реферальная награда"
+
+msgid "history.operation.referral_accrual"
+msgstr "Начисление реферальной награды"
+
+msgid "history.operation.referral_settlement"
+msgstr "Выплата реферальной награды"
+
+msgid "history.operation.marketing_allocation"
+msgstr "Маркетинговое начисление"
+
+msgid "history.operation.admin_adjustment"
+msgstr "Корректировка администратором"
+
+msgid "history.operation.reversal"
+msgstr "Сторно операции"
 
 msgid "language.title"
 msgstr "🌐 Язык интерфейса"

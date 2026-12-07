@@ -10,6 +10,7 @@ from pr_point.bot.callbacks import (
     ChequeWizardCallback,
     CountrySelectCallback,
     EarnPageCallback,
+    HistoryCallback,
     LocaleCallback,
     NavCallback,
     ReportReasonCallback,
@@ -53,6 +54,7 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     menu_router = Router(name="menu")
     menu_router.message.register(menu.handle_menu_text)
     menu_router.callback_query.register(menu.handle_nav, NavCallback.filter())
+    menu_router.callback_query.register(menu.handle_history, HistoryCallback.filter())
     menu_router.callback_query.register(menu.handle_locale, LocaleCallback.filter())
 
     advertise_router = Router(name="advertise")

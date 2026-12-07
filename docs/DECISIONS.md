@@ -624,6 +624,38 @@
 
 **Consequences:** A new additive migration adds `code_key_version`; a follow-up migration widens it to PostgreSQL `INTEGER` so the documented 0–65535 range fits. Operators must retain every old version while any active or partially-claimed cheque depends on it, and should wait out the 15-minute callback window before retirement. Historical ciphertext is not re-encrypted online; a compromised old key requires reissuing affected cheques after the retention window. Terminal `fully_claimed`, `cancelled`, and `expired` details stay inspectable after retirement without their code or a deep link. Unhinted legacy links cannot report a missing key explicitly because the version is unknowable without the key; they fail closed as not found. The `CHEQUE_KEYS` map is secret material and must never be logged or committed.
 
+### ADR-097 — Reserved Points are the user's own escrow balances
+
+**Decision:** Account `Reserved Points` is the sum of `campaign_escrow` balances for campaigns the user owns, `attempt_escrow` balances for attempts under those campaigns, and `cheque_escrow` balances for cheques the user created. `user_available` is reported separately as Available Points. `referral_payable` and accrued referral rewards are excluded because they are system-owned obligations, not user-owned escrow.
+
+**Why:** The reserved figure must be precise and must not double-count. Each escrow account has exactly one owner type and one owner id, so the three sums are disjoint. Accrued referral rewards are not spendable and are not owned by the referrer until settlement.
+
+**Consequences:** Reserved Points fall when a campaign settles or a cheque is claimed, and rise when a campaign is funded or a cheque is created. No new table or denormalized counter is required; the read model derives the figure from ledger balances.
+
+### ADR-098 — Referral rates are operator settings selected at settlement
+
+**Decision:** Remove the single `REFERRAL_RATE_BPS` constant. Load `economy.referral_standard_bps` and `economy.referral_premium_bps` from the `settings` table, defaulting each missing or invalid value to 1000 bps. At settlement, choose the rate from the referred user's `is_premium` snapshot, pass it to `ReferralService.create_reward`, and store it on the reward row. Carries remain keyed by `(referrer_id, rate_bps)`. Campaign fee snapshots record both configured rates.
+
+**Why:** The rates are product policy, not code. Per-key fallback keeps a bad operator value from breaking settlement. Selecting at settlement preserves the referral rule that only final settled completions create rewards and makes the paid rate auditable.
+
+**Consequences:** Changing a rate affects future settlements only; historical rewards are not recalculated. Standard and Premium rewards can use different rates and therefore different carry buckets without a schema change. No admin UI is added in Phase 9; operators update the settings rows directly.
+
+### ADR-099 — Transaction history is a posted-transaction projection
+
+**Decision:** Build account history from `ledger_transactions` joined to `ledger_entries` on wallet accounts owned by the user. Include only `posted` transactions, group by transaction, sum the user's own entries for a per-user signed amount, and order by `posted_at DESC, id DESC`. Expose a fixed page size and page-number navigation. Never select or render `metadata`, raw reference payloads, or secrets.
+
+**Why:** A settlement can touch an escrow, the performer, and platform revenue in one transaction. Joining without grouping would duplicate rows; grouping by transaction gives one line per movement. Posted-only filtering hides drafts and internal construction. A stable total order makes page navigation deterministic.
+
+**Consequences:** Accrued referral rewards that touch only system accounts do not appear in the referrer's history until they are settled into the referrer's wallet. The UI labels operation types through localization keys and falls back to the raw code for unknown future types.
+
+### ADR-100 — Levels are data-driven and assigned atomically during settlement
+
+**Decision:** Keep level names, thresholds, and benefits in the existing `levels` table. During settlement, lock the performer's `users` row, increment `completed_tasks_count`, and set `current_level_id` to the highest active level whose threshold is reached. The account read model prefers `current_level_id` and falls back to threshold lookup for legacy rows. Next level is the next higher active threshold. Benefits remain display-only.
+
+**Why:** Thresholds are owner-configurable and must not be hardcoded. Locking the user row prevents two concurrent settlements from losing an increment or assigning an inconsistent level. A fallback keeps pre-Phase-9 users visible before their next settlement.
+
+**Consequences:** Changing thresholds affects future settlements; past completions are not recalculated. Deactivating a level does not erase a user's existing `current_level_id`. No financial or eligibility effect is attached to levels in Phase 9.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

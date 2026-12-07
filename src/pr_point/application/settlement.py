@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pr_point.application.campaign_finance import maybe_finalize_cancellation
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
+from pr_point.application.economy import load_referral_rates
+from pr_point.application.levels import refresh_user_level
 from pr_point.application.outbox import enqueue_notification
 from pr_point.domain.enums import (
     AttemptStatus,
@@ -31,8 +33,6 @@ from pr_point.infrastructure.db.models.task_execution import TaskAttempt, TaskCo
 from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.referral import ReferralService
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
-
-REFERRAL_RATE_BPS = 1000
 
 UNAVAILABLE_CAMPAIGN_STATUSES = frozenset(
     {
@@ -161,7 +161,13 @@ class SettlementService:
             )
             return self._released_outcome(attempt)
 
-        user = await self.session.get(User, attempt.user_id)
+        # Lock the performer row so concurrent settlements cannot lose the
+        # completed-task increment or interleave the derived level update.
+        user = (
+            await self.session.execute(
+                select(User).where(User.id == attempt.user_id).with_for_update()
+            )
+        ).scalar_one_or_none()
         if user is None:
             raise SettlementError("attempt_owner_missing")
 
@@ -241,6 +247,7 @@ class SettlementService:
             task.status = TaskStatus.COMPLETED
             task.closed_at = current
         user.completed_tasks_count += 1
+        await refresh_user_level(self.session, user)
 
         if campaign.status is CampaignStatus.ACTIVE:
             capacity_reached = task.completed_count >= task.max_completions
@@ -266,12 +273,15 @@ class SettlementService:
         await maybe_finalize_cancellation(self.session, campaign, now=current)
 
         if user.referred_by_user_id is not None:
+            # The rate is selected from the referred user's Premium snapshot at
+            # settlement time, then stored on the reward for auditability.
+            rates = await load_referral_rates(self.session)
             await ReferralService(self.session).create_reward(
                 completion_id=completion.id,
                 referrer_id=user.referred_by_user_id,
                 referred_user_id=user.id,
                 base_reward=performer_reward,
-                rate_bps=REFERRAL_RATE_BPS,
+                rate_bps=rates.for_premium(user.is_premium),
             )
 
         await enqueue_notification(
