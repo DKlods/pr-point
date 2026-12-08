@@ -29,6 +29,7 @@ SCREENS: frozenset[str] = frozenset(
         "account",
         "history",
         "referral",
+        "levels",
         "language",
         "menu",
         "earn",

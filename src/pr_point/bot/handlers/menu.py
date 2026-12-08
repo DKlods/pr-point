@@ -7,6 +7,7 @@ from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pr_point.application.history import TransactionHistoryService
+from pr_point.application.levels import get_levels_view
 from pr_point.application.users import UserService
 from pr_point.bot.callbacks import (
     HistoryCallback,
@@ -31,14 +32,17 @@ from pr_point.bot.screens import (
     account_keyboard,
     history_keyboard,
     language_keyboard,
+    levels_keyboard,
     referral_keyboard,
     render_account,
     render_history,
     render_language,
+    render_levels,
     render_main_menu,
     render_referral,
 )
 from pr_point.core.i18n import translate
+from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 
 
@@ -141,6 +145,17 @@ async def handle_nav(
         await callback.message.edit_text(
             render_referral(profile, locale, bot_username=bot_username),
             reply_markup=referral_keyboard(callback.from_user.id, locale),
+        )
+    elif callback_data.screen == "levels":
+        async with session_factory() as session:
+            stored = await session.get(User, user.id)
+            if stored is None:
+                await reject_callback(callback, locale)
+                return
+            view = await get_levels_view(session, stored)
+        await callback.message.edit_text(
+            render_levels(view, locale),
+            reply_markup=levels_keyboard(callback.from_user.id, locale),
         )
     elif callback_data.screen == "language":
         await callback.message.edit_text(

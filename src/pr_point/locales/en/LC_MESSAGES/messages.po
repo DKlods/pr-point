@@ -146,6 +146,9 @@ msgstr "📜 Transaction History"
 msgid "account.button.referral"
 msgstr "👥 Referrals"
 
+msgid "account.button.levels"
+msgstr "🏅 Levels & Benefits"
+
 msgid "referral.title"
 msgstr "👥 Referrals and Levels"
 
@@ -174,7 +177,25 @@ msgid "history.empty"
 msgstr "No transactions yet."
 
 msgid "history.item"
-msgstr "{date} · {label}: {amount}"
+msgstr "{date} · {label}: {amount} · {status}"
+
+msgid "history.item_reference"
+msgstr "↳ {reference}"
+
+msgid "history.reference.campaign"
+msgstr "Campaign: {value}"
+
+msgid "history.reference.task"
+msgstr "Task: {value}"
+
+msgid "history.reference.cheque"
+msgstr "Cheque #{value}"
+
+msgid "history.status.posted"
+msgstr "Posted"
+
+msgid "history.status.draft"
+msgstr "Draft"
 
 msgid "history.page"
 msgstr "Page {page} of {pages}"
@@ -259,6 +280,72 @@ msgstr "Gold"
 
 msgid "level.platinum.name"
 msgstr "Platinum"
+
+msgid "level.starter.description"
+msgstr "Just getting started — available to every new member."
+
+msgid "level.bronze.description"
+msgstr "An active performer with a steady completed-task record."
+
+msgid "level.silver.description"
+msgstr "An experienced member with a strong track record."
+
+msgid "level.gold.description"
+msgstr "A highly active performer with excellent reliability."
+
+msgid "level.platinum.description"
+msgstr "The top level for the most active and trusted members."
+
+msgid "levels.title"
+msgstr "🏅 Levels & Benefits"
+
+msgid "levels.current"
+msgstr "Current level: {level}"
+
+msgid "levels.current.none"
+msgstr "Current level: not reached yet"
+
+msgid "levels.completed"
+msgstr "Completed tasks: {completed}"
+
+msgid "levels.max"
+msgstr "You have reached the highest level."
+
+msgid "levels.next"
+msgstr "Next level: {level} at {threshold} completed tasks ({remaining} to go)"
+
+msgid "levels.progress"
+msgstr "Progress: {percent}%"
+
+msgid "levels.empty"
+msgstr "No levels are configured yet."
+
+msgid "levels.list.title"
+msgstr "All levels:"
+
+msgid "levels.marker.current"
+msgstr " ← current"
+
+msgid "levels.item"
+msgstr "{level} — {threshold}+ tasks{marker}"
+
+msgid "levels.item.description"
+msgstr "  {description}"
+
+msgid "levels.item.benefit"
+msgstr "  • {benefit}"
+
+msgid "levels.benefits.none"
+msgstr "No listed benefits"
+
+msgid "levels.benefit"
+msgstr "{name}: {value}"
+
+msgid "levels.benefit_item"
+msgstr "{value}"
+
+msgid "levels.display_only"
+msgstr "Benefits are display-only and do not change any rewards or limits in this version."
 
 msgid "earn.title"
 msgstr "💰 Earn"

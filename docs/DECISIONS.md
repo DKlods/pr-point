@@ -640,17 +640,24 @@
 
 **Consequences:** Changing a rate affects future settlements only; historical rewards are not recalculated. Standard and Premium rewards can use different rates and therefore different carry buckets without a schema change. No admin UI is added in Phase 9; operators update the settings rows directly.
 
-### ADR-099 — Transaction history is a posted-transaction projection
+### ADR-099 — Transaction history is an ownership-aware posted-transaction projection
 
-**Decision:** Build account history from `ledger_transactions` joined to `ledger_entries` on wallet accounts owned by the user. Include only `posted` transactions, group by transaction, sum the user's own entries for a per-user signed amount, and order by `posted_at DESC, id DESC`. Expose a fixed page size and page-number navigation. Never select or render `metadata`, raw reference payloads, or secrets.
+**Decision:** Build account history from `ledger_transactions` joined to `ledger_entries` on wallet accounts the user owns financially:
 
-**Why:** A settlement can touch an escrow, the performer, and platform revenue in one transaction. Joining without grouping would duplicate rows; grouping by transaction gives one line per movement. Posted-only filtering hides drafts and internal construction. A stable total order makes page navigation deterministic.
+- the user's own `user_available` account;
+- `campaign_escrow` accounts of campaigns whose `Campaign.owner_id` is the user;
+- `attempt_escrow` accounts of attempts whose task belongs to one of those campaigns;
+- `cheque_escrow` accounts of cheques whose `Cheque.creator_id` is the user.
 
-**Consequences:** Accrued referral rewards that touch only system accounts do not appear in the referrer's history until they are settled into the referrer's wallet. The UI labels operation types through localization keys and falls back to the raw code for unknown future types.
+Ownership comes from real foreign keys, never from transaction metadata. Include only `posted` transactions, group by transaction so one transaction appears at most once, and order by `posted_at DESC, id DESC`. The amount is a per-operation projection, not a naive sum of every matching entry: when the transaction touches the user's available balance, show the net change to `user_available`; otherwise show the net change to the user's owned escrow. Exclude `attempt_reserve` and `attempt_release`, which only reclassify the advertiser's own escrow between campaign and attempt accounts and would duplicate the funding and settlement lines. Never select or render `metadata`, raw reference payloads, secrets, internal notes, or unnecessary internal ids.
+
+**Why:** A settlement can touch an escrow, the performer, and platform revenue in one transaction. Joining without grouping would duplicate rows; adding both sides of a user's own transfer would double-count it. Funding shows the advertiser's debit, settlement shows the advertiser's consumed escrow or the performer's credit, and the internal reservation is already represented by those two rows. Posted-only filtering hides drafts and construction state. A stable total order and page number make navigation deterministic.
+
+**Consequences:** Accrued referral rewards that touch only system accounts do not appear in the referrer's history until they are settled into the referrer's wallet. The history shows a localized operation label, signed user-perspective amount, status, and a safe reference (campaign title, task campaign title, or `Cheque #<id>`); unknown future operation types fall back to their code. Tests cover funding, settlement, refund, performer earnings, cheque creation/claim/refund on both sides, referral payout, accrual exclusion, internal reclassification, cross-user isolation, deduplication, references, status localization, pagination, and draft exclusion.
 
 ### ADR-100 — Levels are data-driven and assigned atomically during settlement
 
-**Decision:** Keep level names, thresholds, and benefits in the existing `levels` table. During settlement, lock the performer's `users` row, increment `completed_tasks_count`, and set `current_level_id` to the highest active level whose threshold is reached. The account read model prefers `current_level_id` and falls back to threshold lookup for legacy rows. Next level is the next higher active threshold. Benefits remain display-only.
+**Decision:** Keep level names, thresholds, and benefits in the existing `levels` table. During settlement, lock the performer's `users` row, increment `completed_tasks_count`, and set `current_level_id` to the highest active level whose threshold is reached. The account read model prefers `current_level_id` and falls back to threshold lookup for legacy rows. A dedicated Levels & Benefits screen lists every active level in `sort_order`/threshold order, resolves each label through `Level.name_message_key` and `Level.description_message_key`, and shows threshold, current level, progress, benefits, and a display-only notice. No code whitelist is used: custom level codes render through their configured keys, falling back to the code only when a key is missing. Next level is the next higher active threshold. Benefits remain display-only.
 
 **Why:** Thresholds are owner-configurable and must not be hardcoded. Locking the user row prevents two concurrent settlements from losing an increment or assigning an inconsistent level. A fallback keeps pre-Phase-9 users visible before their next settlement.
 

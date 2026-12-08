@@ -20,6 +20,7 @@ from pr_point.application.earn import (
     EarnTaskCard,
 )
 from pr_point.application.history import HistoryPage
+from pr_point.application.levels import LevelsView
 from pr_point.application.referrals import build_referral_link
 from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
@@ -50,15 +51,11 @@ from pr_point.domain.policies import (
     MIN_CHEQUE_POINTS,
 )
 
-_LEVEL_CODES = ("starter", "bronze", "silver", "gold", "platinum")
 
-
-def level_name(code: str | None, locale: str) -> str:
+def level_name(code: str | None, locale: str, *, name_key: str | None = None) -> str:
     if code is None:
         return translate("common.not_available", locale=locale)
-    key = f"level.{code}.name" if code in _LEVEL_CODES else None
-    if key is None:
-        return code
+    key = name_key or f"level.{code}.name"
     text = translate(key, locale=locale)
     return code if text == key else text
 
@@ -99,7 +96,7 @@ def render_account(profile: ProfileView, locale: str, *, bot_username: str | Non
         translate(
             "account.level",
             locale=locale,
-            level=level_name(profile.level_code, locale),
+            level=level_name(profile.level_code, locale, name_key=profile.level_name_key),
             completed=profile.completed_tasks_count,
         ),
     ]
@@ -108,7 +105,11 @@ def render_account(profile: ProfileView, locale: str, *, bot_username: str | Non
             translate(
                 "account.next_level",
                 locale=locale,
-                level=level_name(profile.next_level_code, locale),
+                level=level_name(
+                    profile.next_level_code,
+                    locale,
+                    name_key=profile.next_level_name_key,
+                ),
                 threshold=profile.next_level_threshold,
             )
         )
@@ -147,6 +148,12 @@ def account_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text=translate("account.button.referral", locale=locale),
                     callback_data=nav_callback("referral", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("account.button.levels", locale=locale),
+                    callback_data=nav_callback("levels", telegram_id).pack(),
                 )
             ],
             [
@@ -209,6 +216,20 @@ def _operation_label(operation_type: str, locale: str) -> str:
     return operation_type if text == key else text
 
 
+def _history_status(status: str, locale: str) -> str:
+    key = f"history.status.{status}"
+    text = translate(key, locale=locale)
+    return status if text == key else text
+
+
+def _history_reference(item, locale: str) -> str | None:
+    if item.reference_kind is None or item.reference_value is None:
+        return None
+    key = f"history.reference.{item.reference_kind}"
+    text = translate(key, locale=locale, value=item.reference_value)
+    return None if text == key else text
+
+
 def render_history(page: HistoryPage, locale: str) -> str:
     lines = [translate("history.title", locale=locale)]
     if not page.items:
@@ -223,8 +244,14 @@ def render_history(page: HistoryPage, locale: str) -> str:
                     date=_format_time(item.posted_at),
                     label=_operation_label(item.operation_type, locale),
                     amount=amount,
+                    status=_history_status(item.status, locale),
                 )
             )
+            reference = _history_reference(item, locale)
+            if reference is not None:
+                lines.append(
+                    translate("history.item_reference", locale=locale, reference=reference)
+                )
     lines.append(translate("history.page", locale=locale, page=page.page, pages=page.pages))
     return "\n".join(lines)
 
@@ -257,6 +284,132 @@ def history_keyboard(page: HistoryPage, telegram_id: int, locale: str) -> Inline
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def levels_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=nav_callback("account", telegram_id).pack(),
+                )
+            ]
+        ]
+    )
+
+
+def _localized_key(key: str | None, code: str, locale: str) -> str:
+    if not key:
+        return code
+    text = translate(key, locale=locale)
+    return code if text == key else text
+
+
+def _localized_optional_key(key: str | None, locale: str) -> str | None:
+    if not key:
+        return None
+    text = translate(key, locale=locale)
+    return None if text == key else text
+
+
+def _benefit_name(key: str, locale: str) -> str:
+    message_key = f"level.benefit.{key}"
+    text = translate(message_key, locale=locale)
+    if text != message_key:
+        return text
+    return key.replace("_", " ").replace("-", " ").strip()[:64] or key
+
+
+def _benefit_value(value, locale: str) -> str:
+    if isinstance(value, bool):
+        return translate("common.yes" if value else "common.no", locale=locale)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value[:80]
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_benefit_value(item, locale) for item in value[:10])
+    if isinstance(value, dict):
+        return ", ".join(
+            f"{_benefit_name(str(key), locale)}: {_benefit_value(item, locale)}"
+            for key, item in list(value.items())[:10]
+        )
+    return str(value)[:80]
+
+
+def _benefit_lines(benefits, locale: str) -> list[str]:
+    if not benefits:
+        return [translate("levels.benefits.none", locale=locale)]
+    if isinstance(benefits, dict):
+        return [
+            translate(
+                "levels.benefit",
+                locale=locale,
+                name=_benefit_name(str(key), locale),
+                value=_benefit_value(value, locale),
+            )
+            for key, value in list(benefits.items())[:10]
+        ]
+    if isinstance(benefits, (list, tuple)):
+        return [
+            translate("levels.benefit_item", locale=locale, value=_benefit_value(value, locale))
+            for value in benefits[:10]
+        ]
+    return [translate("levels.benefit_item", locale=locale, value=_benefit_value(benefits, locale))]
+
+
+def render_levels(view: LevelsView, locale: str) -> str:
+    lines = [translate("levels.title", locale=locale)]
+    if view.current_code is None:
+        lines.append(translate("levels.current.none", locale=locale))
+    else:
+        lines.append(
+            translate(
+                "levels.current",
+                locale=locale,
+                level=_localized_key(view.current_name_key, view.current_code, locale),
+            )
+        )
+    lines.append(translate("levels.completed", locale=locale, completed=view.completed_tasks))
+    if view.is_max:
+        lines.append(translate("levels.max", locale=locale))
+    elif view.next_threshold is not None:
+        lines.append(
+            translate(
+                "levels.next",
+                locale=locale,
+                level=_localized_key(view.next_name_key, view.next_code or "", locale),
+                threshold=view.next_threshold,
+                remaining=view.remaining_to_next or 0,
+            )
+        )
+        if view.progress_percent is not None:
+            lines.append(translate("levels.progress", locale=locale, percent=view.progress_percent))
+    if not view.levels:
+        lines.append(translate("levels.empty", locale=locale))
+        return "\n".join(lines)
+    lines.append(translate("levels.list.title", locale=locale))
+    for level in view.levels:
+        marker = translate("levels.marker.current", locale=locale) if level.is_current else ""
+        lines.append(
+            translate(
+                "levels.item",
+                locale=locale,
+                marker=marker,
+                level=_localized_key(level.name_key, level.code, locale),
+                threshold=level.threshold,
+            )
+        )
+        description = _localized_optional_key(level.description_key, locale)
+        if description:
+            lines.append(
+                translate("levels.item.description", locale=locale, description=description)
+            )
+        for benefit in _benefit_lines(level.benefits, locale):
+            lines.append(translate("levels.item.benefit", locale=locale, benefit=benefit))
+    lines.append(translate("levels.display_only", locale=locale))
+    return "\n".join(lines)
 
 
 def render_language(locale: str) -> str:

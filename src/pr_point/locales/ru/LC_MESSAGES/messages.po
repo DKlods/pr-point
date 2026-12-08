@@ -146,6 +146,9 @@ msgstr "📜 История операций"
 msgid "account.button.referral"
 msgstr "👥 Рефералы"
 
+msgid "account.button.levels"
+msgstr "🏅 Уровни и льготы"
+
 msgid "referral.title"
 msgstr "👥 Рефералы и уровни"
 
@@ -174,7 +177,25 @@ msgid "history.empty"
 msgstr "Операций пока нет."
 
 msgid "history.item"
-msgstr "{date} · {label}: {amount}"
+msgstr "{date} · {label}: {amount} · {status}"
+
+msgid "history.item_reference"
+msgstr "↳ {reference}"
+
+msgid "history.reference.campaign"
+msgstr "Кампания: {value}"
+
+msgid "history.reference.task"
+msgstr "Задание: {value}"
+
+msgid "history.reference.cheque"
+msgstr "Чек №{value}"
+
+msgid "history.status.posted"
+msgstr "Проведено"
+
+msgid "history.status.draft"
+msgstr "Черновик"
 
 msgid "history.page"
 msgstr "Страница {page} из {pages}"
@@ -259,6 +280,72 @@ msgstr "Золотой"
 
 msgid "level.platinum.name"
 msgstr "Платиновый"
+
+msgid "level.starter.description"
+msgstr "Только начало пути — доступен каждому новому участнику."
+
+msgid "level.bronze.description"
+msgstr "Активный исполнитель со стабильной историей выполненных заданий."
+
+msgid "level.silver.description"
+msgstr "Опытный участник с хорошей репутацией."
+
+msgid "level.gold.description"
+msgstr "Очень активный исполнитель с высокой надёжностью."
+
+msgid "level.platinum.description"
+msgstr "Высший уровень для самых активных и надёжных участников."
+
+msgid "levels.title"
+msgstr "🏅 Уровни и льготы"
+
+msgid "levels.current"
+msgstr "Текущий уровень: {level}"
+
+msgid "levels.current.none"
+msgstr "Текущий уровень: пока не достигнут"
+
+msgid "levels.completed"
+msgstr "Выполнено заданий: {completed}"
+
+msgid "levels.max"
+msgstr "Вы достигли высшего уровня."
+
+msgid "levels.next"
+msgstr "Следующий уровень: {level} при {threshold} выполненных заданиях (осталось {remaining})"
+
+msgid "levels.progress"
+msgstr "Прогресс: {percent}%"
+
+msgid "levels.empty"
+msgstr "Уровни пока не настроены."
+
+msgid "levels.list.title"
+msgstr "Все уровни:"
+
+msgid "levels.marker.current"
+msgstr " ← текущий"
+
+msgid "levels.item"
+msgstr "{level} — от {threshold} заданий{marker}"
+
+msgid "levels.item.description"
+msgstr "  {description}"
+
+msgid "levels.item.benefit"
+msgstr "  • {benefit}"
+
+msgid "levels.benefits.none"
+msgstr "Льготы не указаны"
+
+msgid "levels.benefit"
+msgstr "{name}: {value}"
+
+msgid "levels.benefit_item"
+msgstr "{value}"
+
+msgid "levels.display_only"
+msgstr "Льготы приведены для ознакомления и в этой версии не меняют награды или лимиты."
 
 msgid "earn.title"
 msgstr "💰 Заработать"

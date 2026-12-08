@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 8 complete with security hardening; Phase 9 next
-**Last updated:** 6 December 2026
+**Current phase:** Phase 9 complete with correction pass applied; Phase 10 not started
+**Last updated:** 8 December 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics. Phase 9 adds the account referral dashboard, an ownership-aware transaction history, and a data-driven Levels & Benefits screen. Its correction pass broadens history to all user-owned financial activity with a documented per-operation projection, removes the level-code whitelist, and adds full RU/EN copy. Live Telegram smoke verification for Phase 9 was not performed.
 
 ---
 
@@ -22,7 +22,7 @@
 | **Phase 6** | Reaction, bot action, Web App, Boost verifiers and capability checks | **Complete — final hardening applied** |
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | **Complete — correction pass applied** |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | **Complete — security hardening applied (`1e28b46`); live Telegram smoke test not run** |
-| Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | In progress |
+| Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | **Complete — correction pass applied; live Telegram smoke test not run** |
 | Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | Not started |
 | Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | Not started |
 | Phase 12 | Auto tasks: channel connection, `channel_post`, duplicate prevention, budgets, availability | Not started |
@@ -1173,5 +1173,64 @@ All counters are PostgreSQL-derived; no Redis or in-memory counter is used. `get
 - Claim throttling is 10/minute per Telegram user. The planned per-hour per-user and per-hour per-cheque buckets are not implemented, so sustained distributed or multi-cheque attempts are not separately limited.
 - The v1 UI does not let the creator choose expiry; only the internal validated override exists.
 - The SQLAlchemy C-extension wheels were blocked by host policy, so tests used the pure-Python fallback. The database and Redis are real.
-- Phase 9 was not started.
 
+---
+
+## 22. Phase 9 — Account, referrals, levels, and transaction history
+
+**Status:** implemented and verified locally; correction pass applied. Live Telegram smoke verification not executed.
+
+**Base commit:** `69c6208` (`feat: implement phase 9 account, referrals, history, and levels`); CI retrigger `ee097fc`. The correction pass is the additive commit `fix: complete phase 9 history and levels UI`; no history was rewritten or force-pushed.
+
+### 22.1 Scope delivered
+
+- Account profile aggregates available Points, reserved Points, completed tasks, campaign count, referral totals, current level, and next level from PostgreSQL.
+- Referral dashboard shows the user's code/deep link, invited count, paid Points, and pending accrual, and explains that pending accruals are not spendable.
+- Transaction history is paginated, posted-only, and deterministic. It covers all financial activity the user owns, not only direct `user_available` entries.
+- Levels & Benefits is a dedicated screen reachable from My Account. It lists every active level with threshold, localized name, localized description, current marker, progress, benefits, and a display-only notice. Maximum-level and no-level states are explicit.
+- Level assignment remains data-driven and atomic during settlement; benefit values are not enforced and no reward/limit formula was added.
+
+### 22.2 History ownership and projection
+
+A posted transaction is visible when it touches one of the user's financially owned accounts:
+
+- the user's own `user_available`;
+- `campaign_escrow` for campaigns whose `owner_id` is the user;
+- `attempt_escrow` for attempts under those campaigns;
+- `cheque_escrow` for cheques whose `creator_id` is the user.
+
+Ownership uses real foreign keys (`Campaign.owner_id`, `Task.campaign_id`, `TaskAttempt.task_id`, `Cheque.creator_id`), never transaction metadata. One transaction appears at most once per user.
+
+The displayed amount is documented per operation rather than a blind sum of every owned entry. When the transaction touches `user_available`, the net available change is shown; otherwise the net owned-escrow change is shown. `attempt_reserve` and `attempt_release` are excluded because they only reclassify the advertiser's own escrow and would duplicate the funding and settlement lines. `referral_accrual` remains invisible because it touches only system accounts.
+
+Each row shows date/time, localized operation label, signed user-perspective amount, localized status, and a safe reference: campaign title for campaign transactions, the attempt's campaign title for task attempts, and `Cheque #<id>` for cheques. No raw metadata, secrets, internal notes, or unnecessary internal identifiers are selected or rendered.
+
+### 22.3 Levels and localization
+
+- `application/levels.py` builds a display model from active `levels` rows ordered by `sort_order`, threshold, and id. It resolves current from the active persisted `current_level_id`, falling back to the highest reached active threshold, and resolves next as the lowest active threshold above the completed count.
+- The former hardcoded `starter/bronze/silver/gold/platinum` whitelist was removed. Names and descriptions come from `Level.name_message_key` and `Level.description_message_key`; unknown keys fall back to the code so an operator can add a level without a code change.
+- Benefits are rendered generically from the JSONB value with localized known labels and a humanized fallback. They are display-only.
+- Account, referral, history, and levels screens are fully localized in RU and EN, including operation labels, statuses, references, level descriptions, benefit labels, and display-only copy. No visible handler copy is hardcoded.
+
+### 22.4 Verification (8 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **435 passed** in 163.75 s (previous Phase 9/CI baseline: 426) |
+| Focused Phase 9/account/referral/start-flow set | **45 passed** |
+| New real-PostgreSQL history/levels tests | **6 passed** |
+| `alembic check` | no new upgrade operations (head `e7a4c2d9b1f6`) |
+| Fresh-database migration and downgrade test | passed inside the full suite |
+| `ruff check .` and `ruff format --check .` | passed |
+| RU/EN `pybabel compile` | passed |
+| `uv lock --check` | passed |
+
+The 9-test increase over 426 is exactly the new coverage: six real-PostgreSQL history/levels scenarios plus three Levels screen/keyboard/navigation tests. No existing test was weakened or removed; the account fixture and keyboard expectation were updated for the new profile keys and Levels button.
+
+### 22.5 Known limitations
+
+- Live Telegram UX for history, referrals, and Levels & Benefits was **not executed** because no controlled bot/chat environment was available. This is an honest limitation, not a claimed pass.
+- The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
+- Benefits are display-only. No eligibility, discount, limit, or payout effect is attached to them in Phase 9.
+- No admin UI edits levels or benefit JSON; operators change rows directly.
+- Phase 10 (Telegram Stars) has not started.

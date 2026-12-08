@@ -98,8 +98,10 @@ class ProfileView:
     completed_tasks_count: int
     campaigns_created: int
     level_code: str | None
+    level_name_key: str | None
     level_threshold: int | None
     next_level_code: str | None
+    next_level_name_key: str | None
     next_level_threshold: int | None
     referral_code: str
     referral_count: int
@@ -305,8 +307,10 @@ class UserService:
             completed_tasks_count=user.completed_tasks_count,
             campaigns_created=campaigns_created,
             level_code=level.code if level else None,
+            level_name_key=level.name_message_key if level else None,
             level_threshold=level.threshold_completed_tasks if level else None,
             next_level_code=next_level.code if next_level else None,
+            next_level_name_key=next_level.name_message_key if next_level else None,
             next_level_threshold=next_level.threshold_completed_tasks if next_level else None,
             referral_code=referrals.referral_code,
             referral_count=referrals.invited_count,

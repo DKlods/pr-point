@@ -10,6 +10,7 @@ from aiogram.filters import CommandObject
 from aiogram.types import User as TelegramUser
 
 from pr_point.application.history import HistoryEntry, HistoryPage
+from pr_point.application.levels import LevelsView, LevelView
 from pr_point.application.users import ProfileView, parse_start_payload
 from pr_point.bot.app import build_dispatcher
 from pr_point.bot.callbacks import (
@@ -35,9 +36,11 @@ from pr_point.bot.screens import (
     account_keyboard,
     history_keyboard,
     language_keyboard,
+    levels_keyboard,
     render_account,
     render_history,
     render_language,
+    render_levels,
     render_referral,
 )
 from pr_point.core.config import Settings
@@ -101,8 +104,10 @@ def profile(**overrides) -> ProfileView:
         "completed_tasks_count": 10,
         "campaigns_created": 2,
         "level_code": "bronze",
+        "level_name_key": "level.bronze.name",
         "level_threshold": 10,
         "next_level_code": "silver",
+        "next_level_name_key": "level.silver.name",
         "next_level_threshold": 50,
         "referral_code": "abc123",
         "referral_count": 3,
@@ -230,6 +235,7 @@ def test_account_and_language_keyboards_have_back_and_cancel() -> None:
         "🌐 Language",
         "📜 Transaction History",
         "👥 Referrals",
+        "🏅 Levels & Benefits",
         "Back",
         "Cancel",
     ]
@@ -249,6 +255,101 @@ def test_referral_screen_shows_link_and_totals() -> None:
     assert "Your code: abc123" in render_referral(profile(), "en")
 
 
+def test_levels_screen_renders_dynamic_levels_and_progress() -> None:
+    view = LevelsView(
+        levels=[
+            LevelView(
+                code="starter",
+                name_key="level.starter.name",
+                description_key="level.starter.description",
+                threshold=0,
+                sort_order=0,
+                benefits={},
+                is_current=False,
+                is_next=False,
+            ),
+            LevelView(
+                code="vip",
+                name_key="level.custom.name",
+                description_key="level.custom.description",
+                threshold=10,
+                sort_order=1,
+                benefits={"priority": True, "limit": 5},
+                is_current=True,
+                is_next=False,
+            ),
+            LevelView(
+                code="legend",
+                name_key="level.bronze.name",
+                description_key="level.bronze.description",
+                threshold=50,
+                sort_order=2,
+                benefits={},
+                is_current=False,
+                is_next=True,
+            ),
+        ],
+        current_code="vip",
+        current_name_key="level.custom.name",
+        next_code="legend",
+        next_name_key="level.bronze.name",
+        next_threshold=50,
+        completed_tasks=20,
+        remaining_to_next=30,
+        progress_percent=25,
+        is_max=False,
+    )
+    english = render_levels(view, "en")
+    # A custom code without a translation key falls back to the code itself,
+    # proving there is no hardcoded level whitelist.
+    assert "Current level: vip" in english
+    assert "Completed tasks: 20" in english
+    assert "Next level: Bronze at 50 completed tasks (30 to go)" in english
+    assert "Progress: 25%" in english
+    assert "Bronze — 50+ tasks" in english
+    assert "priority: Yes" in english
+    assert "limit: 5" in english
+    assert "display-only" in english
+
+    russian = render_levels(view, "ru")
+    assert "Текущий уровень: vip" in russian
+    assert "Следующий уровень: Бронзовый" in russian
+    assert "льготы" in russian.lower() or "Льготы" in russian
+
+
+def test_levels_screen_handles_max_state_and_back_navigation() -> None:
+    view = LevelsView(
+        levels=[
+            LevelView(
+                code="only",
+                name_key="level.gold.name",
+                description_key="level.gold.description",
+                threshold=0,
+                sort_order=0,
+                benefits={},
+                is_current=True,
+                is_next=False,
+            )
+        ],
+        current_code="only",
+        current_name_key="level.gold.name",
+        next_code=None,
+        next_name_key=None,
+        next_threshold=None,
+        completed_tasks=3,
+        remaining_to_next=None,
+        progress_percent=100,
+        is_max=True,
+    )
+    text = render_levels(view, "en")
+    assert "Current level: Gold" in text
+    assert "You have reached the highest level." in text
+    assert "← current" in text
+
+    labels = [button.text for row in levels_keyboard(7002, "en").inline_keyboard for button in row]
+    assert labels == ["Back"]
+
+
 def test_history_screen_localizes_and_paginates() -> None:
     page = HistoryPage(
         items=[
@@ -260,6 +361,8 @@ def test_history_screen_localizes_and_paginates() -> None:
                 reference_type="task_attempt",
                 reference_id=5,
                 posted_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+                reference_kind="task",
+                reference_value="Channel task",
             ),
             HistoryEntry(
                 transaction_id=1,
@@ -279,6 +382,8 @@ def test_history_screen_localizes_and_paginates() -> None:
     text = render_history(page, "en")
     assert "Task reward: +90" in text
     assert "Cheque created: -10" in text
+    assert "· Posted" in text
+    assert "↳ Task: Channel task" in text
     assert "Page 1 of 2" in text
 
     first = history_keyboard(page, 7002, "en")
@@ -407,6 +512,38 @@ async def test_stale_nav_callback_is_rejected_and_menu_refreshed(clean_db, sessi
     assert callback.answers[0][0] == "This screen has expired. The menu was refreshed."
     assert message.answers
     assert "Hi," in message.answers[0][0]
+
+
+async def test_levels_nav_opens_data_driven_screen(clean_db, session_factory) -> None:
+    from pr_point.application.users import TelegramIdentity, UserService
+    from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+
+    async with UnitOfWork(session_factory) as uow:
+        user = await UserService(uow.session).register(
+            TelegramIdentity(telegram_id=7151, language_code="en", first_name="Alice")
+        )
+
+    message = FakeMessage(from_user=telegram_user(7151))
+    callback = FakeCallback("nav", telegram_user(7151), message)
+    payload = nav_callback("levels", 7151)
+
+    await handle_nav(
+        callback,
+        payload,
+        user=user,
+        session_factory=session_factory,
+        locale="en",
+    )
+
+    assert message.edited is not None
+    text, markup = message.edited
+    assert "🏅 Levels & Benefits" in text
+    assert "Current level: Starter" in text
+    assert "Next level: Bronze" in text
+    assert "All levels:" in text
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert labels == ["Back"]
+    assert callback.answers
 
 
 async def test_locale_callback_updates_database_and_renders_new_locale(
