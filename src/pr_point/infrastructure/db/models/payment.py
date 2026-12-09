@@ -170,7 +170,7 @@ class PaymentEvent(Base, CreatedAtMixin):
 
     __table_args__ = (
         CheckConstraint(
-            "event_type IN ('pre_checkout','successful_payment','refund','chargeback')",
+            "event_type IN ('pre_checkout','successful_payment','refund','chargeback','anomaly')",
             name="event_type_valid",
         ),
         Index("ix_payment_events_update", "update_id"),

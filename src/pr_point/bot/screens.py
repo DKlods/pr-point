@@ -21,6 +21,7 @@ from pr_point.application.earn import (
 )
 from pr_point.application.history import HistoryPage
 from pr_point.application.levels import LevelsView
+from pr_point.application.payments import RecentOrderView, TopupPackageView
 from pr_point.application.referrals import build_referral_link
 from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
@@ -34,6 +35,7 @@ from pr_point.bot.callbacks import (
     history_callback,
     issued_now,
     nav_callback,
+    pay_callback,
     report_reason_callback,
     report_skip_callback,
     submission_review_callback,
@@ -134,6 +136,12 @@ def account_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
+                    text=translate("account.button.topup", locale=locale),
+                    callback_data=nav_callback("topup", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=translate("account.button.language", locale=locale),
                     callback_data=language.pack(),
                 )
@@ -168,6 +176,137 @@ def account_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def render_topup(
+    packages: list[TopupPackageView],
+    locale: str,
+    *,
+    points_per_star: int = 10,
+) -> str:
+    lines = [
+        translate("topup.title", locale=locale),
+        translate("topup.rate", locale=locale, points=points_per_star),
+        translate("topup.hint", locale=locale),
+    ]
+    if not packages:
+        lines.append(translate("topup.empty", locale=locale))
+    else:
+        for package in packages:
+            lines.append(
+                translate(
+                    "topup.package",
+                    locale=locale,
+                    stars=package.stars_amount,
+                    points=package.points_amount,
+                )
+            )
+    return "\n".join(lines)
+
+
+def topup_keyboard(
+    packages: list[TopupPackageView], telegram_id: int, locale: str
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=translate(
+                    "topup.button.buy",
+                    locale=locale,
+                    stars=package.stars_amount,
+                    points=package.points_amount,
+                ),
+                callback_data=pay_callback("buy", telegram_id, package_id=package.id).pack(),
+            )
+        ]
+        for package in packages
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=nav_callback("account", telegram_id).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("account.button.history", locale=locale),
+                callback_data=nav_callback("history", telegram_id).pack(),
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_topup_invoice_sent(stars_amount: int, points_amount: int, locale: str) -> str:
+    return "\n".join(
+        [
+            translate("topup.invoice_sent.title", locale=locale),
+            translate(
+                "topup.invoice_sent.body",
+                locale=locale,
+                stars=stars_amount,
+                points=points_amount,
+            ),
+            translate("topup.invoice_sent.hint", locale=locale),
+        ]
+    )
+
+
+def render_paysupport(orders: list[RecentOrderView], locale: str) -> str:
+    lines = [
+        translate("paysupport.title", locale=locale),
+        translate("paysupport.intro", locale=locale),
+        translate("paysupport.how", locale=locale),
+        translate("paysupport.no_secrets", locale=locale),
+    ]
+    if orders:
+        lines.append(translate("paysupport.orders", locale=locale))
+        for order in orders:
+            lines.append(
+                translate(
+                    "paysupport.order",
+                    locale=locale,
+                    reference=order_reference(order.order_id),
+                    stars=order.stars_amount,
+                    points=order.points_amount,
+                    status=translate(
+                        f"topup.status.{order.status}",
+                        locale=locale,
+                    ),
+                    date=_format_time(order.paid_at or order.created_at),
+                )
+            )
+    else:
+        lines.append(translate("paysupport.empty", locale=locale))
+    lines.append(translate("paysupport.confirmation", locale=locale))
+    return "\n".join(lines)
+
+
+def paysupport_keyboard(telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("topup.title", locale=locale),
+                    callback_data=nav_callback("topup", telegram_id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("account.button.history", locale=locale),
+                    callback_data=nav_callback("history", telegram_id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=nav_callback("account", telegram_id).pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def order_reference(order_id: int) -> str:
+    """A non-secret support reference; never a payload, charge, or update id."""
+    return f"PS-{order_id}"
 
 
 def render_referral(profile: ProfileView, locale: str, *, bot_username: str | None = None) -> str:

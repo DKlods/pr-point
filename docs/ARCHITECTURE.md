@@ -3,7 +3,7 @@
 **Status:** Approved architecture — infrastructure and ledger implemented through Phase 2  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (5 December 2026):** `bot`, `workers`, `core`, and `infrastructure` exist; PostgreSQL schema, wallet, ledger, idempotency, reconciliation, registration/menu/profile, all seven Earn task types, advertiser campaign management, and the cheque funding/claim/cancel/expiry flow are implemented. Stars, referral payout UI, admin UI, and the multi-day retention hold are **not** implemented. Redis is used for health/heartbeat, FSM storage, and rate limiting.
+**Implementation state (9 December 2026):** `bot`, `workers`, `core`, and `infrastructure` exist; PostgreSQL schema, wallet, ledger, idempotency, reconciliation, registration/menu/profile, all seven Earn task types, advertiser campaign management, the cheque funding/claim/cancel/expiry flow, and Telegram Stars top-ups/refunds with fee waivers are implemented. Admin/support tooling, mandatory subscription checks, auto tasks, and the multi-day retention hold are **not** implemented. Redis is used for health/heartbeat, FSM storage, and rate limiting.
 
 ---
 

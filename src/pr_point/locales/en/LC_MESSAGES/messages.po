@@ -191,6 +191,9 @@ msgstr "Task: {value}"
 msgid "history.reference.cheque"
 msgstr "Cheque #{value}"
 
+msgid "history.reference.order"
+msgstr "Order #{value}"
+
 msgid "history.status.posted"
 msgstr "Posted"
 
@@ -1753,3 +1756,144 @@ msgstr "Cheque #{cheque_id} cancelled. Refunded {refunded} Points."
 
 msgid "notify.cheque.expired"
 msgstr "Cheque #{cheque_id} expired. Refunded {refunded} Points."
+
+msgid "account.button.topup"
+msgstr "⭐ Top up"
+
+msgid "topup.title"
+msgstr "⭐ Top up your balance"
+
+msgid "topup.rate"
+msgstr "1 Star = {points} Points. Payment is handled by Telegram Stars."
+
+msgid "topup.hint"
+msgstr "Choose a package. Points are credited after a confirmed payment."
+
+msgid "topup.empty"
+msgstr "Top-up packages are temporarily unavailable."
+
+msgid "topup.package"
+msgstr "⭐ {stars} → {points} Points"
+
+msgid "topup.button.buy"
+msgstr "Buy {stars} ⭐ ({points} Points)"
+
+msgid "topup.invoice_sent.title"
+msgstr "🧾 Invoice sent"
+
+msgid "topup.invoice_sent.body"
+msgstr "An invoice for {stars} ⭐ ({points} Points) was sent in a separate message. Tap Pay in the invoice."
+
+msgid "topup.invoice_sent.hint"
+msgstr "Points are credited only after a confirmed payment. /paysupport is the payment help entry point."
+
+msgid "topup.invoice.title"
+msgstr "PR Point top-up"
+
+msgid "topup.invoice.description"
+msgstr "{stars} ⭐ → {points} Points"
+
+msgid "topup.paid"
+msgstr "✅ Payment received: {stars} ⭐ credited as {points} Points."
+
+msgid "topup.payment_review"
+msgstr "The payment was received but needs a review. It will not be charged or credited twice. If your balance did not change, contact /paysupport."
+
+msgid "topup.error.unavailable"
+msgstr "Top-ups are temporarily unavailable. Try again later."
+
+msgid "topup.error.invoice"
+msgstr "The invoice could not be created. Try again later or contact /paysupport."
+
+msgid "topup.error.package_not_found"
+msgstr "This package is no longer available."
+
+msgid "topup.error.user_not_found"
+msgstr "Account not found."
+
+msgid "topup.error.user_not_eligible"
+msgstr "Your account cannot top up right now."
+
+msgid "topup.error.package_misconfigured"
+msgstr "This package is misconfigured. Contact /paysupport."
+
+msgid "topup.precheckout.order_not_found"
+msgstr "Order not found."
+
+msgid "topup.precheckout.owner_mismatch"
+msgstr "This invoice belongs to another account."
+
+msgid "topup.precheckout.already_paid"
+msgstr "This order is already paid."
+
+msgid "topup.precheckout.order_closed"
+msgstr "This order can no longer be paid."
+
+msgid "topup.precheckout.expired"
+msgstr "The invoice has expired. Create a new order."
+
+msgid "topup.precheckout.data_mismatch"
+msgstr "The payment details do not match the order."
+
+msgid "topup.precheckout.user_ineligible"
+msgstr "Your account cannot top up right now."
+
+msgid "topup.precheckout.unavailable"
+msgstr "Payment validation is temporarily unavailable. Try again later."
+
+msgid "topup.status.created"
+msgstr "created"
+
+msgid "topup.status.invoice_sent"
+msgstr "invoice sent"
+
+msgid "topup.status.pre_checkout_passed"
+msgstr "confirmed"
+
+msgid "topup.status.paid"
+msgstr "paid"
+
+msgid "topup.status.failed"
+msgstr "not paid"
+
+msgid "topup.status.refund_pending"
+msgstr "refund pending"
+
+msgid "topup.status.reconciling"
+msgstr "refund being verified"
+
+msgid "topup.status.refunded"
+msgstr "refunded"
+
+msgid "topup.status.support_review"
+msgstr "under review"
+
+msgid "paysupport.title"
+msgstr "💬 Payment support"
+
+msgid "paysupport.intro"
+msgstr "Use this screen to report a Stars payment problem."
+
+msgid "paysupport.how"
+msgstr "Describe the problem and include the order number below. Support will check the status and reply."
+
+msgid "paysupport.no_secrets"
+msgstr "Never send passwords, login codes, card details, or secret keys."
+
+msgid "paysupport.orders"
+msgstr "Your recent orders:"
+
+msgid "paysupport.order"
+msgstr "• #{reference}: {stars} ⭐ → {points} Points, {status}, {date}"
+
+msgid "paysupport.empty"
+msgstr "There are no top-up orders yet."
+
+msgid "paysupport.confirmation"
+msgstr "A refund is confirmed only after support replies and the Stars are actually returned."
+
+msgid "notify.stars.paid"
+msgstr "Payment received: {stars} ⭐ credited as {points} Points. Order #{order_id}."
+
+msgid "notify.stars.refunded"
+msgstr "Refund for order #{order_id} confirmed: {stars} ⭐, {points} Points deducted."

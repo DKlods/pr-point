@@ -20,6 +20,7 @@ from pr_point.core.i18n import i18n
 from pr_point.core.locales import LocaleResolver, TelegramLocaleResolver
 from pr_point.core.shutdown import install_stop_handlers
 from pr_point.infrastructure.db import Database
+from pr_point.infrastructure.payments import AiogramPaymentGateway, PaymentGateway
 from pr_point.infrastructure.rate_limit import RateLimiter
 from pr_point.infrastructure.redis import RedisClient
 from pr_point.infrastructure.telegram import TelegramGateway
@@ -72,6 +73,7 @@ def build_dispatcher(
     session_factory=None,
     rate_limiter=None,
     telegram_gateway: TelegramGateway | None = None,
+    payment_gateway: PaymentGateway | None = None,
 ) -> Dispatcher:
     """Create a dispatcher with storage, user resolution, localization, and routers.
 
@@ -82,6 +84,7 @@ def build_dispatcher(
     dispatcher["settings"] = settings
     dispatcher["rate_limiter"] = rate_limiter
     dispatcher["telegram_gateway"] = telegram_gateway
+    dispatcher["payment_gateway"] = payment_gateway
 
     if session_factory is not None:
         dispatcher["session_factory"] = session_factory
@@ -107,6 +110,7 @@ async def run_bot(settings: Settings, token: str) -> None:
         settings,
         session_factory=database.session_factory,
         rate_limiter=RateLimiter(redis_client.client),
+        payment_gateway=AiogramPaymentGateway(bot),
     )
     stop_event = asyncio.Event()
     restore_handlers = install_stop_handlers(stop_event)

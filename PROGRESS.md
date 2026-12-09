@@ -2,8 +2,8 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 9 complete with correction pass applied; Phase 10 not started
-**Last updated:** 8 December 2026
+**Current phase:** Phase 10 complete (Telegram Stars top-ups and refunds); Phase 11 not started
+**Last updated:** 9 December 2026
 
 > Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics. Phase 9 adds the account referral dashboard, an ownership-aware transaction history, and a data-driven Levels & Benefits screen. Its correction pass broadens history to all user-owned financial activity with a documented per-operation projection, removes the level-code whitelist, and adds full RU/EN copy. Live Telegram smoke verification for Phase 9 was not performed.
 
@@ -23,7 +23,7 @@
 | Phase 7 | Advertiser campaigns: wizard, preview, escrow, My Campaigns, pause/resume, refunds, stats | **Complete — correction pass applied** |
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | **Complete — security hardening applied (`1e28b46`); live Telegram smoke test not run** |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | **Complete — correction pass applied; live Telegram smoke test not run** |
-| Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | Not started |
+| Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | **Complete — live Telegram payment not executed** |
 | Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | Not started |
 | Phase 12 | Auto tasks: channel connection, `channel_post`, duplicate prevention, budgets, availability | Not started |
 | Phase 13 | Admin, reports, support, analytics, audit and protected admin UI | Not started |
@@ -1233,4 +1233,60 @@ The 9-test increase over 426 is exactly the new coverage: six real-PostgreSQL hi
 - The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
 - Benefits are display-only. No eligibility, discount, limit, or payout effect is attached to them in Phase 9.
 - No admin UI edits levels or benefit JSON; operators change rows directly.
-- Phase 10 (Telegram Stars) has not started.
+
+---
+
+## 23. Phase 10 — Telegram Stars top-ups and refunds
+
+**Status:** implemented and verified locally; live Telegram payment not executed.
+
+**Base commit:** `9a87574` (Phase 9 correction). Phase 10 is an additive commit on top; history is not rewritten or force-pushed.
+
+### 23.1 Scope delivered
+
+- Five seeded top-up packages (`stars_50`, `stars_100`, `stars_250`, `stars_500`, `stars_1000`) at 10 Points per Star.
+- Private-chat `XTR` invoices with exactly one `LabeledPrice`, no `provider_token`, bounded title/description, opaque payload, and a durable immutable order snapshot.
+- A thin top-up screen reachable from Account and `/topup`, with a safe inline buy callback bound to the Telegram owner and issue time.
+- Pre-checkout validation and a fast answer, with no credit at this stage.
+- `successful_payment` settlement with atomic event + ledger + order + waiver + outbox, charge-id uniqueness, owner/amount/currency validation, duplicate handling, and anomaly routing.
+- Full-refund saga with `refund_escrow`, a UUID operation, a committed `sent` marker before the external call, and `reconciling` plus `getStarTransactions` evidence when the outcome is unknown.
+- Fee waiver grant on a qualifying validated purchase and forward-only revocation on refund.
+- Localized `/paysupport` and transaction-history visibility for top-ups and confirmed refunds with a `PS-<order_id>` reference and no secrets.
+- Worker jobs for expired-order cleanup and due-refund reconciliation.
+
+### 23.2 Settlement and refund state machines
+
+Order states: `created → invoice_sent → pre_checkout_passed → paid`; `created`/`invoice_sent`/`pre_checkout_passed` can expire to `failed`; settlement-eligible states may transition to `paid` with a late/out-of-order anomaly; `failed`/`support_review`/refund states never auto-credit. `paid → refund_pending → refunded`, with `refund_pending → paid` on a definitive rejection and `refund_pending → reconciling → refunded|paid` for an unknown outcome. Insufficient or spent Points go to `support_review` without an external call.
+
+Ledger postings: top-up `payment_clearing −P` / `user_available +P`; refund reserve `user_available −P` / `refund_escrow(order) +P`; confirmed refund `refund_escrow(order) −P` / `payment_clearing +P`; rejection releases escrow back to available. Every posting uses the existing balanced double-entry service and integer Points.
+
+Idempotency: unique order `payload`, unique non-null `telegram_payment_charge_id`, partial unique index on successful-payment `charge_id`, unique `(order_id, operation_id)` refund key, unique open refund operation per order, unique waiver `source_order_id`, and deterministic outbox keys. `update_id` is never a financial identity.
+
+### 23.3 Waiver and support behavior
+
+A validated top-up of at least `economy.waiver_min_stars` (default 50) creates an active waiver from `paid_at` for `economy.waiver_hours` (default 24). Existing campaign settlement resolves it per ADR-064; historical settlements are not rewritten. A confirmed refund revokes only the future unused portion.
+
+`/paysupport` is RU/EN, lists at most three recent orders with `PS-<order_id>` and localized status, explains what to report, never asks for secrets, and never promises a refund before confirmation. History shows each top-up and each confirmed refund once, with a localized label, signed Points, date/time, status, and the same safe reference; internal `refund_reserve`/`refund_release` rows are excluded.
+
+### 23.4 Verification (9 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **473 passed** in 150.62 s |
+| New Phase 10 real-PostgreSQL tests | **20 passed** |
+| New Phase 10 UI/adapter tests (fake gateway, no network) | **18 passed** |
+| Phase 9 and start-flow regressions | passed inside the full suite |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` and `ruff format --check .` | passed |
+| RU/EN `pybabel compile` | passed |
+| `uv lock --check` | passed |
+
+The 38-test increase over the Phase 9 435 is exactly the Phase 10 coverage: 20 real-PostgreSQL payment/refund/waiver/history scenarios and 18 UI/adapter scenarios. No existing assertion was weakened; the account keyboard and router registration tests were updated to include the new top-up button and payments router.
+
+### 23.5 Known limitations
+
+- Live Telegram `sendInvoice`, pre-checkout, `successful_payment`, `refundStarPayment`, `getStarTransactions`, and `/paysupport` flows were **not executed** because no controlled live payment environment was available. This is an honest limitation, not a claimed pass.
+- The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
+- No admin/support refund UI exists in Phase 10. Refund operations are an application service for tests and future support tooling; spent-Points cases remain in `support_review`.
+- Partial refunds, direct balance edits, withdrawals, and peer-to-peer transfers are intentionally not implemented.
+- Phase 11 (Mandatory Subscription Check) has not started.

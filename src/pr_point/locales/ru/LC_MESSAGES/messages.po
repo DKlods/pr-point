@@ -191,6 +191,9 @@ msgstr "Задание: {value}"
 msgid "history.reference.cheque"
 msgstr "Чек №{value}"
 
+msgid "history.reference.order"
+msgstr "Заказ №{value}"
+
 msgid "history.status.posted"
 msgstr "Проведено"
 
@@ -1753,3 +1756,144 @@ msgstr "Чек #{cheque_id} отменён. Возвращено {refunded} Poin
 
 msgid "notify.cheque.expired"
 msgstr "Срок чека #{cheque_id} истёк. Возвращено {refunded} Points."
+
+msgid "account.button.topup"
+msgstr "⭐ Пополнить"
+
+msgid "topup.title"
+msgstr "⭐ Пополнение баланса"
+
+msgid "topup.rate"
+msgstr "1 звезда = {points} Points. Оплата проходит через Telegram Stars."
+
+msgid "topup.hint"
+msgstr "Выберите пакет. Points зачисляются сразу после подтверждённой оплаты."
+
+msgid "topup.empty"
+msgstr "Пакеты пополнения временно недоступны."
+
+msgid "topup.package"
+msgstr "⭐ {stars} → {points} Points"
+
+msgid "topup.button.buy"
+msgstr "Купить {stars} ⭐ ({points} Points)"
+
+msgid "topup.invoice_sent.title"
+msgstr "🧾 Счёт отправлен"
+
+msgid "topup.invoice_sent.body"
+msgstr "Счёт на {stars} ⭐ ({points} Points) отправлен отдельным сообщением. Нажмите «Оплатить» в счёте."
+
+msgid "topup.invoice_sent.hint"
+msgstr "Points будут зачислены только после подтверждённой оплаты. /paysupport — помощь с платежами."
+
+msgid "topup.invoice.title"
+msgstr "Пополнение PR Point"
+
+msgid "topup.invoice.description"
+msgstr "{stars} ⭐ → {points} Points"
+
+msgid "topup.paid"
+msgstr "✅ Оплата получена: {stars} ⭐ зачислены как {points} Points."
+
+msgid "topup.payment_review"
+msgstr "Платёж получен, но требует проверки. Средства не будут списаны или зачислены повторно. Если баланс не обновился, напишите /paysupport."
+
+msgid "topup.error.unavailable"
+msgstr "Пополнение временно недоступно. Попробуйте позже."
+
+msgid "topup.error.invoice"
+msgstr "Не удалось создать счёт. Попробуйте позже или напишите /paysupport."
+
+msgid "topup.error.package_not_found"
+msgstr "Этот пакет больше недоступен."
+
+msgid "topup.error.user_not_found"
+msgstr "Аккаунт не найден."
+
+msgid "topup.error.user_not_eligible"
+msgstr "Ваш аккаунт сейчас не может пополнять баланс."
+
+msgid "topup.error.package_misconfigured"
+msgstr "Пакет настроен некорректно. Обратитесь в /paysupport."
+
+msgid "topup.precheckout.order_not_found"
+msgstr "Заказ не найден."
+
+msgid "topup.precheckout.owner_mismatch"
+msgstr "Этот счёт оформлен для другого аккаунта."
+
+msgid "topup.precheckout.already_paid"
+msgstr "Этот заказ уже оплачен."
+
+msgid "topup.precheckout.order_closed"
+msgstr "Этот заказ больше нельзя оплатить."
+
+msgid "topup.precheckout.expired"
+msgstr "Срок счёта истёк. Создайте новый заказ."
+
+msgid "topup.precheckout.data_mismatch"
+msgstr "Параметры оплаты не совпадают с заказом."
+
+msgid "topup.precheckout.user_ineligible"
+msgstr "Ваш аккаунт сейчас не может пополнять баланс."
+
+msgid "topup.precheckout.unavailable"
+msgstr "Проверка оплаты временно недоступна. Попробуйте позже."
+
+msgid "topup.status.created"
+msgstr "создан"
+
+msgid "topup.status.invoice_sent"
+msgstr "счёт отправлен"
+
+msgid "topup.status.pre_checkout_passed"
+msgstr "подтверждён"
+
+msgid "topup.status.paid"
+msgstr "оплачен"
+
+msgid "topup.status.failed"
+msgstr "не оплачен"
+
+msgid "topup.status.refund_pending"
+msgstr "возврат в обработке"
+
+msgid "topup.status.reconciling"
+msgstr "возврат проверяется"
+
+msgid "topup.status.refunded"
+msgstr "возвращён"
+
+msgid "topup.status.support_review"
+msgstr "на проверке"
+
+msgid "paysupport.title"
+msgstr "💬 Поддержка по платежам"
+
+msgid "paysupport.intro"
+msgstr "Здесь можно сообщить о проблеме с оплатой Stars."
+
+msgid "paysupport.how"
+msgstr "Опишите проблему и укажите номер заказа ниже. Поддержка проверит статус и ответит."
+
+msgid "paysupport.no_secrets"
+msgstr "Не отправляйте пароли, коды входа, данные карты или секретные ключи."
+
+msgid "paysupport.orders"
+msgstr "Ваши последние заказы:"
+
+msgid "paysupport.order"
+msgstr "• №{reference}: {stars} ⭐ → {points} Points, {status}, {date}"
+
+msgid "paysupport.empty"
+msgstr "Заказов на пополнение пока нет."
+
+msgid "paysupport.confirmation"
+msgstr "Возврат подтверждается только после ответа поддержки и фактического возврата Stars."
+
+msgid "notify.stars.paid"
+msgstr "Оплата получена: {stars} ⭐ зачислены как {points} Points. Заказ №{order_id}."
+
+msgid "notify.stars.refunded"
+msgstr "Возврат по заказу №{order_id} подтверждён: {stars} ⭐, списано {points} Points."

@@ -3,7 +3,7 @@
 **Status:** Approved design — implemented through Phase 6 for the Earn flows  
 **Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (5 December 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, reconciliation, all seven Earn task types, `task_attempts`, `task_submissions`, `task_completions`, and the cheque funding/claim/cancel/expiry workflow are implemented and tested against PostgreSQL 18.7. No Phase 6 or Phase 8 migration was required; the Phase 8 workflow uses the existing cheque schema. Stars, retention, and full moderation escalation *workflows* are not implemented. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
+**Implementation state (9 December 2026):** All 38 catalogued tables, native enums, constraints, indexes, ledger triggers, and seed rows exist in Alembic revision `596c41844c6d`, with the Phase 10 package/event migration `b3f6a1c9d2e4`. Wallet, double-entry ledger, idempotent posting, referral accrual/settlement, reconciliation, all seven Earn task types, `task_attempts`, `task_submissions`, `task_completions`, the cheque funding/claim/cancel/expiry workflow, and the Stars order/payment/refund/waiver workflow are implemented and tested against PostgreSQL 18.7. Retention and full moderation escalation *workflows* are not implemented. `campaign_status_events` is not implemented (ADR-063). Per-role database write privileges for the ledger are planned, not present.
 
 > This is the logical and physical baseline for implementation. Field names may be adjusted only if the invariants, indexes, constraints, and deletion policies in this document are preserved and the change is recorded in `docs/DECISIONS.md`.
 
@@ -1046,7 +1046,7 @@ Deletion policy: never delete.
 | `id` | `BIGINT` | PK, identity |
 | `order_id` | `BIGINT` | Nullable, FK `star_orders(id)` `ON DELETE RESTRICT` |
 | `update_id` | `BIGINT` | NOT NULL; diagnostic and delivery dedupe only |
-| `event_type` | `TEXT` | NOT NULL; `pre_checkout`, `successful_payment`, `refund`, `chargeback` |
+| `event_type` | `TEXT` | NOT NULL; `pre_checkout`, `successful_payment`, `refund`, `chargeback`, `anomaly` |
 | `charge_id` | `TEXT` | Nullable |
 | `safe_payload` | `JSONB` | NOT NULL, default `'{}'`; no secrets |
 | `created_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
@@ -1081,6 +1081,15 @@ INDEX (user_id, status, ends_at)
 Stacking policy (default): each qualifying paid order creates its own waiver row; the effective window is the union of active rows. No cap unless the owner configures one. A refund revokes only the unused future portion of the waiver from that order.
 
 Resolution policy (ADR-064): eligibility is evaluated at settlement against `settled_at`; the completion stores the applied rate and at most one `fee_waiver_id`. Starting an attempt never reserves waiver time. Because the default entitlement is a window rather than a single-use token, one waiver may discount several settlements inside its window; this is not double-spending. A capped entitlement would require an explicit counter and constraint added by migration.
+
+### 10.5 Phase 10 implementation notes
+
+- Migration `b3f6a1c9d2e4` seeds the initial `star_packages` rows (`stars_50`, `stars_100`, `stars_250`, `stars_500`, `stars_1000`) and widens `ck_payment_events_event_type_valid` to allow `anomaly`.
+- `star_orders.payload` is the immutable invoice lookup key. `telegram_payment_charge_id` stays nullable until settlement and is unique when present. The refund escrow account is linked by `refund_escrow_account_id`; the refund operation itself is linked from `star_refund_operations.order_id`.
+- `payment_events` stores `pre_checkout` results and `anomaly` codes with bounded safe payloads (amounts, prior status, reason code). It never stores a bot token, provider token, raw update object, or secret.
+- The successful-payment partial unique index is the final duplicate guard. `update_id` remains diagnostic only. Event insertion and the ledger posting share one transaction.
+- An order in `refund_pending` or `reconciling` has `refund_reserved_points`, `refund_escrow_account_id`, and (for `reconciling`) `reconciling_since`. A terminal refund clears the reservation and sets `refunded_at` and `refund_transaction_id`.
+- The Phase 10 tests use the real PostgreSQL schema, seed packages, and a fake Telegram gateway; no live Telegram token is used.
 
 ---
 

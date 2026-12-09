@@ -147,6 +147,14 @@ def stars_refund_key(order_id: int, operation_id: UUID) -> str:
     return f"stars_refund:{order_id}:{operation_id}"
 
 
+def stars_refund_reserve_key(order_id: int, operation_id: UUID) -> str:
+    return f"stars_refund_reserve:{order_id}:{operation_id}"
+
+
+def stars_refund_release_key(order_id: int, operation_id: UUID) -> str:
+    return f"stars_refund_release:{order_id}:{operation_id}"
+
+
 def referral_accrual_key(completion_id: int) -> str:
     return f"referral_accrual:{completion_id}"
 

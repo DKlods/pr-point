@@ -663,6 +663,46 @@ Ownership comes from real foreign keys, never from transaction metadata. Include
 
 **Consequences:** Changing thresholds affects future settlements; past completions are not recalculated. Deactivating a level does not erase a user's existing `current_level_id`. No financial or eligibility effect is attached to levels in Phase 9.
 
+### ADR-101 — Stars top-ups use immutable orders and an XTR invoice with one price
+
+**Decision:** A top-up order snapshots the user, package reference, Stars amount, Points amount, locale, opaque payload, and expiry before any invoice exists. The invoice is sent in the user's private chat with `currency="XTR"`, exactly one `LabeledPrice`, title/description within Telegram's limits, an opaque payload of at most 128 bytes, and no `provider_token`. Conversion is fixed integer arithmetic: `points_amount = stars_amount * points_per_star`, where `points_per_star` is the operator setting and defaults to 10. Orders expire after 30 minutes; the invoice itself is not reissued automatically.
+
+**Why:** Telegram's `successful_payment` can arrive late, twice, or after the process restarted. Only a durable, immutable order with a unique payload and a unique charge id lets the service prove which payment is being settled. Deriving Points from the live setting at settlement would let a policy change alter an already-issued invoice.
+
+**Consequences:** Changing a package or conversion rate affects new orders only. The payload is a stable lookup key and is never rendered. Package rows can be deactivated but not deleted while referenced. Decimals, fractional Points, withdrawals, peer-to-peer transfers, and direct balance updates are not exposed.
+
+### ADR-102 — Charge-id uniqueness is the hard settlement guard, not `update_id`
+
+**Decision:** `successful_payment` is the only normal credit entry. Settlement locks the order, verifies owner, `XTR`, exact Stars/Points amounts, charge presence, and charge uniqueness, then inserts a `successful_payment` event with a partial unique index on `charge_id` and posts the top-up ledger transaction in the same database transaction. A duplicate update or duplicate charge returns `duplicate=True` with `credited_points=0`. A charge used by another order, a second charge on a paid order, a conflicting amount/currency, an owner mismatch, or a payment arriving on a closed order records an inspectable anomaly and routes the order to `support_review` without crediting.
+
+**Why:** Telegram update ids are diagnostic only and may reset; they cannot identify money. The immutable payload, the unique charge id, the order row lock, and the ledger idempotency key are the real guards. Keeping event insertion, ledger posting, order transition, waiver creation, and outbox enqueue in one transaction makes crash retries atomic rather than compensating.
+
+**Consequences:** A genuinely paid order that arrived after the expiry worker failed it is credited only if it is still in a settlement-eligible state; `failed` and `support_review` are never auto-credited. Late payment inside the allowed states is credited with a durable anomaly so support can see the out-of-order delivery. `payment_clearing` is debited and the user's available balance credited by the exact Points amount.
+
+### ADR-103 — Refunds are a recoverable saga backed by `refund_escrow`
+
+**Decision:** A full refund locks the order, verifies `paid`, a stored charge id, and enough available Points, then posts `user_available −X` / `refund_escrow(order) +X` and records a UUID refund operation before any external call. A committed `sent` marker precedes `refundStarPayment`, which runs outside the database transaction. Confirmed success posts `refund_escrow −X` / `payment_clearing +X`, marks the order `refunded`, and revokes only the unused future waiver. A definitive rejection releases the reservation. A temporary or unknown outcome keeps the reservation and moves the order to `reconciling`; the worker uses `getStarTransactions` negative transactions as the only proof of success. Spent or insufficient Points route to `support_review` with no external call and no negative balance.
+
+**Why:** The external call cannot participate in a database transaction. Reserving first prevents a second refund and prevents spending the Points while the external result is unknown. Evidence-based reconciliation avoids blind retries that could double-refund. Only one non-terminal full-refund operation per order is allowed.
+
+**Consequences:** Unrelated users' escrow is never used to cover a refund. A partial refund is out of scope for Phase 10 and requires an audited adjustment. Uncertain refunds stay `reconciling` until Telegram evidence or manual support review resolves them. No admin refund UI is added in this phase; the saga is exposed as an application service for support tooling and tests.
+
+### ADR-104 — Fee waivers are granted on validated payment and revoked only forward
+
+**Decision:** A successful, validated top-up of at least `economy.waiver_min_stars` (default 50) creates one `fee_waivers` row starting at `paid_at` for `economy.waiver_hours` (default 24). The existing settlement path (ADR-064) resolves the active waiver at settlement; no retroactive rewrite of past settlements occurs. A confirmed refund revokes the waiver's unused future window but does not reverse waiver discounts already applied. If the order is rejected or credited to support review, no waiver is created.
+
+**Why:** The waiver is a marketing benefit tied to a real purchase, not to an invoice or pre-checkout. Granting at `paid_at` keeps the window honest even when the payment arrives late. Forward-only revocation avoids rewriting history and keeps the ledger immutable.
+
+**Consequences:** Multiple qualifying purchases create separate rows whose active windows union. Operators change the threshold and duration through settings. The grant is idempotent through the unique `source_order_id`.
+
+### ADR-105 — Payment support and history expose safe references only
+
+**Decision:** `/paysupport` explains how to report a payment problem, lists at most three recent orders using a non-secret reference such as `PS-<order_id>` and localized status, and tells the user what information to provide. It never asks for a bot token, charge id, payload, or other secret, and it never claims a refund was issued before Telegram confirms it. Transaction history includes top-ups and confirmed refunds once each, with a localized operation label, signed Points, date/time, status, and the same safe order reference; pending or failed orders are not shown as completed.
+
+**Why:** Support conversations are a high-risk place for social engineering and accidental secret leakage. Raw update ids, charge ids, payloads, and provider metadata are unnecessary for the user and unsafe to display. A single posted ledger projection keeps history consistent with the wallet.
+
+**Consequences:** `refund_reserve` and `refund_release` remain internal reclassification and are excluded from history. A confirmed `stars_refund` appears once with the negative amount and the order reference. The history ownership rules from ADR-099 are extended to a user's own `refund_escrow` so the refund leg is attributable without exposing another user's data.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

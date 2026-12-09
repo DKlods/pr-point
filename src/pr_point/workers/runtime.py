@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from pr_point.application.campaigns import finalize_pending_cancellations
 from pr_point.application.cheques import expire_due_cheques
 from pr_point.application.outbox import process_due_notifications
+from pr_point.application.payments import expire_due_star_orders, reconcile_due_refunds
 from pr_point.application.settlement import expire_due_attempts
 from pr_point.bot.app import build_bot
 from pr_point.bot.screens import submission_review_keyboard_from_params
@@ -17,6 +18,7 @@ from pr_point.core.config import ConfigurationError
 from pr_point.core.shutdown import install_stop_handlers
 from pr_point.infrastructure.db import Database
 from pr_point.infrastructure.notifications import BotNotificationSender
+from pr_point.infrastructure.payments import AiogramPaymentGateway
 from pr_point.infrastructure.redis import RedisClient
 
 if TYPE_CHECKING:
@@ -75,6 +77,15 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
                 cheques_expired = await expire_due_cheques(database.session_factory)
                 if cheques_expired:
                     logger.info("worker.cheques_expired count=%s", cheques_expired)
+                star_orders_expired = await expire_due_star_orders(database.session_factory)
+                if star_orders_expired:
+                    logger.info("worker.star_orders_expired count=%s", star_orders_expired)
+                if bot is not None:
+                    refunds_resolved = await reconcile_due_refunds(
+                        database.session_factory, AiogramPaymentGateway(bot)
+                    )
+                    if refunds_resolved:
+                        logger.info("worker.refunds_reconciled count=%s", refunds_resolved)
                 if sender is not None:
                     delivered = await process_due_notifications(database.session_factory, sender)
                     if delivered:

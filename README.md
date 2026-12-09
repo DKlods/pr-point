@@ -3,11 +3,7 @@
 Telegram bot for earn tasks, advertising campaigns, an internal Points economy,
 cheques, and Telegram Stars top-ups.
 
-This repository is at **Phase 1: repository and infrastructure skeleton**. It
-contains configuration, logging, process entry points, localization plumbing,
-Docker Compose for local PostgreSQL/Redis, and smoke tests. It intentionally
-contains **no business logic** yet: no wallet, tasks, campaigns, cheques,
-payments, referrals, moderation, or admin workflows.
+This repository is at **Phase 10: Telegram Stars top-ups and refunds**. It contains the bot entry points, PostgreSQL/Redis infrastructure, the wallet ledger, Earn task workflows, advertiser campaigns, cheques, the account/referral/levels surface, and Stars top-ups with refunds and fee waivers. Admin/support tooling, mandatory subscription checks, auto tasks, retention enforcement, and release hardening are not implemented yet. See [`PROGRESS.md`](PROGRESS.md) for the authoritative phase status.
 
 - Canonical requirements: [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
 - Architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)

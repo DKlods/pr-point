@@ -42,6 +42,20 @@ DEFAULT_CHEQUE_EXPIRY_DAYS = 30
 MAX_CHEQUE_EXPIRY_DAYS = 90
 CHEQUE_PAGE_SIZE = 5
 
+# Telegram Stars top-ups (Phase 10). An invoice is short lived; a payment that
+# arrives after the invoice expiry is still credited so Telegram never takes
+# Stars without delivering Points. The grace window bounds how long such a
+# late payment remains creditable before the order is failed by the worker.
+STAR_ORDER_TTL_MINUTES = 30
+STAR_PAYMENT_GRACE_HOURS = 24
+
+# Refunds are reconciled, never blindly retried. The worker checks uncertain
+# refunds after this delay and alerts after the attempt bound is reached.
+STAR_REFUND_RECONCILE_SECONDS = 15 * 60
+STAR_REFUND_MAX_RECONCILE_ATTEMPTS = 8
+STAR_REFUND_RECONCILE_PAGE_SIZE = 100
+STAR_REFUND_RECONCILE_MAX_PAGES = 3
+
 # Every inline callback carries an issue time. The bot uses these bounds for a
 # cheap early rejection, and the application service re-checks them against the
 # authoritative database clock before any financial or lifecycle mutation.

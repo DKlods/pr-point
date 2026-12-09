@@ -135,7 +135,9 @@ class Settings(BaseSettings):
     # Update types requested from Telegram. ``message_reaction`` is required for
     # automatic reaction tasks; removing it disables that mode instead of
     # silently accepting reaction tasks that can never be verified.
-    telegram_allowed_updates: str = "message,callback_query,my_chat_member,message_reaction"
+    telegram_allowed_updates: str = (
+        "message,callback_query,my_chat_member,message_reaction,pre_checkout_query"
+    )
 
     # Automatic Web App confirmation requires a live server-side integrator that
     # calls ``WebAppService.confirm``. Without it, Web App tasks are limited to
@@ -227,7 +229,13 @@ class Settings(BaseSettings):
     @field_validator("telegram_allowed_updates")
     @classmethod
     def _validate_allowed_updates(cls, value: str) -> str:
-        allowed = {"message", "callback_query", "my_chat_member", "message_reaction"}
+        allowed = {
+            "message",
+            "callback_query",
+            "my_chat_member",
+            "message_reaction",
+            "pre_checkout_query",
+        }
         items = [part.strip() for part in value.split(",") if part.strip()]
         if not items:
             raise ValueError("TELEGRAM_ALLOWED_UPDATES must contain at least one update type")

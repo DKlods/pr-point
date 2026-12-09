@@ -162,6 +162,10 @@ async def handle_nav(
             render_language(locale),
             reply_markup=language_keyboard(locale, callback.from_user.id),
         )
+    elif callback_data.screen == "topup":
+        from pr_point.bot.handlers.payments import edit_topup_home
+
+        await edit_topup_home(callback, user, session_factory, locale)
     elif callback_data.screen == "earn":
         from pr_point.bot.handlers.earn import edit_earn_home
 

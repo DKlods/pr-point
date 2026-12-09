@@ -1,7 +1,7 @@
 """Register all user-facing routers."""
 
-from aiogram import Dispatcher, Router
-from aiogram.filters import CommandStart, StateFilter
+from aiogram import Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart, StateFilter
 
 from pr_point.bot.callbacks import (
     AdvertiseCallback,
@@ -13,6 +13,7 @@ from pr_point.bot.callbacks import (
     HistoryCallback,
     LocaleCallback,
     NavCallback,
+    PayCallback,
     ReportReasonCallback,
     ReportSkipCallback,
     SubmissionReviewCallback,
@@ -24,7 +25,7 @@ from pr_point.bot.callbacks import (
 
 def setup_routers(dispatcher: Dispatcher) -> None:
     """Create fresh routers per dispatcher so tests can build several safely."""
-    from pr_point.bot.handlers import advertise, cheques, earn, menu, start
+    from pr_point.bot.handlers import advertise, cheques, earn, menu, payments, start
 
     start_router = Router(name="start")
     start_router.message.register(start.handle_start, CommandStart())
@@ -79,9 +80,17 @@ def setup_routers(dispatcher: Dispatcher) -> None:
         StateFilter(cheques.ChequeStates.waiting_value),
     )
 
+    payments_router = Router(name="payments")
+    payments_router.pre_checkout_query.register(payments.handle_pre_checkout_query)
+    payments_router.message.register(payments.handle_successful_payment, F.successful_payment)
+    payments_router.message.register(payments.handle_topup_command, Command("topup"))
+    payments_router.message.register(payments.handle_paysupport_command, Command("paysupport"))
+    payments_router.callback_query.register(payments.handle_pay_callback, PayCallback.filter())
+
     # /start and the stateful report handler must run before the catch-all menu.
     dispatcher.include_router(start_router)
     dispatcher.include_router(earn_router)
     dispatcher.include_router(advertise_router)
     dispatcher.include_router(cheque_router)
+    dispatcher.include_router(payments_router)
     dispatcher.include_router(menu_router)

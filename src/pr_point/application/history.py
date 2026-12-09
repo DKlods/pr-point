@@ -37,6 +37,7 @@ from pr_point.domain.enums import (
 from pr_point.domain.policies import HISTORY_PAGE_SIZE
 from pr_point.infrastructure.db.models.campaign import Campaign, Task
 from pr_point.infrastructure.db.models.cheque import Cheque
+from pr_point.infrastructure.db.models.payment import StarOrder
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt
 from pr_point.infrastructure.db.models.wallet import (
     LedgerEntry,
@@ -51,6 +52,8 @@ INTERNAL_OPERATION_TYPES: frozenset[LedgerOperationType] = frozenset(
     {
         LedgerOperationType.ATTEMPT_RESERVE,
         LedgerOperationType.ATTEMPT_RELEASE,
+        LedgerOperationType.REFUND_RESERVE,
+        LedgerOperationType.REFUND_RELEASE,
     }
 )
 
@@ -130,7 +133,23 @@ def _owned_account_ids(user_id: int):
             Cheque.creator_id == user_id,
         )
     )
-    return union(user_accounts, campaign_accounts, attempt_accounts, cheque_accounts)
+    star_refund_accounts = (
+        select(WalletAccount.id)
+        .join(StarOrder, StarOrder.id == WalletAccount.owner_id)
+        .where(
+            WalletAccount.owner_type == WalletOwnerType.STAR_ORDER,
+            WalletAccount.account_type == WalletAccountType.REFUND_ESCROW,
+            WalletAccount.currency == "PTS",
+            StarOrder.user_id == user_id,
+        )
+    )
+    return union(
+        user_accounts,
+        campaign_accounts,
+        attempt_accounts,
+        cheque_accounts,
+        star_refund_accounts,
+    )
 
 
 def _safe_reference(value: str) -> str:
@@ -157,6 +176,9 @@ def _reference_fields(
         # The code and deep link are never stored on the ledger. The internal
         # cheque id is the same non-secret reference used by the cheque screens.
         return "cheque", str(reference_id)
+    elif reference_type == "star_order":
+        # Payloads, Telegram charge ids, and update ids are never exposed.
+        return "order", str(reference_id)
     return None, None
 
 

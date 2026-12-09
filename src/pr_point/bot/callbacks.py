@@ -43,6 +43,7 @@ SCREENS: frozenset[str] = frozenset(
         "country",
         "advertise",
         "my_campaigns",
+        "topup",
     }
 )
 EARN_CATEGORIES: frozenset[str] = frozenset(
@@ -90,6 +91,7 @@ CHEQUE_ACTIONS: frozenset[str] = frozenset(
     {"home", "new", "list", "open", "cancel", "cancel_confirm", "back"}
 )
 CHEQUE_WIZARD_ACTIONS: frozenset[str] = frozenset({"back", "cancel", "confirm"})
+PAY_ACTIONS: frozenset[str] = frozenset({"home", "buy"})
 TASK_TYPE_VALUES: frozenset[str] = frozenset(task.value for task in SUPPORTED_TASK_TYPES)
 VERIFICATION_VALUES: frozenset[str] = frozenset({"automatic", "manual"})
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
@@ -202,6 +204,13 @@ class ChequeClaimCallback(CallbackData, prefix="cq"):
     issued: int
 
 
+class PayCallback(CallbackData, prefix="pay"):
+    action: str
+    package_id: int
+    owner: int
+    issued: int
+
+
 def issued_now() -> int:
     return int(time.time())
 
@@ -229,6 +238,27 @@ def locale_callback(locale: str, telegram_id: int, *, issued: int | None = None)
 def history_callback(page: int, telegram_id: int, *, issued: int | None = None) -> HistoryCallback:
     return HistoryCallback(
         page=max(1, page),
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def pay_callback(
+    action: str,
+    telegram_id: int,
+    *,
+    package_id: int = 0,
+    issued: int | None = None,
+) -> PayCallback:
+    if action not in PAY_ACTIONS:
+        raise ValueError(f"unknown pay action: {action}")
+    if package_id < 0:
+        raise ValueError("invalid package id")
+    if action == "buy" and package_id <= 0:
+        raise ValueError("a buy action requires a package id")
+    return PayCallback(
+        action=action,
+        package_id=package_id,
         owner=telegram_id,
         issued=issued_now() if issued is None else issued,
     )
@@ -492,6 +522,14 @@ def is_valid_history(
 ) -> bool:
     return callback.page >= 1 and _owned_and_fresh(
         callback.owner, callback.issued, actor_telegram_id, now
+    )
+
+
+def is_valid_pay(callback: PayCallback, actor_telegram_id: int, now: int | None = None) -> bool:
+    return (
+        callback.action in PAY_ACTIONS
+        and (callback.action != "buy" or callback.package_id > 0)
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
     )
 
 

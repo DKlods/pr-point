@@ -3,7 +3,7 @@
 **Status:** Approved design — ledger implemented through Phase 2; Earn settlement implemented through Phase 6  
 **Date:** 19 November 2026 (Phase 6 record added 30 November 2026)  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (7 December 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, campaign reservation/settlement/release for all seven Earn task types, cheque funding/claim/cancel/expiry, the account read model, posted-transaction history, configurable referral rates, and data-driven level assignment are implemented and tested against PostgreSQL 18.7. Stars and the multi-day retention hold are not implemented yet; their schema exists.
+**Implementation state (9 December 2026):** Integer fee/reward/referral formulas, wallet accounts, double-entry posting, idempotency, referral accrual/settlement, reconciliation, campaign reservation/settlement/release for all seven Earn task types, cheque funding/claim/cancel/expiry, the account read model, posted-transaction history, configurable referral rates, data-driven level assignment, and Telegram Stars top-ups/refunds with fee waivers are implemented and tested against PostgreSQL 18.7. The multi-day retention hold is not implemented yet; its schema exists.
 
 ---
 
@@ -649,6 +649,20 @@ Additional rules:
 - Sum of paid orders' `points_amount` should equal the negative magnitude of `payment_clearing` attributable to top-ups, adjusted for refunds and platform capital entries.
 - If platform capital is also posted through `payment_clearing`, maintain a metadata tag or separate clearing sub-account to keep reconciliation explainable. Phase 2 must choose and document the exact clearing sub-account structure.
 - Every order in `refund_pending` or `reconciling` older than the configured threshold raises an operational alert; it is never auto-refunded or silently dropped.
+
+### 11.4 Phase 10 implementation notes
+
+- Conversion is `points_amount = stars_amount * economy.points_per_star`; the default is 10 and the value is bounded to a positive integer. The order snapshots the result, so a later setting change never rewrites an existing order.
+- `stars_50`, `stars_100`, `stars_250`, `stars_500`, and `stars_1000` are seeded as the initial package set, with Points equal to `stars_amount * 10`. Operators may add or deactivate packages; referenced packages are not deleted.
+- Order expiry is 30 minutes (`STAR_ORDER_TTL_MINUTES`). Settlement still accepts a late `successful_payment` for an order in `created`, `invoice_sent`, or `pre_checkout_passed`, but records a durable `late_or_out_of_order_payment_credited` anomaly. Orders already `failed`, `support_review`, refunding, or refunded are never auto-credited.
+- The settlement transaction writes the `successful_payment` event, the balanced top-up ledger transaction, the `paid` transition, the optional waiver row, and the `stars.paid` outbox row atomically. A retry after a crash therefore re-runs the whole unit or none of it.
+- Duplicate `successful_payment` updates and duplicate charge ids return success without a second posting. A charge collision, second charge on a paid order, owner mismatch, `XTR`/amount mismatch, missing charge id, or closed-order payment records an `anomaly` event and moves the order to `support_review`. No anomaly path credits Points.
+- The top-up posting is `payment_clearing −Points` / `user_available +Points`, exactly once per `telegram_payment_charge_id`. The ledger idempotency key is derived from the charge id.
+- Refund reservation is `user_available −X` / `refund_escrow(order) +X`. Confirmed refund is `refund_escrow(order) −X` / `payment_clearing +X`. A rejected refund releases the escrow back to `user_available`, restoring `paid`. Reconciliation only accepts a Telegram `getStarTransactions` entry with a negative amount whose id equals the original charge id; the worker never guesses.
+- A refund requires the user to still hold the full purchased amount as available Points. If any part was spent or is otherwise unavailable, the order goes to `support_review` with no external call and no negative balance. Unrelated escrow is never swept.
+- Only one non-terminal full-refund operation is allowed per order. The operation id is a UUID and participates in the reserve/release idempotency keys. The external call is attempted only after the reservation and `sent` marker are committed.
+- A waived purchase grants one `fee_waivers` row from `paid_at` to `paid_at + economy.waiver_hours`, with the unique `source_order_id`. The existing settlement waiver resolution applies it. A confirmed refund revokes only the future unused portion; prior settlements are not rewritten.
+- Reconciliation views top-ups as the negative magnitude of `payment_clearing` attributable to `stars_topup` and refunds as the offsetting `stars_refund` postings. The sum of paid orders' Points minus confirmed refunds should explain the balance for the Stars sub-ledger.
 
 ---
 

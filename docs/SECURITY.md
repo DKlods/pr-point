@@ -3,7 +3,7 @@
 **Status:** Approved security model — partially implemented  
 **Date:** 19 November 2026  
 **Canonical source:** [`PR_Point_Technical_Specification_v1.1_EN.md`](../PR_Point_Technical_Specification_v1.1_EN.md)  
-**Implementation state (6 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, fail-closed Premium Boost checks, advertiser campaign preflight for target existence/access/admin rights, task-type URL validation, explicit verification-mode selection, cheque code HMAC lookup/AES-GCM storage with versioned HKDF-derived keys, and atomic row-locked cheque claims/refunds. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, invite-link encryption at rest, online re-encryption of already-stored cheque ciphertext, incident tooling, automatic submission escalation, and the multi-day retention hold.
+**Implementation state (9 December 2026):** Implemented: secret-free settings summary, log redaction, fail-closed startup checks, financial constraints/triggers, transaction boundaries, callback ownership/staleness checks, Redis rate limiting, channel/group verification, timed view-post confirmation with HMAC and database-clock freshness, personal-only reaction verification, manual screenshot review with owner/moderator authorization, Web App `initData` HMAC/nonce validation, fail-closed Premium Boost checks, advertiser campaign preflight for target existence/access/admin rights, task-type URL validation, explicit verification-mode selection, cheque code HMAC lookup/AES-GCM storage with versioned HKDF-derived keys, atomic row-locked cheque claims/refunds, and Telegram Stars top-ups with XTR invoices, pre-checkout validation, charge-id settlement guards, a `refund_escrow` refund saga, evidence-based refund reconciliation, fee waivers, and `/paysupport`. Not implemented: least-privilege database roles, a full admin/moderator authorization surface, invite-link encryption at rest, online re-encryption of already-stored cheque ciphertext, incident tooling, automatic submission escalation, the multi-day retention hold, and an admin/support refund UI.
 
 ---
 
@@ -583,3 +583,38 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Real-PostgreSQL concurrency tests cover last-activation, over-capacity, duplicate requests, claim vs cancel, and claim vs expiry, repeated three times.
 - Live Telegram deep-link/claim verification was **not executed**; no bot token was used for a live run and no live CI pass is claimed.
 - Per-hour per-user and per-hour per-cheque claim throttling remains future work. The current per-minute bucket is the only velocity control on claims.
+
+---
+
+## 18. Phase 10 security record — Telegram Stars
+
+### 18.1 Threat model and controls
+
+| Threat | Control |
+|---|---|
+| Credit without payment | Only a validated `successful_payment` posts a top-up; pre-checkout never credits |
+| Duplicate update or charge | Order row lock, partial unique index on successful-payment `charge_id`, ledger idempotency key derived from the charge id |
+| Reusing a valid charge on another order | Unique `telegram_payment_charge_id` and an explicit cross-order collision check that routes to `support_review` |
+| Wrong owner or wrong invoice data | Payload lookup is bound to the persisted user; owner, `XTR`, exact Stars amount, stored Points amount, and state are revalidated before credit |
+| Stale invoice | 30-minute order expiry; late payment is either explicitly credited with an anomaly in a settlement-eligible state or routed to review |
+| Forged callback (buy button) | `PayCallback` binds action, package id, Telegram owner id, and issue time; foreign or stale callbacks are rejected before any service call |
+| Unsafe invoice content | Title 1–32 characters, description 1–255 characters, payload 1–128 bytes, exactly one `LabeledPrice`, currency `XTR`, no `provider_token`; the adapter validates again |
+| Refund double-spend or double-call | Reservation in `refund_escrow`, UUID operation, unique open-operation constraint, committed `sent` marker before the external call |
+| Ambiguous refund outcome | Not retried blindly; `reconciling` retains the reservation and uses `getStarTransactions` negative entries matching the charge id as evidence |
+| Refund creating a negative balance | The service requires the full available amount; otherwise `support_review` with no external call and no unrelated escrow sweep |
+| Secret leakage in support/history | `/paysupport` and history render a `PS-<order_id>` reference and localized status only; no payload, charge id, token, or metadata |
+| Waiver fraud | Granted only inside the validated settlement transaction; unique `source_order_id`; refund revokes only the future unused window |
+
+### 18.2 Operational notes
+
+- All Telegram payment calls run after the relevant database transaction commits. Invoice sending happens after the order is durable; refund calls happen after the reservation and `sent` marker are durable.
+- `/paysupport` is a localized RU/EN entry point. It lists at most three recent orders, explains what to include in a report, and explicitly does not claim a refund before confirmation.
+- Expiry (`expire_due_star_orders`) and refund reconciliation (`reconcile_due_refunds`) run as worker jobs. Expiry only fails abandoned `created`/`invoice_sent` orders (and `pre_checkout_passed` after the grace window); it never touches paid or refunding orders.
+- No admin/support refund UI exists in Phase 10. The refund saga is an application service used by tests and future support tooling.
+- The fake gateway and real PostgreSQL concurrency tests cover duplicate delivery, charge collision, late payment, closed orders, waiver grant/revoke, insufficient balance, ambiguous refunds, and evidence-based reconciliation.
+
+### 18.3 Verification and limitations
+
+- Phase 10 tests use a real PostgreSQL schema and a fake Telegram gateway. No production bot token was read, logged, or committed; no live `sendInvoice`, `refundStarPayment`, or `getStarTransactions` call was executed.
+- Live Telegram payment, pre-checkout, refund, and `/paysupport` UX were **not executed**. The implementation and tests do not claim a live pass.
+- Partial refunds and manual support tooling are out of scope for Phase 10; such cases must remain in `support_review` until an audited admin flow exists.

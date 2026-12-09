@@ -232,6 +232,7 @@ def test_account_and_language_keyboards_have_back_and_cancel() -> None:
     account = account_keyboard(7002, "en")
     labels = [button.text for row in account.inline_keyboard for button in row]
     assert labels == [
+        "⭐ Top up",
         "🌐 Language",
         "📜 Transaction History",
         "👥 Referrals",
@@ -418,7 +419,7 @@ def test_dispatcher_registers_phase3_wiring() -> None:
     assert build_dispatcher(settings)["settings"] is settings
     configured = build_dispatcher(settings, session_factory=object())
     names = [router.name for router in configured.sub_routers]
-    assert names == ["start", "earn", "advertise", "cheques", "menu"]
+    assert names == ["start", "earn", "advertise", "cheques", "payments", "menu"]
 
 
 async def test_start_handler_replies_with_localized_menu(clean_db, session_factory) -> None:
