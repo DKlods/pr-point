@@ -1092,6 +1092,7 @@ Resolution policy (ADR-064): eligibility is evaluated at settlement against `set
 - The Phase 10 tests use the real PostgreSQL schema, seed packages, and a fake Telegram gateway; no live Telegram token is used.
 - The hardening pass needs no new migration. The unique `star_orders.payload` carries durable per-render request idempotency; `invoice_message_id` stays nullable while an order is claimed `invoice_sent` before the network call; `star_refund_operations.state` plus `created_at`/`last_attempt_at` distinguish an abandoned `reserved` claim from a `sent` call that may have happened.
 - `star_orders.points_amount` is the immutable settlement snapshot. Telegram is authoritative only for `stars_amount`, currency, and charge id; the conversion policy is read only for the live waiver threshold/hours.
+- `star_orders.invoice_message_id` is optional metadata, not a state machine input. It may remain null after an ambiguous send and may be filled later while the order is `invoice_sent`, `pre_checkout_passed`, or `paid`; filling it never changes the status and never overwrites a different stored value. No schema change is needed for the reliability correction.
 
 ---
 

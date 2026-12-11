@@ -375,21 +375,78 @@ class PaymentService:
         return True
 
     async def mark_invoice_sent(self, order_id: int, message_id: int) -> bool:
+        """Persist an invoice message id without regressing the order.
+
+        Telegram may deliver the invoice and the user may act on it before this
+        write commits, so the order can already be ``pre_checkout_passed`` or
+        ``paid``. The message id is therefore monotonic metadata: it may fill a
+        null slot in any live state, but it never changes the status and never
+        overwrites a different stored id.
+        """
         order = await self._lock_order_by_id(order_id)
         if order is None:
             raise PaymentError("order_not_found")
-        if order.status is StarOrderStatus.INVOICE_SENT:
-            if order.invoice_message_id is None:
-                order.invoice_message_id = message_id
-                await self.session.flush()
-                return True
+
+        if order.invoice_message_id is not None:
+            if order.invoice_message_id == message_id:
+                return False
+            await self._record_anomaly(
+                order_id=order.id,
+                update_id=0,
+                code="invoice_message_id_conflict",
+                stored_message_id=order.invoice_message_id,
+                received_message_id=message_id,
+                prior_status=order.status.value,
+            )
+            await self.session.flush()
             return False
-        if order.status is not StarOrderStatus.CREATED:
-            raise PaymentError("order_not_invoiceable")
-        order.status = StarOrderStatus.INVOICE_SENT
-        order.invoice_message_id = message_id
+
+        if order.status is StarOrderStatus.CREATED:
+            order.status = StarOrderStatus.INVOICE_SENT
+            order.invoice_message_id = message_id
+            await self.session.flush()
+            return True
+        if order.status in {
+            StarOrderStatus.INVOICE_SENT,
+            StarOrderStatus.PRE_CHECKOUT_PASSED,
+            StarOrderStatus.PAID,
+        }:
+            order.invoice_message_id = message_id
+            await self.session.flush()
+            return True
+
+        # A closed or refunding order must not be silently reopened by a late
+        # send response. Keep the status and leave an inspectable record.
+        await self._record_anomaly(
+            order_id=order.id,
+            update_id=0,
+            code="invoice_message_after_order_closed",
+            received_message_id=message_id,
+            prior_status=order.status.value,
+        )
         await self.session.flush()
-        return True
+        return False
+
+    async def mark_invoice_delivery_unknown(self, order_id: int, reason_code: str) -> None:
+        """Keep a possibly delivered invoice payable after an ambiguous send.
+
+        A transport failure is not evidence that Telegram rejected the invoice.
+        The claimed ``invoice_sent`` state is preserved with a null message id,
+        so a legitimate pre-checkout or payment can still complete. The order
+        expires through the normal lifecycle instead of being failed early.
+        """
+        order = await self._lock_order_by_id(order_id)
+        if order is None:
+            return
+        await self._record_anomaly(
+            order_id=order.id,
+            update_id=0,
+            code="invoice_delivery_unknown",
+            reason_code=reason_code[:80],
+            prior_status=order.status.value,
+            message_id_present=order.invoice_message_id is not None,
+        )
+        await self.session.flush()
 
     async def mark_invoice_failed(self, order_id: int, reason_code: str) -> None:
         order = await self._lock_order_by_id(order_id)

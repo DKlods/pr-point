@@ -609,11 +609,14 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 | Forwarded or reused invoice | Every invoice carries a non-empty URL-safe opaque `start_parameter`; payload, owner, amount, currency, and state are revalidated at pre-checkout and settlement; the parameter holds no secret |
 | Snapshot drift after a policy change | Settlement credits the persisted `order.points_amount`; the live conversion policy is not used for crediting, and a package value must equal the seeded baseline or the current policy |
 | Cross-order charge race | The losing event insert is re-read; same order is a zero-credit duplicate, a different order writes `successful_payment_charge_collision` and routes to `support_review` without touching the winner |
+| Ambiguous invoice send | Only `DEFINITIVE` rejection fails the order; timeout/transport/server/unexpected errors preserve `invoice_sent`, record `invoice_delivery_unknown`, keep the order payable, and never resend |
+| Invoice response arriving after payment | Message-id persistence fills only a null slot and never downgrades `pre_checkout_passed`/`paid`; same id is idempotent, a different id raises a durable `invoice_message_id_conflict` without overwriting |
 
 ### 18.2 Operational notes
 
 - All Telegram payment calls run after the relevant database transaction commits. Invoice sending happens after the order is durable; refund calls happen after the reservation and `sent` marker are durable.
 - Refund recovery runs before reconciliation in the worker. An order left `invoice_sent` with a null message id after a crash is handled as at-most-once by expiry/support, never by a blind resend; a `reserved` refund older than the grace window is claimed and executed once, while `sent`/`unknown` are resolved only from Telegram evidence.
+- An invoice send whose response is lost remains `invoice_sent` and payable. The user is told delivery is unconfirmed; repeating the same rendered callback returns the invoice-pending notice rather than sending again. Only expiry or an explicit new render changes the path.
 - `/paysupport` is a localized RU/EN entry point. It lists at most three recent orders, explains what to include in a report, and explicitly does not claim a refund before confirmation.
 - Expiry (`expire_due_star_orders`) and refund reconciliation (`reconcile_due_refunds`) run as worker jobs. Expiry only fails abandoned `created`/`invoice_sent` orders (and `pre_checkout_passed` after the grace window); it never touches paid or refunding orders.
 - No admin/support refund UI exists in Phase 10. The refund saga is an application service used by tests and future support tooling.
@@ -625,8 +628,15 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - Live Telegram payment, pre-checkout, refund, and `/paysupport` UX were **not executed**. The implementation and tests do not claim a live pass.
 - Partial refunds and manual support tooling are out of scope for Phase 10; such cases must remain in `support_review` until an audited admin flow exists.
 
-### 18.4 Hardening verification (12 December 2026)
+### 18.4 Hardening verification (11 December 2026)
 
 - Real-PostgreSQL concurrency tests exercise two workers recovering one abandoned `reserved` refund (exactly one claim/call), the 60-second grace window, a definitive rejection and an ambiguous outcome from recovery, an invalid reservation escalating without a call, settlement under a changed conversion policy, and a simultaneous cross-order charge collision where only the winner is credited.
 - Real-PostgreSQL/UI tests deliver one rendered buy callback repeatedly and concurrently, assert one order and at most one invoice, then assert a new render and a different package each create a new order. Adapter tests assert a non-empty URL-safe `start_parameter` and reject invalid values.
 - No live Telegram token, `sendInvoice`, `refundStarPayment`, or `getStarTransactions` call was involved. The start parameter is opaque and never rendered as a support/history reference.
+
+### 18.5 Invoice-dispatch reliability verification (11 December 2026)
+
+- Fake-gateway UI tests simulate Telegram accepting the invoice while the client receives an ambiguous network error, a definitive rejection, and an unexpected adapter exception. The ambiguous and unexpected cases keep `invoice_sent` with a null message id, write `invoice_delivery_unknown`, show the unconfirmed-delivery notice, and do not resend on repeated delivery.
+- A legitimate pre-checkout and a legitimate `successful_payment` processed after ambiguity both succeed; the order reaches `paid`, the charge id is preserved, the available balance is credited once, and a duplicate payment update adds no second successful-payment event or credit.
+- Real-PostgreSQL and handler-level race tests process pre-checkout and successful payment before the invoice message id is persisted. The final status remains `pre_checkout_passed` or `paid`, the message id is stored, the charge id is preserved, and no exception escapes. A conflicting second id is not overwritten and produces `invoice_message_id_conflict`.
+- Live Telegram behavior was not executed. The tests use a fake gateway against real PostgreSQL; no live `sendInvoice` result or user delivery was observed.

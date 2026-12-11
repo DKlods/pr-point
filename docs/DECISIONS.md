@@ -743,6 +743,22 @@ Ownership comes from real foreign keys, never from transaction metadata. Include
 
 **Consequences:** Forwarded invoices no longer present an independent reusable payment surface, and any start payload is validated again by the normal pre-checkout/order lookup. No schema change is needed.
 
+### ADR-111 — Ambiguous invoice delivery keeps a possibly delivered invoice payable
+
+**Decision:** A definitive Telegram rejection of `sendInvoice` marks the order `failed`, records the existing `invoice_send_failed` anomaly, and shows the localized creation failure. A temporary or unknown error — timeout, network reset, server error, or any unexpected adapter exception — does **not** prove rejection. The handler records `invoice_delivery_unknown` with the failure class, preserves the already-committed `invoice_sent` claim and a null message id, tells the user that delivery could not be confirmed and the invoice may still have arrived, and never retries `sendInvoice` or creates a second invoice. The order stays eligible for pre-checkout and `successful_payment`; if abandoned, the normal expiry job eventually fails it.
+
+**Why:** Telegram can accept and deliver an invoice while the bot loses the response. Treating every exception as rejection would reject a genuine pre-checkout for an invoice the user can see. Conversely, resending on uncertainty would break at-most-once dispatch and could double-bill. The two outcomes have different proof, so they must have different persistence.
+
+**Consequences:** An at-most-once send can still leave no invoice at all; that is handled by the user retrying from a new render, expiry, and support, never by an automatic second send. Ambiguity is visible as a durable payment event for operations. No schema change is required.
+
+### ADR-112 — Invoice message id persistence is monotonic across the payment race
+
+**Decision:** `mark_invoice_sent(order_id, message_id)` may fill a null `invoice_message_id` while the order is `invoice_sent`, `pre_checkout_passed`, or `paid`; for legacy direct callers it may still promote `created → invoice_sent`. It never changes an advanced status, never downgrades a paid or pre-checkout-passed order, and is idempotent for the same id. A different already-stored id records `invoice_message_id_conflict` and is not overwritten. A response arriving for a closed or refunding order records `invoice_message_after_order_closed` and does not reopen it.
+
+**Why:** Telegram can return the `sendInvoice` message id after the user has already passed pre-checkout or paid. Raising in that window would turn a successful send into an unhandled handler error even though the order is healthy. Making the id monotonic metadata separates “when did we learn the message id” from the financial state machine.
+
+**Consequences:** No new column or second state machine is needed. The handler no longer has to detect a race before persisting the id, and a conflicting or late id remains inspectable without changing the order status.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

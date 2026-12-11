@@ -1790,6 +1790,9 @@ msgstr "Points будут зачислены только после подтв�
 msgid "topup.invoice_pending"
 msgstr "Эта покупка уже обрабатывается. Проверьте сообщение со счётом или откройте экран пополнения снова."
 
+msgid "topup.invoice.unconfirmed"
+msgstr "Telegram не подтвердил доставку счёта. Счёт мог всё равно прийти — проверьте этот чат перед повторной попыткой."
+
 msgid "topup.invoice.title"
 msgstr "Пополнение PR Point"
 

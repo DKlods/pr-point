@@ -40,8 +40,10 @@ from pr_point.bot.screens import (
     render_topup,
     topup_keyboard,
 )
-from pr_point.domain.enums import StarOrderStatus
+from pr_point.core.i18n import translate
+from pr_point.domain.enums import StarOrderStatus, WalletAccountType, WalletOwnerType
 from pr_point.infrastructure.db.models.payment import PaymentEvent, StarOrder, StarPackage
+from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.payments import (
     AiogramPaymentGateway,
@@ -143,6 +145,19 @@ async def _first_package_id(session_factory: async_sessionmaker) -> int:
         ).scalar_one()
 
 
+async def _available_balance(session, user_id: int) -> int:
+    balance = (
+        await session.execute(
+            select(WalletAccount.balance).where(
+                WalletAccount.owner_type == WalletOwnerType.USER,
+                WalletAccount.owner_id == user_id,
+                WalletAccount.account_type == WalletAccountType.USER_AVAILABLE,
+            )
+        )
+    ).scalar_one_or_none()
+    return balance or 0
+
+
 class RecordingGateway:
     """FakeBot-backed adapter input; never touches the network."""
 
@@ -150,10 +165,12 @@ class RecordingGateway:
         self,
         *,
         send_error: Exception | None = None,
+        send_error_after_accept: Exception | None = None,
         refund_error: Exception | None = None,
         transactions: list[StarTransactionInfo] | None = None,
     ) -> None:
         self.send_error = send_error
+        self.send_error_after_accept = send_error_after_accept
         self.refund_error = refund_error
         self.transactions = transactions or []
         self.invoices: list[dict[str, object]] = []
@@ -172,6 +189,10 @@ class RecordingGateway:
                 "stars_amount": stars_amount,
             }
         )
+        if self.send_error_after_accept is not None:
+            # Telegram accepted the invoice but the client never saw the
+            # response. The fake still counts the delivery as attempted.
+            raise self.send_error_after_accept
         return 808
 
     async def answer_pre_checkout(self, query_id, *, ok, error_message=None) -> None:
@@ -185,6 +206,25 @@ class RecordingGateway:
 
     async def get_star_transactions(self, *, offset=0, limit=100):
         return self.transactions[offset : offset + limit]
+
+
+class RacingGateway(RecordingGateway):
+    """Delivers the invoice, then lets the user act before the send commits."""
+
+    def __init__(self, *, before_return, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.before_return = before_return
+
+    async def send_invoice(self, *, chat_id, title, description, payload, stars_amount) -> int:
+        message_id = await super().send_invoice(
+            chat_id=chat_id,
+            title=title,
+            description=description,
+            payload=payload,
+            stars_amount=stars_amount,
+        )
+        await self.before_return(self, payload)
+        return message_id
 
 
 class FakeBot:
@@ -339,13 +379,13 @@ async def test_pay_callback_rejects_foreign_or_stale_owner(
     assert callback.message.answers, "the persistent menu must be refreshed"
 
 
-async def test_pay_callback_reports_invoice_failure_and_closes_order(
+async def test_pay_callback_reports_definitive_invoice_rejection_and_closes_order(
     clean_db: None, session_factory: async_sessionmaker
 ) -> None:
     async with UnitOfWork(session_factory) as uow:
         user = await make_user(uow.session, 32003)
     gateway = RecordingGateway(
-        send_error=PaymentGatewayError(PaymentFailure.TEMPORARY, method="sendInvoice")
+        send_error=PaymentGatewayError(PaymentFailure.DEFINITIVE, method="sendInvoice")
     )
     callback = FakeCallback(32003)
     package_id = await _first_package_id(session_factory)
@@ -358,12 +398,306 @@ async def test_pay_callback_reports_invoice_failure_and_closes_order(
         locale=LOCALE_EN,
         payment_gateway=gateway,
     )
-    assert callback.answers[-1][1] is True
+    assert callback.answers[-1] == (translate("topup.error.invoice", locale=LOCALE_EN), True)
+    assert gateway.invoices == []
     async with session_factory() as session:
         order = (
             await session.execute(select(StarOrder).where(StarOrder.user_id == user.id))
         ).scalar_one()
         assert order.status is StarOrderStatus.FAILED
+        assert order.invoice_message_id is None
+        anomaly = (
+            await session.execute(
+                select(PaymentEvent).where(
+                    PaymentEvent.order_id == order.id,
+                    PaymentEvent.event_type == "anomaly",
+                )
+            )
+        ).scalar_one()
+        assert anomaly.safe_payload["code"] == "invoice_send_failed"
+        assert anomaly.safe_payload["detail"] == PaymentFailure.DEFINITIVE.value
+
+
+async def test_ambiguous_invoice_delivery_stays_payable_and_credits_once(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32013)
+    package_id = await _first_package_id(session_factory)
+    gateway = RecordingGateway(
+        send_error_after_accept=PaymentGatewayError(PaymentFailure.TEMPORARY, method="sendInvoice")
+    )
+    callback_data = pay_callback("buy", user.telegram_id, package_id=package_id, request="aaaaaaaa")
+
+    await handle_pay_callback(
+        FakeCallback(user.telegram_id),
+        callback_data,
+        user=FakeUser(user.id, user.telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+
+    # Telegram accepted the invoice but the response was lost. Exactly one
+    # invoice was attempted and the order stays payable.
+    assert len(gateway.invoices) == 1
+    invoice_payload = gateway.invoices[0]["payload"]
+    async with session_factory() as session:
+        order = (
+            await session.execute(select(StarOrder).where(StarOrder.payload == invoice_payload))
+        ).scalar_one()
+        order_id = order.id
+        order_stars = order.stars_amount
+        assert order.status is StarOrderStatus.INVOICE_SENT
+        assert order.invoice_message_id is None
+        anomalies = list(
+            (
+                await session.execute(
+                    select(PaymentEvent).where(
+                        PaymentEvent.order_id == order_id,
+                        PaymentEvent.event_type == "anomaly",
+                    )
+                )
+            ).scalars()
+        )
+        assert [event.safe_payload["code"] for event in anomalies] == ["invoice_delivery_unknown"]
+        assert anomalies[0].safe_payload["reason_code"] == PaymentFailure.TEMPORARY.value
+
+    # A repeated delivery of the same rendered action must not send again.
+    repeated_callback = FakeCallback(user.telegram_id)
+    await handle_pay_callback(
+        repeated_callback,
+        callback_data,
+        user=FakeUser(user.id, user.telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+    assert len(gateway.invoices) == 1
+    assert repeated_callback.answers[-1] == (
+        translate("topup.invoice_pending", locale=LOCALE_EN),
+        True,
+    )
+
+    # The delivered-but-unconfirmed invoice is still legitimate.
+    query = FakePreCheckoutQuery(
+        query_id="ambiguous-query",
+        payload=str(invoice_payload),
+        total_amount=order_stars,
+        telegram_id=user.telegram_id,
+    )
+    await handle_pre_checkout_query(
+        query,
+        session_factory=session_factory,
+        payment_gateway=gateway,
+        event_update=FakeUpdate(801),
+    )
+    assert gateway.answers[-1] == ("ambiguous-query", True, None)
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order_id)
+        assert stored.status is StarOrderStatus.PRE_CHECKOUT_PASSED
+
+    payment = FakeSuccessfulPayment(payload=str(invoice_payload), charge_id="charge-ambiguous-1")
+    message = FakeMessage(from_user=FakeTelegramUser(user.telegram_id), successful_payment=payment)
+    await handle_successful_payment(
+        message,
+        user=FakeUser(user.id, user.telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        event_update=FakeUpdate(802),
+    )
+    assert message.answers and "500" in message.answers[0][0]
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order_id)
+        assert stored.status is StarOrderStatus.PAID
+        assert stored.invoice_message_id is None
+        assert stored.telegram_payment_charge_id == "charge-ambiguous-1"
+        assert await _available_balance(session, user.id) == 500
+        credited = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert credited == 1
+
+    # A duplicate successful payment never credits twice.
+    duplicate_message = FakeMessage(
+        from_user=FakeTelegramUser(user.telegram_id), successful_payment=payment
+    )
+    await handle_successful_payment(
+        duplicate_message,
+        user=FakeUser(user.id, user.telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        event_update=FakeUpdate(803),
+    )
+    assert duplicate_message.answers == []
+    async with session_factory() as session:
+        assert await _available_balance(session, user.id) == 500
+        credited = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert credited == 1
+
+
+async def test_handler_persists_message_id_after_pre_checkout_race(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32015)
+    package_id = await _first_package_id(session_factory)
+    telegram_id = user.telegram_id
+
+    async def before_return(racing, payload) -> None:
+        query = FakePreCheckoutQuery(
+            query_id="race-precheckout",
+            payload=str(payload),
+            total_amount=50,
+            telegram_id=telegram_id,
+        )
+        await handle_pre_checkout_query(
+            query,
+            session_factory=session_factory,
+            payment_gateway=racing,
+            event_update=FakeUpdate(901),
+        )
+        assert racing.answers[-1] == ("race-precheckout", True, None)
+
+    gateway = RacingGateway(before_return=before_return)
+    callback = FakeCallback(telegram_id)
+    await handle_pay_callback(
+        callback,
+        pay_callback("buy", telegram_id, package_id=package_id, request="cccccccc"),
+        user=FakeUser(user.id, telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+
+    assert len(gateway.invoices) == 1
+    assert callback.message.edited
+    async with session_factory() as session:
+        order = (
+            await session.execute(select(StarOrder).where(StarOrder.user_id == user.id))
+        ).scalar_one()
+        assert order.status is StarOrderStatus.PRE_CHECKOUT_PASSED
+        assert order.invoice_message_id == 808
+
+
+async def test_handler_persists_message_id_after_successful_payment_race(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32016)
+    package_id = await _first_package_id(session_factory)
+    telegram_id = user.telegram_id
+    payment = FakeSuccessfulPayment(payload="pending", charge_id="charge-handler-race")
+
+    async def before_return(racing, payload) -> None:
+        payment.invoice_payload = str(payload)
+        message = FakeMessage(from_user=FakeTelegramUser(telegram_id), successful_payment=payment)
+        await handle_successful_payment(
+            message,
+            user=FakeUser(user.id, telegram_id),
+            session_factory=session_factory,
+            locale=LOCALE_EN,
+            event_update=FakeUpdate(902),
+        )
+        assert message.answers and "500" in message.answers[0][0]
+
+    gateway = RacingGateway(before_return=before_return)
+    callback = FakeCallback(telegram_id)
+    await handle_pay_callback(
+        callback,
+        pay_callback("buy", telegram_id, package_id=package_id, request="dddddddd"),
+        user=FakeUser(user.id, telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+
+    assert len(gateway.invoices) == 1
+    assert callback.message.edited
+    async with session_factory() as session:
+        order = (
+            await session.execute(select(StarOrder).where(StarOrder.user_id == user.id))
+        ).scalar_one()
+        assert order.status is StarOrderStatus.PAID
+        assert order.invoice_message_id == 808
+        assert order.telegram_payment_charge_id == "charge-handler-race"
+        assert await _available_balance(session, user.id) == 500
+        credited = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert credited == 1
+
+    duplicate_message = FakeMessage(
+        from_user=FakeTelegramUser(telegram_id), successful_payment=payment
+    )
+    await handle_successful_payment(
+        duplicate_message,
+        user=FakeUser(user.id, telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        event_update=FakeUpdate(903),
+    )
+    assert duplicate_message.answers == []
+    async with session_factory() as session:
+        assert await _available_balance(session, user.id) == 500
+
+
+async def test_unexpected_invoice_error_keeps_order_claim_alive(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32014)
+    package_id = await _first_package_id(session_factory)
+    gateway = RecordingGateway(send_error_after_accept=RuntimeError("adapter crashed"))
+
+    callback = FakeCallback(user.telegram_id)
+    await handle_pay_callback(
+        callback,
+        pay_callback("buy", user.telegram_id, package_id=package_id, request="bbbbbbbb"),
+        user=FakeUser(user.id, user.telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+
+    assert len(gateway.invoices) == 1
+    assert callback.answers[-1] == (
+        translate("topup.invoice.unconfirmed", locale=LOCALE_EN),
+        True,
+    )
+    async with session_factory() as session:
+        order = (
+            await session.execute(select(StarOrder).where(StarOrder.user_id == user.id))
+        ).scalar_one()
+        assert order.status is StarOrderStatus.INVOICE_SENT
+        assert order.invoice_message_id is None
+        anomalies = list(
+            (
+                await session.execute(
+                    select(PaymentEvent).where(
+                        PaymentEvent.order_id == order.id,
+                        PaymentEvent.event_type == "anomaly",
+                    )
+                )
+            ).scalars()
+        )
+        assert [event.safe_payload["code"] for event in anomalies] == ["invoice_delivery_unknown"]
+        assert anomalies[0].safe_payload["reason_code"] == "unexpected"
 
 
 async def test_pre_checkout_handler_accepts_then_rejects_mismatch(

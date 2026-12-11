@@ -396,6 +396,126 @@ async def test_duplicate_successful_payment_never_double_credits(
         assert count == 1
 
 
+async def test_invoice_message_id_fills_after_pre_checkout_race(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31020)
+    package_id = await _first_package_id(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        order = await PaymentService(uow.session).create_order(user.id, package_id)
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).claim_invoice_dispatch(order.order_id) is True
+
+    # The user acts on the delivered invoice before the send response commits.
+    async with UnitOfWork(session_factory) as uow:
+        decision = await PaymentService(uow.session).prepare_pre_checkout(
+            payload=order.payload,
+            currency="XTR",
+            total_amount=order.stars_amount,
+            telegram_user_id=order.telegram_id,
+            update_id=501,
+        )
+    assert decision.ok is True
+
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).mark_invoice_sent(order.order_id, 909) is True
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.PRE_CHECKOUT_PASSED
+        assert stored.invoice_message_id == 909
+
+
+async def test_invoice_message_id_fills_after_successful_payment_race_without_second_credit(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31021)
+    package_id = await _first_package_id(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        order = await PaymentService(uow.session).create_order(user.id, package_id)
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).claim_invoice_dispatch(order.order_id) is True
+
+    paid = await _settle(session_factory, order, charge_id="charge-message-race", update_id=601)
+    assert paid.credited_points == 500
+
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).mark_invoice_sent(order.order_id, 910) is True
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.PAID
+        assert stored.telegram_payment_charge_id == "charge-message-race"
+        assert stored.invoice_message_id == 910
+        assert await _balance(session, user.id) == 500
+        count = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert count == 1
+
+    duplicate = await _settle(
+        session_factory, order, charge_id="charge-message-race", update_id=602
+    )
+    assert duplicate.duplicate is True
+    assert duplicate.credited_points == 0
+    async with session_factory() as session:
+        assert await _balance(session, user.id) == 500
+        count = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert count == 1
+
+
+async def test_conflicting_invoice_message_id_is_durable_and_not_overwritten(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31022)
+    package_id = await _first_package_id(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        order = await PaymentService(uow.session).create_order(user.id, package_id)
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).claim_invoice_dispatch(order.order_id) is True
+
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).mark_invoice_sent(order.order_id, 111) is True
+    async with UnitOfWork(session_factory) as uow:
+        # Same id is an idempotent no-op; a different id never overwrites.
+        assert await PaymentService(uow.session).mark_invoice_sent(order.order_id, 111) is False
+    async with UnitOfWork(session_factory) as uow:
+        assert await PaymentService(uow.session).mark_invoice_sent(order.order_id, 222) is False
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.INVOICE_SENT
+        assert stored.invoice_message_id == 111
+        anomalies = list(
+            (
+                await session.execute(
+                    select(PaymentEvent).where(
+                        PaymentEvent.order_id == order.order_id,
+                        PaymentEvent.event_type == "anomaly",
+                    )
+                )
+            ).scalars()
+        )
+        assert [event.safe_payload["code"] for event in anomalies] == [
+            "invoice_message_id_conflict"
+        ]
+        assert anomalies[0].safe_payload["stored_message_id"] == 111
+        assert anomalies[0].safe_payload["received_message_id"] == 222
+
+
 async def test_concurrent_duplicate_delivery_credits_once(
     clean_db: None, session_factory: async_sessionmaker
 ) -> None:

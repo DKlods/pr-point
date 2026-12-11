@@ -672,6 +672,13 @@ Additional rules:
 - **Request idempotency is durable.** Each rendered buy callback has a per-render request token. Order creation locks the buyer row briefly and derives a deterministic opaque payload from `(user, package, request)`, so the unique payload constraint makes repeated/concurrent delivery of one rendered action return one order. The invoice dispatch is claimed as `created → invoice_sent` in a committed transaction before the network call, so a duplicate cannot send a second invoice. A new render, a new package, or a purchase after completion/expiry still creates a new order. No Redis or in-memory-only lock is relied on.
 - **Forwarded invoices.** Every invoice carries a non-empty URL-safe opaque `start_parameter` (defaulting to the order payload). Telegram no longer leaves a reusable active Pay button on forwarded copies. Ownership and payload validation at pre-checkout/settlement are unchanged; the start parameter carries no secret.
 
+### 11.6 Invoice dispatch reliability
+
+- **Definitive rejection.** A `DEFINITIVE` `sendInvoice` failure marks the order `failed`, records `invoice_send_failed`, and shows the localized creation failure. No invoice exists.
+- **Temporary or unknown result.** A timeout, network/server error, or unexpected adapter error does not prove rejection. The already-claimed `invoice_sent` state and null message id are preserved, `invoice_delivery_unknown` is recorded, and the user is told delivery could not be confirmed and the invoice may still have arrived. No automatic retry or second invoice is attempted. Pre-checkout and `successful_payment` remain valid for that order, and expiry remains the only automatic closure path.
+- **Monotonic message id.** The send response may arrive after the order has advanced. Persisting it may fill a null id in `invoice_sent`, `pre_checkout_passed`, or `paid`, but never changes that status. A same-id retry is an idempotent no-op; a different stored id records `invoice_message_id_conflict` without overwriting; a closed-order response records `invoice_message_after_order_closed` without reopening the order.
+- **Financial effect.** Nothing in this correction posts Points, releases escrow, or changes charge-id uniqueness. A later legitimate payment still settles exactly once, and a duplicate update remains a zero-credit duplicate.
+
 ---
 
 ## 12. Refunds, compensating entries, and ledger validation

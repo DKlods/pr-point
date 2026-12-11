@@ -210,14 +210,32 @@ async def handle_pay_callback(
             exc.failure.value,
         )
         async with UnitOfWork(session_factory) as uow:
-            await PaymentService(uow.session).mark_invoice_failed(order.order_id, exc.failure.value)
-        await callback.answer(translate("topup.error.invoice", locale=locale), show_alert=True)
+            service = PaymentService(uow.session)
+            if exc.definitive:
+                # Telegram definitely rejected the invoice: no delivery exists.
+                await service.mark_invoice_failed(order.order_id, exc.failure.value)
+            else:
+                # A timeout or server error does not prove rejection. Keep the
+                # claimed invoice_sent state so a delivered invoice can still be
+                # paid; never resend automatically.
+                await service.mark_invoice_delivery_unknown(order.order_id, exc.failure.value)
+        if exc.definitive:
+            await callback.answer(translate("topup.error.invoice", locale=locale), show_alert=True)
+        else:
+            await callback.answer(
+                translate("topup.invoice.unconfirmed", locale=locale), show_alert=True
+            )
         return
     except Exception:
         logger.exception("payment.invoice_unexpected order_id=%s", order.order_id)
         async with UnitOfWork(session_factory) as uow:
-            await PaymentService(uow.session).mark_invoice_failed(order.order_id, "unexpected")
-        await callback.answer(translate("topup.error.invoice", locale=locale), show_alert=True)
+            # An unexpected adapter error is also an uncertain delivery result.
+            await PaymentService(uow.session).mark_invoice_delivery_unknown(
+                order.order_id, "unexpected"
+            )
+        await callback.answer(
+            translate("topup.invoice.unconfirmed", locale=locale), show_alert=True
+        )
         return
 
     async with UnitOfWork(session_factory) as uow:

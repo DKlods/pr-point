@@ -978,8 +978,12 @@ sequenceDiagram
     P->>DB: BEGIN; claim created -> invoice_sent (message id still null); COMMIT
     alt claim won
         P->>TG: sendInvoice(currency=XTR, one price item, payload, start_parameter) [no open TX]
-        TG-->>P: message
-        P->>DB: status=invoice_sent; store message id
+        alt definitive rejection
+            P->>DB: status=failed; anomaly invoice_send_failed
+        else delivered or ambiguous
+            Note over P,DB: timeout/unknown keeps invoice_sent and null message id; anomaly invoice_delivery_unknown
+            P->>DB: fill message id when returned; never change an advanced status or overwrite an id
+        end
     else duplicate delivery or already sent
         P-->>U: invoice already pending; no second invoice
     end
@@ -1072,6 +1076,8 @@ Rules:
 - `reserved` proves no external call was initiated; `sent` means one may have happened. Only aged `reserved` operations are recovered and claimed `reserved → sent` under the order row lock before the call. `sent`/`unknown` are reconciled from evidence, never re-called blindly.
 - Recovery verifies the reservation against the immutable order (full amount, charge snapshot, order-owned funded escrow, existing owner). Any mismatch escalates to `support_review` in a durable transaction without using another account's escrow.
 - One rendered buy action maps to one durable order through the unique payload; the invoice dispatch is claimed before the network call, so duplicate delivery sends at most one invoice. A new render still creates a new order.
+- A definitive `sendInvoice` rejection fails the order. A timeout, transport/server error, or unexpected adapter error keeps the claimed `invoice_sent` state with a null message id, records `invoice_delivery_unknown`, and remains payable; there is no automatic resend. Abandoned orders still expire through the normal lifecycle.
+- The message id is monotonic metadata: it may fill a null slot in `invoice_sent`, `pre_checkout_passed`, or `paid`, never changes an advanced status, never overwrites a different stored id, and records a durable anomaly for conflicts or closed-order responses.
 - Settlement uses the stored `order.points_amount`. The Telegram Stars amount, currency, charge id, owner, and state are validated; the live conversion policy is not used to recompute credited Points.
 
 ---

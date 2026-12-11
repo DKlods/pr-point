@@ -1790,6 +1790,9 @@ msgstr "Points are credited only after a confirmed payment. /paysupport is the p
 msgid "topup.invoice_pending"
 msgstr "This purchase is already being processed. Check the invoice message or open the top-up screen again."
 
+msgid "topup.invoice.unconfirmed"
+msgstr "Telegram did not confirm invoice delivery. The invoice may still have arrived — check this chat before trying again."
+
 msgid "topup.invoice.title"
 msgstr "PR Point top-up"
 

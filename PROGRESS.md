@@ -2,8 +2,8 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 10 complete (Telegram Stars top-ups and refunds); Phase 11 not started
-**Last updated:** 9 December 2026
+**Current phase:** Phase 10 complete (Telegram Stars top-ups and refunds, including invoice-dispatch reliability); Phase 11 not started
+**Last updated:** 11 December 2026
 
 > Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics. Phase 9 adds the account referral dashboard, an ownership-aware transaction history, and a data-driven Levels & Benefits screen. Its correction pass broadens history to all user-owned financial activity with a documented per-operation projection, removes the level-code whitelist, and adds full RU/EN copy. Live Telegram smoke verification for Phase 9 was not performed.
 
@@ -1302,7 +1302,7 @@ Base commit `ab9345c`; this pass is additive and does not rewrite history.
 - **Callback and invoice idempotency.** `PayCallback.request` is an 8-hex per-render token. `create_order` locks the buyer row and derives a deterministic payload from `(user, package, request)`; the unique payload constraint makes repeated/concurrent delivery of one render return the same order (`reused=True`). The handler claims `created → invoice_sent` (null message id) in a committed transaction before `sendInvoice`, so a duplicate gets `topup.invoice_pending` and no second invoice. A new render, a different package, or a purchase after completion/expiry still creates a new order. No Redis or in-memory-only lock is used.
 - **Forwarded invoices.** The adapter requires a non-empty `^[A-Za-z0-9_-]{1,64}$` `start_parameter`, defaulting to the opaque order payload, and passes it to `send_invoice`. No secret is included; payload/owner/amount/state checks are unchanged.
 
-Verification (12 December 2026, Python 3.14.10):
+Verification (11 December 2026, Python 3.14.10):
 
 | Check | Result |
 |---|---|
@@ -1317,3 +1317,29 @@ Verification (12 December 2026, Python 3.14.10):
 | `uv lock --check` | passed |
 
 The 482 total is the previous 473 plus 9 hardening tests. No existing assertion was weakened. Live Telegram `sendInvoice`, pre-checkout, payment, refund, `getStarTransactions`, and `/paysupport` remain **untested live**; this pass used a fake gateway against real PostgreSQL/Redis and does not claim a live pass.
+
+### 23.7 Invoice-dispatch reliability correction (11 December 2026)
+
+**Status:** complete; live Telegram delivery not observed.
+
+- **Definitive versus ambiguous errors.** `handle_pay_callback` now branches on the adapter classification. A `DEFINITIVE` `sendInvoice` rejection marks the order `failed`, records `invoice_send_failed`, and shows the localized creation failure. A `TEMPORARY`, `UNKNOWN`, or unexpected adapter exception is treated as uncertain delivery: the claimed `invoice_sent` state and null `invoice_message_id` are preserved, `invoice_delivery_unknown` is recorded, and the user is told that delivery could not be confirmed and the invoice may still have arrived. No automatic retry occurs.
+- **Ambiguously delivered invoice remains payable.** Because the order stays `invoice_sent`, a legitimate pre-checkout is accepted and a legitimate `successful_payment` settles normally. The tests verify one 500-Point credit and no second event or credit on a duplicate update. A repeated callback delivery for the same rendered action returns `topup.invoice_pending` and sends no second invoice. Abandoned orders still expire through the existing worker.
+- **Monotonic message-id persistence.** `mark_invoice_sent` may fill a null id while the order is `invoice_sent`, `pre_checkout_passed`, or `paid`; it preserves the current status and never downgrades to `invoice_sent`. A same-id retry is an idempotent no-op. A different stored id is not overwritten and records `invoice_message_id_conflict`. A response for a closed or refunding order records `invoice_message_after_order_closed` without reopening it.
+- **No schema change.** `invoice_message_id` remains nullable metadata. The order, charge-id, payment-event, ledger, and refund constraints are unchanged.
+
+Verification (11 December 2026, Python 3.14.10):
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **489 passed** in 166.82 s |
+| New invoice-ambiguity tests | 2 passed (ambiguous network result stays payable; unexpected adapter error keeps the claim) plus a definitive-rejection assertion |
+| New message-id race tests | 3 PostgreSQL tests (pre-checkout advance, paid advance with no second credit, conflicting id) and 2 handler-level race tests (pre-checkout and payment before id persistence) |
+| Phase 10 focused suite | 54 passed |
+| Phase 9 history/levels regressions | 12 passed |
+| New focused tests repeated 3× | passed every run |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` / `ruff format --check .` | passed |
+| RU/EN Babel compile | passed |
+| `uv lock --check` | passed |
+
+Live Telegram `sendInvoice` delivery, pre-checkout, payment, refund, `getStarTransactions`, and `/paysupport` were **not executed**. The correction was verified with a fake gateway against real PostgreSQL and Redis; it does not claim a live pass.
