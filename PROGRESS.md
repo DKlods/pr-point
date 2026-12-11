@@ -1320,7 +1320,7 @@ The 482 total is the previous 473 plus 9 hardening tests. No existing assertion 
 
 ### 23.7 Invoice-dispatch reliability correction (11 December 2026)
 
-**Status:** complete; live Telegram delivery not observed.
+**Status:** complete; Phase 10 remains complete after this correction pass; Phase 11 not started. Live Telegram delivery not observed.
 
 - **Definitive versus ambiguous errors.** `handle_pay_callback` now branches on the adapter classification. A `DEFINITIVE` `sendInvoice` rejection marks the order `failed`, records `invoice_send_failed`, and shows the localized creation failure. A `TEMPORARY`, `UNKNOWN`, or unexpected adapter exception is treated as uncertain delivery: the claimed `invoice_sent` state and null `invoice_message_id` are preserved, `invoice_delivery_unknown` is recorded, and the user is told that delivery could not be confirmed and the invoice may still have arrived. No automatic retry occurs.
 - **Ambiguously delivered invoice remains payable.** Because the order stays `invoice_sent`, a legitimate pre-checkout is accepted and a legitimate `successful_payment` settles normally. The tests verify one 500-Point credit and no second event or credit on a duplicate update. A repeated callback delivery for the same rendered action returns `topup.invoice_pending` and sends no second invoice. Abandoned orders still expire through the existing worker.
@@ -1341,5 +1341,6 @@ Verification (11 December 2026, Python 3.14.10):
 | `ruff check .` / `ruff format --check .` | passed |
 | RU/EN Babel compile | passed |
 | `uv lock --check` | passed |
+| CI | [run 48882842054](https://github.com/DKlods/pr-point/actions/runs/48882842054) — success (implementation commit `75b8b18`) |
 
 Live Telegram `sendInvoice` delivery, pre-checkout, payment, refund, `getStarTransactions`, and `/paysupport` were **not executed**. The correction was verified with a fake gateway against real PostgreSQL and Redis; it does not claim a live pass.
