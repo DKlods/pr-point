@@ -7,6 +7,7 @@ looked up at render time and are never used as callback identifiers.
 from __future__ import annotations
 
 import re
+import secrets
 import time
 
 from aiogram.filters.callback_data import CallbackData
@@ -95,6 +96,7 @@ PAY_ACTIONS: frozenset[str] = frozenset({"home", "buy"})
 TASK_TYPE_VALUES: frozenset[str] = frozenset(task.value for task in SUPPORTED_TASK_TYPES)
 VERIFICATION_VALUES: frozenset[str] = frozenset({"automatic", "manual"})
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
+_PAY_REQUEST_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
 class NavCallback(CallbackData, prefix="nav"):
@@ -209,6 +211,7 @@ class PayCallback(CallbackData, prefix="pay"):
     package_id: int
     owner: int
     issued: int
+    request: str = ""
 
 
 def issued_now() -> int:
@@ -248,6 +251,7 @@ def pay_callback(
     telegram_id: int,
     *,
     package_id: int = 0,
+    request: str | None = None,
     issued: int | None = None,
 ) -> PayCallback:
     if action not in PAY_ACTIONS:
@@ -256,11 +260,16 @@ def pay_callback(
         raise ValueError("invalid package id")
     if action == "buy" and package_id <= 0:
         raise ValueError("a buy action requires a package id")
+    if request is not None and not _PAY_REQUEST_RE.match(request):
+        raise ValueError("invalid purchase request token")
     return PayCallback(
         action=action,
         package_id=package_id,
         owner=telegram_id,
         issued=issued_now() if issued is None else issued,
+        # One token per rendered button. Re-delivery of the same callback keeps
+        # it; opening the screen again mints a new one.
+        request=request if request is not None else secrets.token_hex(4),
     )
 
 
@@ -529,6 +538,7 @@ def is_valid_pay(callback: PayCallback, actor_telegram_id: int, now: int | None 
     return (
         callback.action in PAY_ACTIONS
         and (callback.action != "buy" or callback.package_id > 0)
+        and (callback.action != "buy" or bool(_PAY_REQUEST_RE.match(callback.request)))
         and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
     )
 

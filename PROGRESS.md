@@ -1238,9 +1238,9 @@ The 9-test increase over 426 is exactly the new coverage: six real-PostgreSQL hi
 
 ## 23. Phase 10 — Telegram Stars top-ups and refunds
 
-**Status:** implemented and verified locally; live Telegram payment not executed.
+**Status:** implemented and verified locally, including the recovery/idempotency hardening pass; live Telegram payment not executed.
 
-**Base commit:** `9a87574` (Phase 9 correction). Phase 10 is an additive commit on top; history is not rewritten or force-pushed.
+**Base commit:** `9a87574` (Phase 9 correction), implemented in `ab9345c`. The hardening pass is an additive commit on top of `ab9345c`; history is not rewritten or force-pushed.
 
 ### 23.1 Scope delivered
 
@@ -1252,7 +1252,8 @@ The 9-test increase over 426 is exactly the new coverage: six real-PostgreSQL hi
 - Full-refund saga with `refund_escrow`, a UUID operation, a committed `sent` marker before the external call, and `reconciling` plus `getStarTransactions` evidence when the outcome is unknown.
 - Fee waiver grant on a qualifying validated purchase and forward-only revocation on refund.
 - Localized `/paysupport` and transaction-history visibility for top-ups and confirmed refunds with a `PS-<order_id>` reference and no secrets.
-- Worker jobs for expired-order cleanup and due-refund reconciliation.
+- Worker jobs for expired-order cleanup and due-refund reconciliation, followed by recovery of refunds stranded in `reserved`.
+- A hardening pass that recovers abandoned `reserved` refund operations, freezes settlement to the stored Point snapshot, distinguishes same-order duplicate payments from cross-order charge collisions, makes one rendered buy action create at most one order/invoice, and gives every invoice a non-empty URL-safe start parameter so forwarded copies cannot keep an active Pay button.
 
 ### 23.2 Settlement and refund state machines
 
@@ -1290,3 +1291,29 @@ The 38-test increase over the Phase 9 435 is exactly the Phase 10 coverage: 20 r
 - No admin/support refund UI exists in Phase 10. Refund operations are an application service for tests and future support tooling; spent-Points cases remain in `support_review`.
 - Partial refunds, direct balance edits, withdrawals, and peer-to-peer transfers are intentionally not implemented.
 - Phase 11 (Mandatory Subscription Check) has not started.
+
+### 23.6 Hardening pass — recovery, snapshots, and idempotency
+
+Base commit `ab9345c`; this pass is additive and does not rewrite history.
+
+- **Reserved-refund recovery.** `recover_reserved_refunds` runs before reconciliation in the worker. It selects `refund_pending` orders whose open operation is still `reserved` and older than `STAR_REFUND_RESERVED_GRACE_SECONDS` (60 s), locks the order, re-verifies reserved Points, full-order amount, charge snapshot, the order's own funded escrow, and owner existence, then commits `reserved → sent` before the single external call. Concurrent workers cannot both claim. An invalid reservation escalates to `support_review` in a durable transaction without a call; `sent`/`unknown` stay on evidence-based reconciliation and are never blindly retried. A definitive rejection releases escrow, an ambiguous result becomes `reconciling`, success finalizes `refunded`, and a finalization failure becomes `unknown`.
+- **Immutable Point snapshot.** Settlement validates only Telegram-owned facts (`XTR`, exact Stars, charge, owner, state) and credits the stored `order.points_amount`. The live policy is read only for the waiver. Package Points must equal the seeded baseline or the current policy, so an arbitrary package value fails as misconfigured while a policy change applies to new orders only.
+- **Charge collision.** When the `successful_payment` event insert loses the unique charge conflict, the service re-reads the winner. Same order is a harmless duplicate with zero credit; a different order writes `successful_payment_charge_collision` with the conflicting order id, moves to `support_review`, and never credits. The pre-insert path uses the same anomaly code.
+- **Callback and invoice idempotency.** `PayCallback.request` is an 8-hex per-render token. `create_order` locks the buyer row and derives a deterministic payload from `(user, package, request)`; the unique payload constraint makes repeated/concurrent delivery of one render return the same order (`reused=True`). The handler claims `created → invoice_sent` (null message id) in a committed transaction before `sendInvoice`, so a duplicate gets `topup.invoice_pending` and no second invoice. A new render, a different package, or a purchase after completion/expiry still creates a new order. No Redis or in-memory-only lock is used.
+- **Forwarded invoices.** The adapter requires a non-empty `^[A-Za-z0-9_-]{1,64}$` `start_parameter`, defaulting to the opaque order payload, and passes it to `send_invoice`. No secret is included; payload/owner/amount/state checks are unchanged.
+
+Verification (12 December 2026, Python 3.14.10):
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **482 passed** in 161.20 s |
+| New hardening real-PostgreSQL tests | 7 passed (reserved success with grace skip, definitive rejection release, unknown + reconciliation, two-worker at-most-once claim, broken-reservation escalation, snapshot survives policy change, concurrent cross-order collision) |
+| New hardening UI tests | 2 passed (sequential repeated/new/different-package callbacks, concurrent duplicate callback sends one invoice); adapter assertions extended for `start_parameter` |
+| Focused hardening tests repeated 5× | passed every run (no flake) |
+| Phase 10 focused suite | 47 passed |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` / `ruff format --check .` | passed (135 files already formatted) |
+| RU/EN Babel compile | passed |
+| `uv lock --check` | passed |
+
+The 482 total is the previous 473 plus 9 hardening tests. No existing assertion was weakened. Live Telegram `sendInvoice`, pre-checkout, payment, refund, `getStarTransactions`, and `/paysupport` remain **untested live**; this pass used a fake gateway against real PostgreSQL/Redis and does not claim a live pass.

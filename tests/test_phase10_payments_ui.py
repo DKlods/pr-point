@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -14,7 +16,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
 )
 from aiogram.types import LabeledPrice
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from db_helpers import make_user
@@ -233,6 +235,10 @@ def test_pay_callback_validates_owner_freshness_and_package() -> None:
     assert not is_valid_pay(
         PayCallback(action="unknown", package_id=3, owner=7001, issued=now), 7001
     )
+    assert not is_valid_pay(
+        PayCallback(action="buy", package_id=3, owner=7001, issued=now, request=""), 7001
+    )
+    assert re.fullmatch(r"[0-9a-f]{8}", buy.request)
     assert is_valid_pay(pay_callback("home", 7001), 7001)
     with pytest.raises(ValueError):
         pay_callback("buy", 7001, package_id=0)
@@ -491,6 +497,130 @@ async def test_topup_home_renders_seeded_packages(
     assert "1000" in text
 
 
+async def test_repeated_topup_callback_is_idempotent_and_allows_new_purchase(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32011)
+    async with session_factory() as session:
+        package_ids = list(
+            (
+                await session.execute(
+                    select(StarPackage.id)
+                    .where(StarPackage.is_active.is_(True))
+                    .order_by(StarPackage.sort_order, StarPackage.id)
+                    .limit(2)
+                )
+            ).scalars()
+        )
+    gateway = RecordingGateway()
+    telegram_id = user.telegram_id
+    callback_data = pay_callback("buy", telegram_id, package_id=package_ids[0], request="aaaaaaaa")
+    callback = FakeCallback(telegram_id)
+
+    for _ in range(3):
+        await handle_pay_callback(
+            callback,
+            callback_data,
+            user=FakeUser(user.id, telegram_id),
+            session_factory=session_factory,
+            locale=LOCALE_EN,
+            payment_gateway=gateway,
+        )
+    assert len(gateway.invoices) == 1
+
+    async with session_factory() as session:
+        orders = list(
+            (await session.execute(select(StarOrder).where(StarOrder.user_id == user.id))).scalars()
+        )
+        assert len(orders) == 1
+        first = orders[0]
+
+    async with UnitOfWork(session_factory) as uow:
+        await PaymentService(uow.session).settle_payment(
+            payload=first.payload,
+            currency="XTR",
+            total_amount=first.stars_amount,
+            telegram_charge_id="charge-ui-repeat",
+            provider_charge_id="provider-ui",
+            telegram_user_id=telegram_id,
+            update_id=9001,
+        )
+
+    # Opening the top-up screen again mints a new request token, so an
+    # intentional second purchase still works.
+    second_callback_data = pay_callback(
+        "buy", telegram_id, package_id=package_ids[0], request="bbbbbbbb"
+    )
+    await handle_pay_callback(
+        FakeCallback(telegram_id),
+        second_callback_data,
+        user=FakeUser(user.id, telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+    assert len(gateway.invoices) == 2
+
+    # A different package selection remains a different order.
+    other_package_data = pay_callback(
+        "buy", telegram_id, package_id=package_ids[1], request="cccccccc"
+    )
+    await handle_pay_callback(
+        FakeCallback(telegram_id),
+        other_package_data,
+        user=FakeUser(user.id, telegram_id),
+        session_factory=session_factory,
+        locale=LOCALE_EN,
+        payment_gateway=gateway,
+    )
+    assert len(gateway.invoices) == 3
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                select(func.count()).select_from(StarOrder).where(StarOrder.user_id == user.id)
+            )
+        ).scalar_one()
+        assert count == 3
+
+
+async def test_concurrent_duplicate_topup_callback_sends_one_invoice(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 32012)
+    package_id = await _first_package_id(session_factory)
+    gateway = RecordingGateway()
+    callback_data = pay_callback("buy", user.telegram_id, package_id=package_id, request="deadbeef")
+
+    await asyncio.gather(
+        handle_pay_callback(
+            FakeCallback(user.telegram_id),
+            callback_data,
+            user=FakeUser(user.id, user.telegram_id),
+            session_factory=session_factory,
+            locale=LOCALE_EN,
+            payment_gateway=gateway,
+        ),
+        handle_pay_callback(
+            FakeCallback(user.telegram_id),
+            callback_data,
+            user=FakeUser(user.id, user.telegram_id),
+            session_factory=session_factory,
+            locale=LOCALE_EN,
+            payment_gateway=gateway,
+        ),
+    )
+    assert len(gateway.invoices) == 1
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                select(func.count()).select_from(StarOrder).where(StarOrder.user_id == user.id)
+            )
+        ).scalar_one()
+        assert count == 1
+
+
 async def test_adapter_builds_xtr_invoice_without_provider_token() -> None:
     bot = FakeBot()
     gateway = AiogramPaymentGateway(bot)
@@ -507,6 +637,11 @@ async def test_adapter_builds_xtr_invoice_without_provider_token() -> None:
     assert sent["prices"] == [LabeledPrice(label="Top up", amount=50)]
     assert "provider_token" not in sent
     assert len(sent["prices"]) == 1
+    # A non-empty deep-link parameter removes the reusable Pay button from
+    # forwarded copies of a single-user invoice.
+    start_parameter = sent["start_parameter"]
+    assert start_parameter == "pts_abc"
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", start_parameter)
 
 
 async def test_adapter_validates_invoice_limits() -> None:
@@ -530,6 +665,15 @@ async def test_adapter_validates_invoice_limits() -> None:
     with pytest.raises(ValueError):
         await gateway.send_invoice(
             chat_id=1, title="t", description="d", payload="p", stars_amount=0
+        )
+    with pytest.raises(ValueError):
+        await gateway.send_invoice(
+            chat_id=1,
+            title="t",
+            description="d",
+            payload="p",
+            stars_amount=1,
+            start_parameter="bad parameter",
         )
 
 

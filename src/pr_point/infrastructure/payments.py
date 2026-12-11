@@ -11,6 +11,7 @@ limits as a final guard, independent of the service that builds the strings.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -31,6 +32,8 @@ STARS_CURRENCY = "XTR"
 INVOICE_TITLE_MAX = 32
 INVOICE_DESCRIPTION_MAX = 255
 INVOICE_PAYLOAD_MAX_BYTES = 128
+START_PARAMETER_MAX = 64
+_START_PARAMETER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class PaymentFailure(StrEnum):
@@ -118,6 +121,7 @@ def _validate_invoice(
     description: str,
     payload: str,
     stars_amount: int,
+    start_parameter: str,
 ) -> None:
     if not 1 <= len(title) <= INVOICE_TITLE_MAX:
         raise ValueError(f"invoice title must contain 1..{INVOICE_TITLE_MAX} characters")
@@ -129,6 +133,8 @@ def _validate_invoice(
         raise ValueError(f"invoice payload must contain 1..{INVOICE_PAYLOAD_MAX_BYTES} bytes")
     if stars_amount <= 0:
         raise ValueError("invoice Stars amount must be positive")
+    if not _START_PARAMETER_RE.match(start_parameter):
+        raise ValueError("invoice start parameter must contain 1..64 URL-safe characters")
 
 
 def _transaction_info(transaction: Any) -> StarTransactionInfo:
@@ -156,12 +162,18 @@ class AiogramPaymentGateway:
         description: str,
         payload: str,
         stars_amount: int,
+        start_parameter: str | None = None,
     ) -> int:
+        # A non-empty start parameter prevents forwarded copies from keeping an
+        # active Pay button. The opaque order payload is safe to reuse: it holds
+        # no user data or secret and pre-checkout still verifies ownership.
+        start_parameter = start_parameter or payload
         _validate_invoice(
             title=title,
             description=description,
             payload=payload,
             stars_amount=stars_amount,
+            start_parameter=start_parameter,
         )
         try:
             message = await self._bot.send_invoice(
@@ -171,6 +183,7 @@ class AiogramPaymentGateway:
                 payload=payload,
                 currency=STARS_CURRENCY,
                 prices=[LabeledPrice(label=title, amount=stars_amount)],
+                start_parameter=start_parameter,
             )
         except Exception as exc:
             raise _classify(exc, method="sendInvoice") from exc
@@ -219,6 +232,7 @@ __all__ = [
     "INVOICE_PAYLOAD_MAX_BYTES",
     "INVOICE_TITLE_MAX",
     "STARS_CURRENCY",
+    "START_PARAMETER_MAX",
     "AiogramPaymentGateway",
     "PaymentFailure",
     "PaymentGateway",

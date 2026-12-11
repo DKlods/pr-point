@@ -56,6 +56,13 @@ STAR_REFUND_MAX_RECONCILE_ATTEMPTS = 8
 STAR_REFUND_RECONCILE_PAGE_SIZE = 100
 STAR_REFUND_RECONCILE_MAX_PAGES = 3
 
+# A refund operation is written as ``reserved`` and then promoted to ``sent``
+# before the external call. The worker only recovers a reservation older than
+# this grace window so it cannot race a live request that is between those two
+# transactions. ``reserved`` means no external call was initiated; ``sent``
+# means a call may have happened and must be reconciled, never repeated blindly.
+STAR_REFUND_RESERVED_GRACE_SECONDS = 60
+
 # Every inline callback carries an issue time. The bot uses these bounds for a
 # cheap early rejection, and the application service re-checks them against the
 # authoritative database clock before any financial or lifecycle mutation.

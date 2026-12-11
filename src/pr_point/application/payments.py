@@ -23,6 +23,7 @@ another user's escrow and a user balance is never made negative.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -34,7 +35,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pr_point.application.clock import Clock, DatabaseClock
-from pr_point.application.economy import StarsPolicy, load_stars_policy
+from pr_point.application.economy import (
+    DEFAULT_POINTS_PER_STAR,
+    StarsPolicy,
+    load_stars_policy,
+)
 from pr_point.application.outbox import enqueue_notification
 from pr_point.domain.enums import (
     LedgerOperationType,
@@ -58,6 +63,7 @@ from pr_point.domain.policies import (
     STAR_REFUND_RECONCILE_MAX_PAGES,
     STAR_REFUND_RECONCILE_PAGE_SIZE,
     STAR_REFUND_RECONCILE_SECONDS,
+    STAR_REFUND_RESERVED_GRACE_SECONDS,
 )
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.identity import User
@@ -111,6 +117,21 @@ class CreatedOrder:
     stars_amount: int
     points_amount: int
     expires_at: datetime
+    status: str = "created"
+    reused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RefundClaim:
+    """An atomic claim of a ``reserved`` refund operation."""
+
+    claimed: bool
+    order_id: int
+    operation_id: uuid.UUID | None = None
+    telegram_id: int | None = None
+    charge_id: str | None = None
+    reserved_points: int = 0
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,12 +209,16 @@ class PaymentService:
                 .order_by(StarPackage.sort_order, StarPackage.id)
             )
         ).scalars()
+        policy = await self.policy()
         return [
             TopupPackageView(
                 id=package.id,
                 code=package.code,
                 stars_amount=package.stars_amount,
-                points_amount=package.points_amount,
+                # The live conversion setting is authoritative for display and
+                # for new orders. The stored package Points value is the seeded
+                # baseline, kept for audit and legacy rows.
+                points_amount=policy.points_for(package.stars_amount),
             )
             for package in rows
         ]
@@ -206,8 +231,44 @@ class PaymentService:
 
     # ------------------------------------------------------------ order create
 
-    async def create_order(self, user_id: int, package_id: int) -> CreatedOrder:
-        user = await self.session.get(User, user_id)
+    @staticmethod
+    def _request_payload(user_id: int, package_id: int, request_key: str) -> str:
+        """Derive an opaque, stable payload from one rendered purchase action.
+
+        The callback request token is per render and never reused for a new
+        action. Hashing it keeps the order payload opaque while the unique
+        ``star_orders.payload`` constraint gives durable request idempotency.
+        """
+        digest = hashlib.sha256(
+            f"star_purchase:{user_id}:{package_id}:{request_key}".encode()
+        ).hexdigest()
+        return f"pts_{digest[:40]}"
+
+    async def create_order(
+        self,
+        user_id: int,
+        package_id: int,
+        *,
+        request_key: str | None = None,
+    ) -> CreatedOrder:
+        if request_key is not None and not 1 <= len(request_key) <= 64:
+            raise PaymentError("purchase_request_invalid")
+
+        if request_key is None:
+            user = await self.session.get(User, user_id)
+        else:
+            # Serialise one user's purchase requests so two deliveries of the
+            # same rendered action cannot create two orders. The lock is held
+            # only for this short database transaction, never across a network
+            # call, and is scoped per user so different users do not contend.
+            user = (
+                await self.session.execute(
+                    select(User)
+                    .where(User.id == user_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
         if user is None:
             raise PaymentError("user_not_found")
         if user.status is not UserStatus.ACTIVE:
@@ -216,24 +277,58 @@ class PaymentService:
         policy = await self.policy()
         package = await self._active_package(package_id)
         points_amount = policy.points_for(package.stars_amount)
-        if package.points_amount != points_amount:
-            # A package snapshot that disagrees with the configured conversion
-            # is an operator error. Failing closed is safer than selling Points
-            # at an unintended rate.
+        baseline_points = package.stars_amount * DEFAULT_POINTS_PER_STAR
+        if package.points_amount not in {baseline_points, points_amount}:
+            # A package row that is neither the documented seeded baseline nor
+            # the current conversion is an operator error. The global setting is
+            # allowed to change; an arbitrary package value is not.
             logger.error(
-                "payment.package_misconfigured package_id=%s stars=%s stored_points=%s expected=%s",
+                "payment.package_misconfigured package_id=%s stars=%s stored=%s baseline=%s",
                 package.id,
                 package.stars_amount,
                 package.points_amount,
-                points_amount,
+                baseline_points,
             )
             raise PaymentError("package_misconfigured")
+
+        payload = (
+            self._request_payload(user.id, package.id, request_key)
+            if request_key is not None
+            else f"pts_{uuid.uuid4().hex}"
+        )
+        if request_key is not None:
+            existing = (
+                await self.session.execute(
+                    select(StarOrder)
+                    .where(StarOrder.payload == payload)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                if (
+                    existing.user_id != user.id
+                    or existing.package_id != package.id
+                    or existing.stars_amount != package.stars_amount
+                ):
+                    raise PaymentError("purchase_request_conflict")
+                return CreatedOrder(
+                    order_id=existing.id,
+                    user_id=existing.user_id,
+                    telegram_id=user.telegram_id,
+                    locale=user.locale,
+                    payload=existing.payload,
+                    stars_amount=existing.stars_amount,
+                    points_amount=existing.points_amount,
+                    expires_at=existing.expires_at,
+                    status=existing.status.value,
+                    reused=True,
+                )
 
         now = await self.clock.now(self.session)
         order = StarOrder(
             user_id=user.id,
             package_id=package.id,
-            payload=f"pts_{uuid.uuid4().hex}",
+            payload=payload,
             stars_amount=package.stars_amount,
             points_amount=points_amount,
             status=StarOrderStatus.CREATED,
@@ -250,13 +345,44 @@ class PaymentService:
             stars_amount=order.stars_amount,
             points_amount=order.points_amount,
             expires_at=order.expires_at,
+            status=order.status.value,
+            reused=False,
         )
+
+    async def claim_invoice_dispatch(self, order_id: int) -> bool:
+        """Atomically claim the one allowed invoice send for an order.
+
+        The status is committed as ``invoice_sent`` before the Telegram call so
+        a duplicate callback delivery cannot send a second independent invoice.
+        A crash after this commit is visible as an invoice-sent order without a
+        message id and is handled by support/expiry, never by a blind resend.
+        """
+        order = await self._lock_order_by_id(order_id)
+        if order is None:
+            raise PaymentError("order_not_found")
+        if order.status is StarOrderStatus.INVOICE_SENT:
+            return False
+        if order.status is not StarOrderStatus.CREATED:
+            raise PaymentError("order_not_invoiceable")
+        now = await self.clock.now(self.session)
+        if order.expires_at <= now:
+            order.status = StarOrderStatus.FAILED
+            await self.session.flush()
+            return False
+        order.status = StarOrderStatus.INVOICE_SENT
+        order.invoice_message_id = None
+        await self.session.flush()
+        return True
 
     async def mark_invoice_sent(self, order_id: int, message_id: int) -> bool:
         order = await self._lock_order_by_id(order_id)
         if order is None:
             raise PaymentError("order_not_found")
         if order.status is StarOrderStatus.INVOICE_SENT:
+            if order.invoice_message_id is None:
+                order.invoice_message_id = message_id
+                await self.session.flush()
+                return True
             return False
         if order.status is not StarOrderStatus.CREATED:
             raise PaymentError("order_not_invoiceable")
@@ -267,7 +393,12 @@ class PaymentService:
 
     async def mark_invoice_failed(self, order_id: int, reason_code: str) -> None:
         order = await self._lock_order_by_id(order_id)
-        if order is None or order.status is not StarOrderStatus.CREATED:
+        if order is None:
+            return
+        if order.status is StarOrderStatus.INVOICE_SENT and order.invoice_message_id is not None:
+            # The invoice reached Telegram; a later failure must not erase it.
+            return
+        if order.status not in {StarOrderStatus.CREATED, StarOrderStatus.INVOICE_SENT}:
             return
         order.status = StarOrderStatus.FAILED
         await self._record_anomaly(
@@ -487,7 +618,7 @@ class PaymentService:
             await self._record_anomaly(
                 order_id=order.id,
                 update_id=update_id,
-                code="successful_payment_event_owned_by_other_order",
+                code="successful_payment_charge_collision",
             )
             order.status = StarOrderStatus.SUPPORT_REVIEW
             await self.session.flush()
@@ -560,13 +691,11 @@ class PaymentService:
                 order_id=order.id, status="support_review", anomaly="unexpected_state"
             )
 
-        policy = await self.policy()
-        expected_points = policy.points_for(order.stars_amount)
-        if (
-            currency != "XTR"
-            or total_amount != order.stars_amount
-            or order.points_amount != expected_points
-        ):
+        # The persisted order snapshot is authoritative. A later change to the
+        # conversion setting must never alter Points for an already-issued
+        # order (ADR-101). Only Telegram's currency and Stars amount are
+        # compared against the immutable snapshot here.
+        if currency != "XTR" or total_amount != order.stars_amount:
             await self._record_anomaly(
                 order_id=order.id,
                 update_id=update_id,
@@ -574,7 +703,6 @@ class PaymentService:
                 expected_stars=order.stars_amount,
                 received_stars=total_amount,
                 stored_points=order.points_amount,
-                expected_points=expected_points,
             )
             order.status = StarOrderStatus.SUPPORT_REVIEW
             await self.session.flush()
@@ -606,14 +734,42 @@ class PaymentService:
             )
         ).scalar_one_or_none()
         if inserted_event_id is None:
-            # A concurrent delivery won the unique charge insert. Re-read the
-            # order under the existing lock and treat it as the same payment.
+            # The unique successful-payment charge index rejected this insert.
+            # Re-read the winning event: the same order means Telegram delivered
+            # the update twice; a different order is a cross-order charge
+            # collision that must never credit the losing order.
+            conflicting_event = (
+                await self.session.execute(
+                    select(PaymentEvent).where(
+                        PaymentEvent.event_type == "successful_payment",
+                        PaymentEvent.charge_id == telegram_charge_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if conflicting_event is not None and conflicting_event.order_id == order.id:
+                await self.session.flush()
+                return PaymentResult(
+                    order_id=order.id,
+                    status=order.status.value,
+                    credited_points=0,
+                    duplicate=True,
+                )
+            if conflicting_event is None:
+                code = "successful_payment_event_missing_after_conflict"
+            else:
+                code = "successful_payment_charge_collision"
+            await self._record_anomaly(
+                order_id=order.id,
+                update_id=update_id,
+                code=code,
+                conflicting_order_id=(
+                    conflicting_event.order_id if conflicting_event is not None else None
+                ),
+            )
+            order.status = StarOrderStatus.SUPPORT_REVIEW
             await self.session.flush()
             return PaymentResult(
-                order_id=order.id,
-                status=order.status.value,
-                credited_points=0,
-                duplicate=True,
+                order_id=order.id, status="support_review", anomaly="charge_collision"
             )
 
         user_account = await self.ledger.get_or_create_account(
@@ -653,6 +809,9 @@ class PaymentService:
         order.provider_payment_charge_id = provider_charge_id
         order.paid_at = now
 
+        # The waiver window is a live marketing policy; the credited Points are
+        # still exactly the immutable order snapshot above.
+        policy = await self.policy()
         if policy.grants_waiver(order.stars_amount):
             await self.session.execute(
                 pg_insert(FeeWaiver)
@@ -822,6 +981,108 @@ class PaymentService:
             reserved_points=amount,
         )
 
+    async def claim_reserved_refund(
+        self,
+        *,
+        order_id: int,
+        operation_id: uuid.UUID | None = None,
+    ) -> RefundClaim:
+        """Atomically promote one abandoned ``reserved`` operation to ``sent``.
+
+        The caller must commit this claim before calling Telegram. ``reserved``
+        proves no external request was initiated; ``sent`` means a request may
+        have happened and must be reconciled, never repeated blindly.
+        """
+        order = await self._lock_order_by_id(order_id)
+        if order is None or order.status is not StarOrderStatus.REFUND_PENDING:
+            return RefundClaim(claimed=False, order_id=order_id)
+        operation = (
+            await self._lock_refund_operation(order.id, operation_id)
+            if operation_id is not None
+            else await self._open_refund_operation(order.id)
+        )
+        if operation is None:
+            return RefundClaim(claimed=False, order_id=order.id)
+        return await self._claim_refund_locked(order, operation)
+
+    async def escalate_invalid_reservation(self, *, order_id: int, reason: str) -> bool:
+        """Move a broken reservation to manual review in a durable transaction."""
+        order = await self._lock_order_by_id(order_id)
+        if order is None or order.status is not StarOrderStatus.REFUND_PENDING:
+            return False
+        await self._escalate_refund_support(
+            order,
+            code=f"refund_reservation_invalid:{reason}",
+            reason_code="refund_reservation_invalid",
+        )
+        await self.session.flush()
+        return True
+
+    async def _claim_refund_locked(
+        self, order: StarOrder, operation: StarRefundOperation
+    ) -> RefundClaim:
+        if operation.state != "reserved":
+            return RefundClaim(claimed=False, order_id=order.id)
+
+        user = await self.session.get(User, order.user_id)
+        reason = None
+        if order.refund_reserved_points != operation.reserved_points:
+            reason = "reserved_points_mismatch"
+        elif operation.reserved_points != order.points_amount:
+            reason = "partial_reservation"
+        elif operation.reserved_points <= 0:
+            reason = "empty_reservation"
+        elif not order.telegram_payment_charge_id or (
+            operation.telegram_charge_id != order.telegram_payment_charge_id
+        ):
+            reason = "charge_snapshot_mismatch"
+        elif order.refund_escrow_account_id is None:
+            reason = "refund_escrow_missing"
+        elif user is None:
+            reason = "refund_owner_missing"
+
+        escrow = None
+        if reason is None:
+            escrow = await self.session.get(WalletAccount, order.refund_escrow_account_id)
+            if escrow is None:
+                reason = "refund_escrow_missing"
+            elif (
+                escrow.owner_type is not WalletOwnerType.STAR_ORDER
+                or escrow.owner_id != order.id
+                or escrow.account_type is not WalletAccountType.REFUND_ESCROW
+            ):
+                reason = "refund_escrow_mismatch"
+            else:
+                locked = await self.ledger.lock_accounts([escrow.id])
+                if locked[escrow.id].balance < operation.reserved_points:
+                    reason = "refund_escrow_underfunded"
+
+        if reason is not None:
+            # The reservation is not intact. Never call Telegram and never use
+            # another account's escrow. Return the reason so the caller can
+            # persist an escalation in its own transaction.
+            return RefundClaim(
+                claimed=False,
+                order_id=order.id,
+                operation_id=operation.id,
+                reserved_points=operation.reserved_points,
+                reason=reason,
+            )
+
+        now = await self.clock.now(self.session)
+        operation.state = "sent"
+        operation.attempt_count += 1
+        operation.last_attempt_at = now
+        await self.session.flush()
+        return RefundClaim(
+            claimed=True,
+            order_id=order.id,
+            operation_id=operation.id,
+            telegram_id=user.telegram_id,
+            charge_id=order.telegram_payment_charge_id,
+            reserved_points=operation.reserved_points,
+        )
+
     async def mark_refund_sent(self, *, order_id: int, operation_id: uuid.UUID) -> RefundResult:
         """Record that the external call is about to be attempted.
 
@@ -836,11 +1097,9 @@ class PaymentService:
             raise PaymentError("refund_not_pending")
         if operation is None or operation.state != "reserved":
             raise PaymentError("refund_operation_not_open")
-        now = await self.clock.now(self.session)
-        operation.state = "sent"
-        operation.attempt_count += 1
-        operation.last_attempt_at = now
-        await self.session.flush()
+        claim = await self._claim_refund_locked(order, operation)
+        if not claim.claimed:
+            raise PaymentError("refund_reservation_invalid")
         return RefundResult(
             order_id=order.id,
             state=order.status.value,
@@ -1267,6 +1526,65 @@ class PaymentService:
         )
 
 
+async def _execute_claimed_refund(
+    session_factory: async_sessionmaker[AsyncSession],
+    gateway: PaymentGateway,
+    *,
+    claim: RefundClaim,
+    clock: Clock,
+) -> RefundResult:
+    """Call Telegram for a durably ``sent`` claim and apply its classified result."""
+    if claim.operation_id is None or claim.telegram_id is None or not claim.charge_id:
+        raise PaymentError("refund_claim_incomplete")
+
+    try:
+        await gateway.refund_star_payment(
+            user_id=claim.telegram_id,
+            charge_id=claim.charge_id,
+        )
+    except PaymentGatewayError as exc:
+        if exc.definitive:
+            async with UnitOfWork(session_factory) as uow:
+                return await PaymentService(uow.session, clock=clock).reject_refund(
+                    order_id=claim.order_id,
+                    operation_id=claim.operation_id,
+                    response_code=f"definitive:{exc.method}",
+                )
+        # Temporary transport errors and ambiguous replies are not retried
+        # blindly; the reservation stays and the worker reconciles.
+        async with UnitOfWork(session_factory) as uow:
+            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
+                order_id=claim.order_id,
+                operation_id=claim.operation_id,
+                response_code=f"{exc.failure.value}:{exc.method}",
+            )
+    except Exception:
+        logger.exception("payment.refund_unexpected_error order_id=%s", claim.order_id)
+        async with UnitOfWork(session_factory) as uow:
+            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
+                order_id=claim.order_id,
+                operation_id=claim.operation_id,
+                response_code="unexpected",
+            )
+
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            return await PaymentService(uow.session, clock=clock).reconcile_confirmed_refund(
+                order_id=claim.order_id,
+                response_code="telegram_ok",
+            )
+    except Exception:
+        # The external refund succeeded but our finalization did not commit.
+        # Keep the reservation and let reconciliation prove the outcome again.
+        logger.exception("payment.refund_finalize_failed order_id=%s", claim.order_id)
+        async with UnitOfWork(session_factory) as uow:
+            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
+                order_id=claim.order_id,
+                operation_id=claim.operation_id,
+                response_code="finalize_after_external_ok",
+            )
+
+
 async def request_full_refund(
     session_factory: async_sessionmaker[AsyncSession],
     gateway: PaymentGateway,
@@ -1312,52 +1630,81 @@ async def request_full_refund(
             operation_id=reservation.operation_id,
         )
 
-    try:
-        await gateway.refund_star_payment(
-            user_id=reservation.telegram_id,
+    return await _execute_claimed_refund(
+        session_factory,
+        gateway,
+        claim=RefundClaim(
+            claimed=True,
+            order_id=reservation.order_id,
+            operation_id=reservation.operation_id,
+            telegram_id=reservation.telegram_id,
             charge_id=reservation.charge_id,
-        )
-    except PaymentGatewayError as exc:
-        if exc.definitive:
-            async with UnitOfWork(session_factory) as uow:
-                return await PaymentService(uow.session, clock=clock).reject_refund(
-                    order_id=order_id,
-                    operation_id=reservation.operation_id,
-                    response_code=f"definitive:{exc.method}",
-                )
-        # Temporary transport errors and ambiguous replies are not retried
-        # blindly; the reservation stays and the worker reconciles.
-        async with UnitOfWork(session_factory) as uow:
-            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
-                order_id=order_id,
-                operation_id=reservation.operation_id,
-                response_code=f"{exc.failure.value}:{exc.method}",
-            )
-    except Exception:
-        logger.exception("payment.refund_unexpected_error order_id=%s", order_id)
-        async with UnitOfWork(session_factory) as uow:
-            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
-                order_id=order_id,
-                operation_id=reservation.operation_id,
-                response_code="unexpected",
-            )
+            reserved_points=reservation.reserved_points,
+        ),
+        clock=clock,
+    )
 
-    try:
+
+async def recover_reserved_refunds(
+    session_factory: async_sessionmaker[AsyncSession],
+    gateway: PaymentGateway,
+    *,
+    clock: Clock | None = None,
+    limit: int = 20,
+) -> int:
+    """Finish refunds stranded between the reservation commit and ``sent``.
+
+    Only operations older than the grace window are eligible, so a live
+    ``request_full_refund`` that has just reserved but not yet marked ``sent``
+    cannot be raced. The claim is committed before the external call; a second
+    worker sees ``sent`` and does nothing.
+    """
+    clock = clock or DatabaseClock()
+    async with session_factory() as session:
+        now = await clock.now(session)
+        threshold = now - timedelta(seconds=STAR_REFUND_RESERVED_GRACE_SECONDS)
+        due_ids = list(
+            (
+                await session.execute(
+                    select(StarOrder.id)
+                    .join(
+                        StarRefundOperation,
+                        StarRefundOperation.order_id == StarOrder.id,
+                    )
+                    .where(
+                        StarOrder.status == StarOrderStatus.REFUND_PENDING,
+                        StarRefundOperation.state == "reserved",
+                        StarRefundOperation.created_at <= threshold,
+                        StarOrder.refund_reserved_points.is_not(None),
+                    )
+                    .distinct()
+                    .order_by(StarOrder.id)
+                    .limit(limit)
+                )
+            ).scalars()
+        )
+
+    recovered = 0
+    for order_id in due_ids:
         async with UnitOfWork(session_factory) as uow:
-            return await PaymentService(uow.session, clock=clock).reconcile_confirmed_refund(
-                order_id=order_id,
-                response_code="telegram_ok",
+            claim = await PaymentService(uow.session, clock=clock).claim_reserved_refund(
+                order_id=order_id
             )
-    except Exception:
-        # The external refund succeeded but our finalization did not commit.
-        # Keep the reservation and let reconciliation prove the outcome again.
-        logger.exception("payment.refund_finalize_failed order_id=%s", order_id)
-        async with UnitOfWork(session_factory) as uow:
-            return await PaymentService(uow.session, clock=clock).mark_refund_unknown(
-                order_id=order_id,
-                operation_id=reservation.operation_id,
-                response_code="finalize_after_external_ok",
-            )
+        if not claim.claimed:
+            if claim.reason is not None:
+                async with UnitOfWork(session_factory) as uow:
+                    await PaymentService(uow.session, clock=clock).escalate_invalid_reservation(
+                        order_id=order_id, reason=claim.reason
+                    )
+            continue
+        recovered += 1
+        await _execute_claimed_refund(
+            session_factory,
+            gateway,
+            claim=claim,
+            clock=clock,
+        )
+    return recovered
 
 
 async def collect_refunded_charge_ids(gateway: PaymentGateway) -> set[str]:
@@ -1502,11 +1849,13 @@ __all__ = [
     "PaymentService",
     "PreCheckoutDecision",
     "RecentOrderView",
+    "RefundClaim",
     "RefundReservation",
     "RefundResult",
     "TopupPackageView",
     "collect_refunded_charge_ids",
     "expire_due_star_orders",
     "reconcile_due_refunds",
+    "recover_reserved_refunds",
     "request_full_refund",
 ]

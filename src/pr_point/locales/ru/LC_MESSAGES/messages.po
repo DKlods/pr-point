@@ -1787,6 +1787,9 @@ msgstr "Счёт на {stars} ⭐ ({points} Points) отправлен отде�
 msgid "topup.invoice_sent.hint"
 msgstr "Points будут зачислены только после подтверждённой оплаты. /paysupport — помощь с платежами."
 
+msgid "topup.invoice_pending"
+msgstr "Эта покупка уже обрабатывается. Проверьте сообщение со счётом или откройте экран пополнения снова."
+
 msgid "topup.invoice.title"
 msgstr "Пополнение PR Point"
 

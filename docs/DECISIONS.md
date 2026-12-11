@@ -703,6 +703,46 @@ Ownership comes from real foreign keys, never from transaction metadata. Include
 
 **Consequences:** `refund_reserve` and `refund_release` remain internal reclassification and are excluded from history. A confirmed `stars_refund` appears once with the negative amount and the order reference. The history ownership rules from ADR-099 are extended to a user's own `refund_escrow` so the refund leg is attributable without exposing another user's data.
 
+### ADR-106 — Abandoned `reserved` refunds are recovered, `sent` is never blindly retried
+
+**Decision:** A refund operation is written as `reserved` inside the reservation transaction and promoted to a committed `sent` marker before `refundStarPayment`. The worker periodically selects `refund_pending` orders whose open operation is still `reserved` and older than `STAR_REFUND_RESERVED_GRACE_SECONDS` (60 s). For each one it takes the order row lock, re-reads the open operation, verifies that the order is still `refund_pending`, that the stored/reserved Points match the immutable order amount, that the charge snapshot matches, that the escrow account is the order's own funded `refund_escrow`, and that the owner still exists, then atomically changes `reserved → sent` and commits that claim before the external call. Only one claim can win. A broken reservation is escalated to `support_review` in its own durable transaction with no Telegram call. The claim is executed through the same helper as a normal refund, so a definitive rejection releases the escrow, an ambiguous outcome moves to `reconciling`, success finalizes `refunded`, and a finalization failure becomes `unknown`. `sent` and `unknown` operations are only ever resolved from Telegram evidence; they are never re-called blindly.
+
+**Why:** A process can crash after committing the reservation and before committing `sent`. Leaving the order in `refund_pending` forever strands the user's Points, while re-calling a possibly executed refund risks a double refund. The two states carry different proof: `reserved` proves no external request was initiated, and `sent` means one may have been. The grace window keeps a live request that is simply between those two commits out of scope, and the row lock makes concurrent workers safe.
+
+**Consequences:** Recovery is at-most-once per operation and does not create a second open refund. A reservation whose escrow was spent or tampered with, or whose charge no longer matches, is not "repaired" with another user's funds; it stays reserved for support. The recovery pass runs before reconciliation in the worker so an abandoned reservation is claimed rather than misclassified as ambiguous. No schema migration is required; `star_refund_operations.state`, timestamps, and the existing open-operation constraint carry the distinction.
+
+### ADR-107 — Settlement credits the persisted order snapshot, not the live conversion policy
+
+**Decision:** `successful_payment` settlement validates only the Telegram-owned facts (`XTR`, exact `stars_amount`, charge presence/uniqueness, owner, order state) and credits the `star_orders.points_amount` that was stored when the invoice was created. It does not reload the conversion policy to recompute Points. The policy is loaded only to decide the live waiver threshold/hours. `create_order` accepts a package `points_amount` only when it equals the documented seeded baseline (`stars_amount * DEFAULT_POINTS_PER_STAR`) or the current policy result; any other stored value is an operator misconfiguration and fails before an invoice is sent.
+
+**Why:** An invoice is a promise about a specific number of Points. Recomputing at settlement would let an operator setting change alter an already-issued invoice, including one paid seconds before the change. The immutable order is the financial contract; Telegram is authoritative only for how many Stars were paid and under which charge id.
+
+**Consequences:** Changing `economy.points_per_star` affects new orders only. A package edited to an arbitrary Points value is rejected rather than silently honoured. Settlement no longer needs to compare the current policy with the order, so a policy read failure cannot block crediting an already-paid order.
+
+### ADR-108 — A cross-order charge collision becomes a durable anomaly, never a credit
+
+**Decision:** Settlement first performs an explicit charge-lookup collision check and then inserts the `successful_payment` event with `ON CONFLICT DO NOTHING` under the partial unique charge index. When the insert loses the conflict, the service re-reads the winning event. If it belongs to the same order, the delivery is a harmless duplicate and returns `duplicate=True` with zero credited Points. If it belongs to a different order, the losing order records `successful_payment_charge_collision` with the conflicting order id, moves to `support_review`, and credits nothing. The pre-insert collision path uses the same anomaly code.
+
+**Why:** Two orders presenting one Telegram charge is either a client/replay defect or an attack. The first transaction to insert the event is the legitimate winner and must keep its credit. The second must be visible to support without ever double-crediting the same Stars or leaking the winner's order.
+
+**Consequences:** A same-order duplicate update remains a cheap no-op. A cross-order collision leaves both a safe anomaly row and a `support_review` order for manual investigation; it never reverses the winner. The ledger idempotency key derived from the charge id remains the final backstop.
+
+### ADR-109 — One rendered buy action is a durable, database-backed request idempotency key
+
+**Decision:** Every rendered buy button carries an 8-hex `PayCallback.request` token minted per render. `create_order` accepts it, locks the buyer's `users` row for the duration of the short order-creation transaction, and derives an opaque deterministic payload from `(user, package, request)` via SHA-256. The existing unique `star_orders.payload` constraint makes the request durable: repeated or concurrent deliveries of the same rendered action return the same order instead of creating another. A different package, or a new render after completion/expiry, has a new token and creates a new order. A deterministic payload that belongs to a different user/package raises `purchase_request_conflict`. The handler then claims `created → invoice_sent` with a committed status before calling Telegram, so only one invoice is sent for the order; a duplicate sees `invoice_pending`.
+
+**Why:** Telegram may redeliver an update, and a user may double-tap. An in-memory or Redis-only lock would not survive a process restart or a second worker. The order table already has the uniqueness needed to make the request idempotent, and the user row lock serializes two concurrent inserts without a new lock table. Keeping the claim in PostgreSQL means the at-most-once invoice decision is durable.
+
+**Consequences:** If the process crashes after the invoice claim commits but before Telegram returns the message id, the order is `invoice_sent` with a null message id and is handled by expiry/support rather than a blind resend (at-most-once, possibly no invoice). Callbacks without a valid token for `buy` are rejected by `is_valid_pay`. The token is opaque and contains no secret.
+
+### ADR-110 — Invoices carry a non-empty URL-safe opaque `start_parameter`
+
+**Decision:** `send_invoice` always receives a non-empty `start_parameter` matching `^[A-Za-z0-9_-]{1,64}$`. The adapter uses the caller's value when supplied and otherwise reuses the opaque order payload, which contains no user data or secret. The service, payload lookup, and ownership checks are unchanged; the start parameter is not a trust boundary.
+
+**Why:** Telegram does not reliably strip an active Pay button from forwarded copies when the start parameter is empty. A non-empty URL-safe value keeps the invoice openable through the bot's normal start flow while avoiding secrets in a user-visible deep link.
+
+**Consequences:** Forwarded invoices no longer present an independent reusable payment surface, and any start payload is validated again by the normal pre-checkout/order lookup. No schema change is needed.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

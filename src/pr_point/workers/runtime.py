@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING
 from pr_point.application.campaigns import finalize_pending_cancellations
 from pr_point.application.cheques import expire_due_cheques
 from pr_point.application.outbox import process_due_notifications
-from pr_point.application.payments import expire_due_star_orders, reconcile_due_refunds
+from pr_point.application.payments import (
+    expire_due_star_orders,
+    reconcile_due_refunds,
+    recover_reserved_refunds,
+)
 from pr_point.application.settlement import expire_due_attempts
 from pr_point.bot.app import build_bot
 from pr_point.bot.screens import submission_review_keyboard_from_params
@@ -81,6 +85,11 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
                 if star_orders_expired:
                     logger.info("worker.star_orders_expired count=%s", star_orders_expired)
                 if bot is not None:
+                    refunds_recovered = await recover_reserved_refunds(
+                        database.session_factory, AiogramPaymentGateway(bot)
+                    )
+                    if refunds_recovered:
+                        logger.info("worker.refunds_recovered count=%s", refunds_recovered)
                     refunds_resolved = await reconcile_due_refunds(
                         database.session_factory, AiogramPaymentGateway(bot)
                     )

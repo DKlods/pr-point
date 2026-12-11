@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from db_helpers import FixedClock, make_user
 from pr_point.application.economy import (
+    POINTS_PER_STAR_KEY,
     WAIVER_MIN_STARS_KEY,
     load_stars_policy,
 )
@@ -22,6 +23,7 @@ from pr_point.application.payments import (
     collect_refunded_charge_ids,
     expire_due_star_orders,
     reconcile_due_refunds,
+    recover_reserved_refunds,
     request_full_refund,
 )
 from pr_point.domain.enums import (
@@ -38,6 +40,7 @@ from pr_point.infrastructure.db.models.payment import (
     PaymentEvent,
     StarOrder,
     StarPackage,
+    StarRefundOperation,
 )
 from pr_point.infrastructure.db.models.platform_tables import Setting
 from pr_point.infrastructure.db.models.wallet import WalletAccount
@@ -206,6 +209,33 @@ async def _set_waiver_threshold(session_factory: async_sessionmaker, value: int 
                 index_elements=[Setting.key],
                 set_={"value": value, "value_type": "int"},
             )
+        )
+
+
+async def _set_points_per_star(session_factory: async_sessionmaker, value: int | None) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        if value is None:
+            await uow.session.execute(delete(Setting).where(Setting.key == POINTS_PER_STAR_KEY))
+            return
+        await uow.session.execute(
+            pg_insert(Setting)
+            .values(key=POINTS_PER_STAR_KEY, value=value, value_type="int")
+            .on_conflict_do_update(
+                index_elements=[Setting.key],
+                set_={"value": value, "value_type": "int"},
+            )
+        )
+
+
+async def _age_reserved_operation(
+    session_factory: async_sessionmaker, operation_id: uuid.UUID
+) -> None:
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    async with UnitOfWork(session_factory) as uow:
+        await uow.session.execute(
+            update(StarRefundOperation)
+            .where(StarRefundOperation.id == operation_id)
+            .values(created_at=old, updated_at=old)
         )
 
 
@@ -800,3 +830,303 @@ async def test_paid_order_second_distinct_charge_routes_to_review(
         assert await _balance(session, user.id) == 500
         stored = await session.get(StarOrder, order.order_id)
         assert stored.telegram_payment_charge_id == "charge-first-paid"
+
+
+async def test_abandoned_reserved_refund_is_recovered_after_crash(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31022)
+    order, _ = await _pay(session_factory, user.id, charge_id="charge-reserved-success")
+
+    async with UnitOfWork(session_factory) as uow:
+        reservation = await PaymentService(uow.session).reserve_refund(
+            order_id=order.order_id, offered_by=user.id, reason_code="test_crash"
+        )
+    assert reservation.action == "reserved"
+    assert reservation.operation_id is not None
+
+    gateway = FakeGateway()
+    # A live request is inside the reserved->sent gap; the grace window must
+    # keep the worker away from it.
+    assert await recover_reserved_refunds(session_factory, gateway) == 0
+    assert gateway.refunds == []
+
+    await _age_reserved_operation(session_factory, reservation.operation_id)
+    assert await recover_reserved_refunds(session_factory, gateway) == 1
+    assert gateway.refunds == [(user.telegram_id, "charge-reserved-success")]
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        operation = await session.get(StarRefundOperation, reservation.operation_id)
+        escrow = await session.get(WalletAccount, stored.refund_escrow_account_id)
+        assert stored.status is StarOrderStatus.REFUNDED
+        assert stored.refund_reserved_points is None
+        assert operation.state == "settled"
+        assert escrow.balance == 0
+        assert await _balance(session, user.id) == 0
+
+
+async def test_abandoned_reserved_refund_definitive_rejection_releases_reservation(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31023)
+    order, _ = await _pay(session_factory, user.id, charge_id="charge-reserved-reject")
+
+    async with UnitOfWork(session_factory) as uow:
+        reservation = await PaymentService(uow.session).reserve_refund(
+            order_id=order.order_id, offered_by=user.id, reason_code="test_crash"
+        )
+    assert reservation.operation_id is not None
+    await _age_reserved_operation(session_factory, reservation.operation_id)
+
+    gateway = FakeGateway(
+        refund_error=PaymentGatewayError(PaymentFailure.DEFINITIVE, method="refundStarPayment")
+    )
+    assert await recover_reserved_refunds(session_factory, gateway) == 1
+    assert len(gateway.refunds) == 1
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        operation = await session.get(StarRefundOperation, reservation.operation_id)
+        assert stored.status is StarOrderStatus.PAID
+        assert stored.refund_reserved_points is None
+        assert operation.state == "rejected"
+        assert await _balance(session, user.id) == 500
+
+
+async def test_abandoned_reserved_refund_unknown_keeps_reservation_then_reconciles(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31024)
+    order, _ = await _pay(session_factory, user.id, charge_id="charge-reserved-unknown")
+
+    async with UnitOfWork(session_factory) as uow:
+        reservation = await PaymentService(uow.session).reserve_refund(
+            order_id=order.order_id, offered_by=user.id, reason_code="test_crash"
+        )
+    assert reservation.operation_id is not None
+    await _age_reserved_operation(session_factory, reservation.operation_id)
+
+    unknown = FakeGateway(
+        refund_error=PaymentGatewayError(PaymentFailure.UNKNOWN, method="refundStarPayment")
+    )
+    assert await recover_reserved_refunds(session_factory, unknown) == 1
+    assert len(unknown.refunds) == 1
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        operation = await session.get(StarRefundOperation, reservation.operation_id)
+        escrow = await session.get(WalletAccount, stored.refund_escrow_account_id)
+        assert stored.status is StarOrderStatus.RECONCILING
+        assert stored.refund_reserved_points == 500
+        assert operation.state == "unknown"
+        assert escrow.balance == 500
+
+    async with UnitOfWork(session_factory) as uow:
+        await uow.session.execute(
+            update(StarOrder)
+            .where(StarOrder.id == order.order_id)
+            .values(reconciling_since=datetime.now(UTC) - timedelta(hours=1))
+        )
+
+    evidence = FakeGateway(
+        transactions=[
+            StarTransactionInfo(
+                id="charge-reserved-unknown",
+                amount=-50,
+                date=int(datetime.now(UTC).timestamp()),
+            )
+        ]
+    )
+    assert await reconcile_due_refunds(session_factory, evidence) == 1
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.REFUNDED
+        assert await _balance(session, user.id) == 0
+
+
+async def test_two_workers_recover_the_same_reserved_refund_at_most_once(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31025)
+    order, _ = await _pay(session_factory, user.id, charge_id="charge-reserved-race")
+
+    async with UnitOfWork(session_factory) as uow:
+        reservation = await PaymentService(uow.session).reserve_refund(
+            order_id=order.order_id, offered_by=user.id, reason_code="test_crash"
+        )
+    assert reservation.operation_id is not None
+    await _age_reserved_operation(session_factory, reservation.operation_id)
+
+    first = FakeGateway()
+    second = FakeGateway()
+    counts = await asyncio.gather(
+        recover_reserved_refunds(session_factory, first),
+        recover_reserved_refunds(session_factory, second),
+    )
+    assert sum(counts) == 1
+    assert len(first.refunds) + len(second.refunds) == 1
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.REFUNDED
+        assert await _balance(session, user.id) == 0
+
+
+async def test_broken_refund_reservation_escalates_without_external_call(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31026)
+    order, _ = await _pay(session_factory, user.id, charge_id="charge-reserved-broken")
+
+    async with UnitOfWork(session_factory) as uow:
+        reservation = await PaymentService(uow.session).reserve_refund(
+            order_id=order.order_id, offered_by=user.id, reason_code="test_crash"
+        )
+    assert reservation.operation_id is not None
+
+    async with UnitOfWork(session_factory) as uow:
+        stored = await uow.session.get(StarOrder, order.order_id)
+        escrow = await uow.session.get(WalletAccount, stored.refund_escrow_account_id)
+        adjustment = await WalletLedgerService(uow.session).get_system_account(
+            WalletAccountType.PLATFORM_ADJUSTMENT
+        )
+        await WalletLedgerService(uow.session).post(
+            operation_type=LedgerOperationType.ADMIN_ADJUSTMENT,
+            idempotency_key="test-break-refund-escrow",
+            reference_type="test",
+            reference_id=order.order_id,
+            description_code="test.break_escrow",
+            entries=(
+                EntrySpec(account_id=escrow.id, amount=-1),
+                EntrySpec(account_id=adjustment.id, amount=1),
+            ),
+        )
+    await _age_reserved_operation(session_factory, reservation.operation_id)
+
+    gateway = FakeGateway()
+    assert await recover_reserved_refunds(session_factory, gateway) == 0
+    assert gateway.refunds == []
+
+    async with session_factory() as session:
+        stored = await session.get(StarOrder, order.order_id)
+        assert stored.status is StarOrderStatus.SUPPORT_REVIEW
+        anomaly = (
+            await session.execute(
+                select(PaymentEvent).where(
+                    PaymentEvent.order_id == order.order_id,
+                    PaymentEvent.event_type == "anomaly",
+                )
+            )
+        ).scalar_one()
+        assert anomaly.safe_payload["code"].startswith("refund_reservation_invalid")
+
+
+async def test_order_snapshot_survives_conversion_policy_change(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        user = await make_user(uow.session, 31027)
+    original = await _create_order(session_factory, user.id)
+    assert original.stars_amount == 50
+    assert original.points_amount == 500
+
+    await _set_points_per_star(session_factory, 20)
+    try:
+        result = await _settle(
+            session_factory,
+            original,
+            charge_id="charge-snapshot-policy",
+            update_id=801,
+        )
+        assert result.credited_points == 500
+        async with session_factory() as session:
+            stored = await session.get(StarOrder, original.order_id)
+            assert stored.points_amount == 500
+            assert await _balance(session, user.id) == 500
+
+        replacement = await _create_order(session_factory, user.id)
+        assert replacement.stars_amount == 50
+        assert replacement.points_amount == 1000
+
+        packages = await _packages(session_factory)
+        assert packages[0].points_amount == 1000
+    finally:
+        await _set_points_per_star(session_factory, None)
+
+
+async def test_concurrent_cross_order_charge_collision_credits_at_most_once(
+    clean_db: None, session_factory: async_sessionmaker
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        first_user = await make_user(uow.session, 31028)
+        second_user = await make_user(uow.session, 31029)
+    first_order = await _create_order(session_factory, first_user.id)
+    second_order = await _create_order(session_factory, second_user.id)
+
+    results = await asyncio.gather(
+        _settle(
+            session_factory,
+            first_order,
+            charge_id="charge-cross-order-race",
+            update_id=901,
+        ),
+        _settle(
+            session_factory,
+            second_order,
+            charge_id="charge-cross-order-race",
+            update_id=902,
+        ),
+    )
+    assert sum(result.credited_points for result in results) == 500
+    assert sum(1 for result in results if result.status == "support_review") == 1
+
+    async with session_factory() as session:
+        orders = list(
+            (
+                await session.execute(
+                    select(StarOrder).where(
+                        StarOrder.id.in_([first_order.order_id, second_order.order_id])
+                    )
+                )
+            ).scalars()
+        )
+        paid = [order for order in orders if order.status is StarOrderStatus.PAID]
+        review = [order for order in orders if order.status is StarOrderStatus.SUPPORT_REVIEW]
+        assert len(paid) == 1
+        assert len(review) == 1
+        assert paid[0].telegram_payment_charge_id == "charge-cross-order-race"
+
+        balances = {
+            first_user.id: await _balance(session, first_user.id),
+            second_user.id: await _balance(session, second_user.id),
+        }
+        assert sorted(balances.values()) == [0, 500]
+        assert (
+            balances[first_user.id if paid[0].user_id == first_user.id else second_user.id] == 500
+        )
+
+        events = (
+            await session.execute(
+                select(func.count())
+                .select_from(PaymentEvent)
+                .where(PaymentEvent.event_type == "successful_payment")
+            )
+        ).scalar_one()
+        assert events == 1
+        anomalies = (
+            (
+                await session.execute(
+                    select(PaymentEvent.safe_payload).where(PaymentEvent.event_type == "anomaly")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        codes = {payload["code"] for payload in anomalies}
+        assert "successful_payment_charge_collision" in codes

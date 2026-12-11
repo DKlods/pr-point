@@ -971,12 +971,18 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant L as WalletService
 
-    U->>B: choose package
-    B->>P: create_order(package, user)
-    P->>DB: insert star_order (created, immutable amounts, payload, expiry)
-    P->>TG: sendInvoice(currency=XTR, one price item, payload)
-    TG-->>P: message
-    P->>DB: status=invoice_sent
+    U->>B: choose package (rendered buy carries a per-render request token)
+    B->>P: create_order(package, user, request)
+    P->>DB: BEGIN; lock user row; deterministic payload; insert or return existing; COMMIT
+    Note over P,DB: repeated/concurrent delivery of the same render returns the same order
+    P->>DB: BEGIN; claim created -> invoice_sent (message id still null); COMMIT
+    alt claim won
+        P->>TG: sendInvoice(currency=XTR, one price item, payload, start_parameter) [no open TX]
+        TG-->>P: message
+        P->>DB: status=invoice_sent; store message id
+    else duplicate delivery or already sent
+        P-->>U: invoice already pending; no second invoice
+    end
     U->>TG: pay
     TG->>B: pre_checkout_query
     B->>P: validate order/user/amount/currency/expiry/status
@@ -1045,6 +1051,14 @@ sequenceDiagram
     else still ambiguous
         W->>DB: keep reconciling; alert; never blind retry
     end
+    W->>DB: recover refund_pending ops still reserved older than 60s
+    alt reservation intact
+        W->>DB: BEGIN; lock order; verify points/charge/own escrow; state=sent; COMMIT
+        W->>TG: refundStarPayment [no open TX]
+        W->>DB: apply same success/reject/unknown handling as above
+    else reservation broken
+        W->>DB: support_review with reason; no Telegram call
+    end
 ```
 
 Rules:
@@ -1055,6 +1069,10 @@ Rules:
 - A partial refund requires an explicit admin decision, a separately reserved amount, and a separate operation ID.
 - If the user already spent the Points and the full amount cannot be reserved, no external refund is attempted; the case goes to `support_review`.
 - Reconciliation uses `getStarTransactions` where available and the stored `telegram_payment_charge_id`; it never guesses.
+- `reserved` proves no external call was initiated; `sent` means one may have happened. Only aged `reserved` operations are recovered and claimed `reserved → sent` under the order row lock before the call. `sent`/`unknown` are reconciled from evidence, never re-called blindly.
+- Recovery verifies the reservation against the immutable order (full amount, charge snapshot, order-owned funded escrow, existing owner). Any mismatch escalates to `support_review` in a durable transaction without using another account's escrow.
+- One rendered buy action maps to one durable order through the unique payload; the invoice dispatch is claimed before the network call, so duplicate delivery sends at most one invoice. A new render still creates a new order.
+- Settlement uses the stored `order.points_amount`. The Telegram Stars amount, currency, charge id, owner, and state are validated; the live conversion policy is not used to recompute credited Points.
 
 ---
 

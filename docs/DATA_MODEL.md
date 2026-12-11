@@ -1090,6 +1090,8 @@ Resolution policy (ADR-064): eligibility is evaluated at settlement against `set
 - The successful-payment partial unique index is the final duplicate guard. `update_id` remains diagnostic only. Event insertion and the ledger posting share one transaction.
 - An order in `refund_pending` or `reconciling` has `refund_reserved_points`, `refund_escrow_account_id`, and (for `reconciling`) `reconciling_since`. A terminal refund clears the reservation and sets `refunded_at` and `refund_transaction_id`.
 - The Phase 10 tests use the real PostgreSQL schema, seed packages, and a fake Telegram gateway; no live Telegram token is used.
+- The hardening pass needs no new migration. The unique `star_orders.payload` carries durable per-render request idempotency; `invoice_message_id` stays nullable while an order is claimed `invoice_sent` before the network call; `star_refund_operations.state` plus `created_at`/`last_attempt_at` distinguish an abandoned `reserved` claim from a `sent` call that may have happened.
+- `star_orders.points_amount` is the immutable settlement snapshot. Telegram is authoritative only for `stars_amount`, currency, and charge id; the conversion policy is read only for the live waiver threshold/hours.
 
 ---
 
@@ -1490,6 +1492,8 @@ points_amount = stars_amount * points_per_star
 ```
 
 The top-up transaction credits the user and debits `payment_clearing`. A refund reverses exactly those Points, and only when the user has sufficient available balance; otherwise the order enters `support_review`.
+
+`points_amount` is written once when the order is created and is never recalculated. Settlement validates the Telegram Stars amount/currency/charge and credits this stored value, so changing `points_per_star` affects only new orders. The unique payload is also the durable key for one rendered purchase action, and the refund operation state (`reserved` vs `sent`) records whether an external refund may have been initiated.
 
 ---
 

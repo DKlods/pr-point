@@ -1787,6 +1787,9 @@ msgstr "An invoice for {stars} ⭐ ({points} Points) was sent in a separate mess
 msgid "topup.invoice_sent.hint"
 msgstr "Points are credited only after a confirmed payment. /paysupport is the payment help entry point."
 
+msgid "topup.invoice_pending"
+msgstr "This purchase is already being processed. Check the invoice message or open the top-up screen again."
+
 msgid "topup.invoice.title"
 msgstr "PR Point top-up"
 

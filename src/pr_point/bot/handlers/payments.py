@@ -162,13 +162,29 @@ async def handle_pay_callback(
     try:
         async with UnitOfWork(session_factory) as uow:
             order = await PaymentService(uow.session).create_order(
-                user.id, callback_data.package_id
+                user.id,
+                callback_data.package_id,
+                request_key=callback_data.request,
             )
     except PaymentError as exc:
         key = f"topup.error.{exc.code}"
         text = translate(key, locale=locale)
         if text == key:
             text = translate("topup.error.unavailable", locale=locale)
+        await callback.answer(text, show_alert=True)
+        return
+
+    # Claim the single invoice send before the network call. A duplicate
+    # delivery of the same rendered action resolves to the same order and sees
+    # the claim, so it cannot send a second independent invoice.
+    try:
+        async with UnitOfWork(session_factory) as uow:
+            claimed = await PaymentService(uow.session).claim_invoice_dispatch(order.order_id)
+    except PaymentError:
+        await callback.answer(translate("topup.invoice_pending", locale=locale), show_alert=True)
+        return
+    if not claimed:
+        text = translate("topup.invoice_pending", locale=locale)
         await callback.answer(text, show_alert=True)
         return
 
