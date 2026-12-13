@@ -131,6 +131,17 @@ class Settings(BaseSettings):
     rate_limit_callback_per_minute: int = Field(default=60, ge=1, le=6000)
     rate_limit_screenshot_per_hour: int = Field(default=10, ge=1, le=600)
     rate_limit_cheque_claim_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_mandatory_verify_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_mandatory_add_per_minute: int = Field(default=5, ge=1, le=600)
+    rate_limit_mandatory_check_per_minute: int = Field(default=10, ge=1, le=600)
+    rate_limit_mandatory_config_per_minute: int = Field(default=20, ge=1, le=600)
+    rate_limit_mandatory_callback_per_minute: int = Field(default=60, ge=1, le=6000)
+
+    # Optional platform-wide mandatory-subscription gate. It stays disabled
+    # unless an operator sets this to an existing config whose owner has the
+    # trusted ``admin`` role. A participant's own config can never become a
+    # global policy. See docs/DECISIONS.md (ADR-113).
+    mandatory_global_config_id: int | None = Field(default=None, ge=1)
 
     # Update types requested from Telegram. ``message_reaction`` is required for
     # automatic reaction tasks; removing it disables that mode instead of
@@ -364,6 +375,7 @@ class Settings(BaseSettings):
             "cheque_secret_set": self.cheque_secret is not None,
             "cheque_key_versions": sorted(self.cheque_key_material()),
             "cheque_active_key_version": self.cheque_active_key_version,
+            "mandatory_global_config_set": self.mandatory_global_config_id is not None,
             "web_app_attestation_secret_set": self.web_app_attestation_secret is not None,
             "database_dsn": redact_dsn(self.database_url.get_secret_value()),
             "redis_dsn": redact_dsn(self.redis_url.get_secret_value()),

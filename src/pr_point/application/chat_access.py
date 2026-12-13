@@ -13,6 +13,9 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.mandatory_subscriptions import (
+    notify_managed_chat_access_change,
+)
 from pr_point.application.outbox import enqueue_notification
 from pr_point.domain.enums import (
     CampaignStatus,
@@ -75,12 +78,31 @@ async def handle_bot_access_change(
             )
         ).scalars()
     )
+    previous_status = {chat.id: chat.bot_member_status for chat in managed_chats}
     for chat in managed_chats:
         chat.bot_member_status = update.member_status
+        chat.last_checked_at = now
+        if chat.removed_at is not None:
+            # An owner removed this chat. Access events must not silently
+            # re-activate it; only an explicit add/check can do that.
+            chat.can_check_members = False
+            chat.access_state = ManagedChatAccessState.PAUSED
+            continue
         chat.can_check_members = update.access_ok
         chat.access_state = state
-        chat.last_checked_at = now
-        chat.removed_at = now if state is ManagedChatAccessState.KICKED else None
+
+    for chat in managed_chats:
+        if chat.removed_at is not None:
+            continue
+        if previous_status.get(chat.id) == update.member_status:
+            continue
+        await notify_managed_chat_access_change(
+            session,
+            managed_chat=chat,
+            member_status=update.member_status,
+            update_id=update.update_id,
+            occurred_at=now,
+        )
 
     if update.access_ok:
         await session.flush()

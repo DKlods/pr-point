@@ -2,10 +2,10 @@
 
 **Project:** PR Point Telegram bot (earn tasks, advertising campaigns, internal Points economy, cheques, Stars top-ups)
 **Canonical requirements:** [`PR_Point_Technical_Specification_v1.1_EN.md`](PR_Point_Technical_Specification_v1.1_EN.md)
-**Current phase:** Phase 10 complete (Telegram Stars top-ups and refunds, including invoice-dispatch reliability); Phase 11 not started
-**Last updated:** 11 December 2026
+**Current phase:** Phase 11 complete (Mandatory Subscription Check); Phase 12 not started
+**Last updated:** 13 December 2026
 
-> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics. Phase 9 adds the account referral dashboard, an ownership-aware transaction history, and a data-driven Levels & Benefits screen. Its correction pass broadens history to all user-owned financial activity with a documented per-operation projection, removes the level-code whitelist, and adds full RU/EN copy. Live Telegram smoke verification for Phase 9 was not performed.
+> Phase 2 review corrections are applied. Phase 3 added registration/`/start`, persisted RU/EN locale, the approved ReplyKeyboard registry, the account profile, and secured inline navigation. Phase 4 added the channel and group subscription Earn workflows, explicit Start with escrow reservation, official `getChatMember` verification, atomic settlement/release, bot permission-loss pausing, hide/report, country selection, Redis rate limiting, and outbox delivery. Phase 5 adds timed `view_post` tasks: a separate View posts category, public post-target validation, persisted server timers using PostgreSQL `clock_timestamp()`, HMAC-authenticated confirmation callbacks, fail-closed missing-gate handling, delay validation, early/expired handling, and reuse of the Phase 4 settlement/release/idempotency system. Phase 6 adds `reaction`, `bot_action`, `web_app`, and `premium_boost` task types: capability-gated automatic modes that never silently downgrade, personal-only `message_reaction` handling, manual screenshot evidence with owner/moderator review, server-side Mini App `initData` HMAC validation with single-use nonces, and `getUserChatBoosts` verification that keeps Premium eligibility separate from actual boost proof. The Phase 6 correction pass adds reaction freshness/ordering safeguards, fail-closed outbox-delivered reviewer evidence, and a fail-closed server attestation for automatic Web App confirmation. The campaign creation UI, the multi-day retention hold, bot-action integrations, and a production Mini App completion endpoint remain unimplemented and are disclosed as such. Phase 7 adds advertiser campaign management: a localized wizard, accurate preview, atomic funding from the owner's available balance, My Campaigns list/detail with PostgreSQL-derived statistics, pause/resume, and drain-and-refund cancellation. The Phase 7 correction pass adds Telegram target/permission preflight before funding, task-type-specific public target validation, an explicit verification choice that never silently downgrades automatic checks, honest informational retention copy, and full attempt-state statistics. Phase 9 adds the account referral dashboard, an ownership-aware transaction history, and a data-driven Levels & Benefits screen. Its correction pass broadens history to all user-owned financial activity with a documented per-operation projection, removes the level-code whitelist, and adds full RU/EN copy. Live Telegram smoke verification for Phase 9 was not performed. Phase 10 adds Telegram Stars top-up packages, invoices, pre-checkout validation, atomic payment settlement, refunds with recovery, a fee waiver, `/paysupport`, and invoice-dispatch hardening. Phase 11 adds owner-managed mandatory-subscription checks over channels/groups, multi-resource participant verification, encrypted private invite links, an opt-in trusted global gate, access-loss notifications, and full RU/EN management copy; ОП remains separate from Earn and has no Points or ledger effect.
 
 ---
 
@@ -24,7 +24,7 @@
 | Phase 8 | Cheques: personal/multi, expiry, atomic claims, idempotency, rate limits, exact split | **Complete — security hardening applied (`1e28b46`); live Telegram smoke test not run** |
 | Phase 9 | Account, referrals, levels: history, rewards/carry, configurable levels/progress | **Complete — correction pass applied; live Telegram smoke test not run** |
 | Phase 10 | Telegram Stars: packages, invoices, pre-checkout, payment, refunds, `/paysupport`, waiver | **Complete — live Telegram payment not executed** |
-| Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | Not started |
+| Phase 11 | Mandatory Subscription Check: managed chats, multi-chat checks, owner settings, access loss | **Complete — live Telegram membership not executed** |
 | Phase 12 | Auto tasks: channel connection, `channel_post`, duplicate prevention, budgets, availability | Not started |
 | Phase 13 | Admin, reports, support, analytics, audit and protected admin UI | Not started |
 | Phase 14 | Hardening and release: load/concurrency/security tests, backup restore, monitoring, runbook | Not started |
@@ -1290,7 +1290,7 @@ The 38-test increase over the Phase 9 435 is exactly the Phase 10 coverage: 20 r
 - The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
 - No admin/support refund UI exists in Phase 10. Refund operations are an application service for tests and future support tooling; spent-Points cases remain in `support_review`.
 - Partial refunds, direct balance edits, withdrawals, and peer-to-peer transfers are intentionally not implemented.
-- Phase 11 (Mandatory Subscription Check) has not started.
+- Phase 11 (Mandatory Subscription Check) was not part of Phase 10; see section 24 for the later implementation.
 
 ### 23.6 Hardening pass — recovery, snapshots, and idempotency
 
@@ -1344,3 +1344,59 @@ Verification (11 December 2026, Python 3.14.10):
 | CI | [run 48882842054](https://github.com/DKlods/pr-point/actions/runs/48882842054) — success (implementation commit `75b8b18`) |
 
 Live Telegram `sendInvoice` delivery, pre-checkout, payment, refund, `getStarTransactions`, and `/paysupport` were **not executed**. The correction was verified with a fake gateway against real PostgreSQL and Redis; it does not claim a live pass.
+
+---
+
+## 24. Phase 11 — Mandatory Subscription Check (ОП)
+
+**Status:** implemented and verified locally; live Telegram membership/invite behavior not executed. Phase 12 not started.
+
+**Base commit:** `1f2373a` (Phase 10 invoice-dispatch verification). Implementation is additive; history was not rewritten.
+
+### 24.1 Scope delivered
+
+- Owner-scoped mandatory-subscription management: create the default config implicitly, add public channels/groups, verify chat type and bot administrator rights before persisting, mark items required/optional, reorder, remove items, pause/resume one resource or the config, and view recent check history.
+- Managed chats are owner-scoped rows with soft removal, access state, bot member status, and optional encrypted private invite links.
+- Participant verification reads a snapshot, calls Telegram outside any database transaction, records per-resource outcomes and one check run, and derives a localized aggregate.
+- Aggregate semantics: required items gate; `pass` requires every required item to pass; any definite required miss is `fail`; pass + unresolved is `partial`; only unresolved/error is `error`; no items is `error`; optional-only is a display pass but never a global gate.
+- A private invite link is stored as an AES-256-GCM envelope plus a keyed HMAC fingerprint. Keys are derived by HKDF from the retained cheque keyring with distinct lookup/ciphertext labels; no new secret is introduced. Owner screens show only `https://t.me/+••••••••`. Missing key material disables the feature.
+- Private invite links are rejected as add targets because `getChat` cannot resolve a token; the owner must add the bot first and use the real chat id.
+- Dedicated Redis rate-limit scopes: `mandatory_verify`, `mandatory_add`, `mandatory_access_check`, `mandatory_config`, `mandatory_callback`. Redis failure fails closed.
+- `/start` global gate is opt-in through `MANDATORY_GLOBAL_CONFIG_ID`. It requires an active config, a trusted `admin` owner, and at least one required item. With no trusted policy, `/start` is unchanged. A failing/unavailable gate never shows the menu and never grants access.
+- `my_chat_member` now updates mandatory metadata and enqueues one durable owner notification per real status change; restoration never auto-resumes, and owner-removed chats stay removed. Phase 4 campaign pause behavior is unchanged.
+- Full RU/EN copy for menu, management, wizard prompts, results, errors, confirmations, gate messages, and owner notifications. Callback data is language-neutral and re-validated for action, freshness, Telegram owner, and SQL ownership.
+
+### 24.2 Separation from Earn
+
+ОП reads and writes only `managed_chats`, `mandatory_subscription_configs`, `mandatory_subscription_items`, and `mandatory_subscription_check_runs`. It never creates Points, ledger postings, `task_completions`, settlements, referral events, or payment rows. Check runs are audit/UX support, not a reward source.
+
+### 24.3 Database and transactions
+
+No migration was required: the four tables and constraints already existed at head `b3f6a1c9d2e4`. `alembic check` reports no new operations.
+
+Owner mutations use a `UnitOfWork` and `SELECT … FOR UPDATE` on the owner/config/chat/item rows. Item insertion is idempotent; reordering temporarily parks rows above the current maximum before assigning contiguous orders, avoiding the unique `(config_id, sort_order)` constraint. Participant checks snapshot the plan in one session, release it, call the gateway, then record in a new `UnitOfWork`; Telegram is never called inside an open transaction.
+
+`details` stores only managed-chat id, required flag, per-item result, member status, retry-after, and safe reason/blocked detail. It never stores invite links or raw Telegram payloads.
+
+### 24.4 Verification (13 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **19 passed** in 8.09 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **508 passed** in 181.08 s |
+| Phase 4 subscription/start-flow/locale regressions | passed inside the full suite |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed |
+| RU/EN Babel compile | passed |
+| `uv lock --check` | passed |
+
+The 19-test increase over the Phase 10 baseline of 489 is exactly the Phase 11 coverage. No existing assertion was weakened; the dispatcher wiring test was extended for the new `mandatory` router.
+
+### 24.5 Known limitations
+
+- Live Telegram `getChat`, `getChatMember`, `getBotChatMember`, private invite joins, and `my_chat_member` delivery were **not executed** because no controlled bot/chat environment was available. This is an honest limitation, not a claimed pass.
+- The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
+- The global gate is disabled unless an operator explicitly sets `MANDATORY_GLOBAL_CONFIG_ID` to a trusted, admin-owned, active config with at least one required item. There is deliberately no UI that promotes an owner config to a global policy; that deployment decision remains an operator responsibility (ADR-113).
+- Private invite links are decrypted server-side only to build participant URL buttons. There is no admin "reveal" screen or audit row, and the bot cannot revoke a replaced Telegram invite.
+- Live rate limiting used real Redis in tests, but no production traffic volume was exercised.

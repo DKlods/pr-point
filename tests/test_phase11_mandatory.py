@@ -1,0 +1,1015 @@
+"""Phase 11 mandatory-subscription tests.
+
+Telegram is always a fake gateway. PostgreSQL is real; the suite never points
+at production data. Financial tables are untouched by ОП by design, and several
+tests assert that separation indirectly by using only the mandatory tables.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import func, select
+
+from db_helpers import make_user
+from pr_point.application.chat_access import BotAccessUpdate, handle_bot_access_change
+from pr_point.application.mandatory_subscriptions import (
+    RATE_SCOPE_ACCESS_CHECK,
+    RATE_SCOPE_ADD,
+    RATE_SCOPE_CALLBACK,
+    RATE_SCOPE_CONFIG,
+    RATE_SCOPE_VERIFY,
+    AggregateResult,
+    ManagedChatKind,
+    MandatorySubscriptionError,
+    MandatorySubscriptionService,
+    ResolvedManagedChat,
+    aggregate_result,
+    parse_chat_target,
+    register_managed_chat,
+    run_mandatory_check,
+)
+from pr_point.application.verification import VerificationStatus
+from pr_point.bot.callbacks import (
+    is_valid_mandatory,
+    mandatory_callback,
+)
+from pr_point.bot.handlers.mandatory import send_global_gate
+from pr_point.bot.screens import (
+    render_mandatory_chat,
+    render_mandatory_home,
+    render_mandatory_verify,
+)
+from pr_point.core.config import Settings
+from pr_point.core.invite_links import (
+    InviteLinkCodec,
+    InviteLinkError,
+    normalize_invite_link,
+)
+from pr_point.domain.enums import UserRole
+from pr_point.infrastructure.db.models.mandatory import (
+    ManagedChat,
+    MandatorySubscriptionCheckRun,
+    MandatorySubscriptionConfig,
+    MandatorySubscriptionItem,
+)
+from pr_point.infrastructure.db.models.platform_tables import NotificationOutbox
+from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+from pr_point.infrastructure.telegram import (
+    ADMIN_STATUSES,
+    ChatBoostState,
+    ChatInfo,
+    ChatMemberState,
+    TelegramCallError,
+    TelegramFailure,
+)
+
+SECRET = "phase11-invite-secret-" + "x" * 20
+
+
+class FakeGateway:
+    def __init__(self) -> None:
+        self.chats: dict[object, ChatInfo] = {}
+        self.bot_members: dict[int, ChatMemberState] = {}
+        self.members: dict[tuple[int, int], ChatMemberState] = {}
+        self.errors: dict[tuple[str, object], TelegramCallError] = {}
+
+    def add_chat(
+        self,
+        key: object,
+        chat_id: int,
+        *,
+        chat_type: str = "channel",
+        title: str = "Resource",
+        username: str | None = None,
+    ) -> None:
+        self.chats[key] = ChatInfo(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            title=title,
+            username=username,
+            join_by_request=False,
+        )
+
+    def set_bot(self, chat_id: int, status: str = "administrator") -> None:
+        self.bot_members[chat_id] = ChatMemberState(
+            status=status, is_member=status in ADMIN_STATUSES, user_id=1
+        )
+
+    def set_member(
+        self,
+        chat_id: int,
+        user_id: int,
+        status: str,
+        *,
+        is_member: bool | None = None,
+    ) -> None:
+        member = status in {"member", "administrator", "creator"}
+        self.members[(chat_id, user_id)] = ChatMemberState(
+            status=status,
+            is_member=member if is_member is None else is_member,
+            user_id=user_id,
+        )
+
+    def fail(self, method: str, key: object, failure: TelegramFailure, retry: int | None = None):
+        self.errors[(method, key)] = TelegramCallError(failure, method=method, retry_after=retry)
+
+    async def get_chat(self, chat_id: int | str) -> ChatInfo:
+        if ("get_chat", chat_id) in self.errors:
+            raise self.errors[("get_chat", chat_id)]
+        chat = self.chats.get(chat_id)
+        if chat is None:
+            raise TelegramCallError(TelegramFailure.CHAT_NOT_FOUND, method="getChat")
+        return chat
+
+    async def get_bot_chat_member(self, chat_id: int) -> ChatMemberState:
+        if ("bot", chat_id) in self.errors:
+            raise self.errors[("bot", chat_id)]
+        member = self.bot_members.get(chat_id)
+        if member is None:
+            raise TelegramCallError(TelegramFailure.BOT_NOT_ADMIN, method="getChatMember")
+        return member
+
+    async def get_chat_member(self, chat_id: int, user_id: int) -> ChatMemberState:
+        if ("member", (chat_id, user_id)) in self.errors:
+            raise self.errors[("member", (chat_id, user_id))]
+        member = self.members.get((chat_id, user_id))
+        if member is None:
+            raise TelegramCallError(TelegramFailure.CHAT_NOT_FOUND, method="getChatMember")
+        return member
+
+    async def get_user_chat_boosts(self, chat_id: int, user_id: int) -> ChatBoostState:
+        return ChatBoostState(chat_id=chat_id, user_id=user_id, boost_count=0)
+
+
+def resolved(
+    chat_id: int,
+    *,
+    title: str = "Resource",
+    chat_type: str = "channel",
+    username: str | None = None,
+    bot_status: str = "administrator",
+) -> ResolvedManagedChat:
+    return ResolvedManagedChat(
+        chat=ChatInfo(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            title=title,
+            username=username,
+            join_by_request=False,
+        ),
+        bot_member=ChatMemberState(
+            status=bot_status,
+            is_member=bot_status in ADMIN_STATUSES,
+            user_id=1,
+        ),
+    )
+
+
+async def _owner(session_factory, telegram_id: int = 7001):
+    async with UnitOfWork(session_factory) as uow:
+        return await make_user(uow.session, telegram_id)
+
+
+async def _new_user(session_factory, telegram_id: int):
+    async with UnitOfWork(session_factory) as uow:
+        return await make_user(uow.session, telegram_id)
+
+
+async def _config_with_chats(session_factory, owner_id: int, chat_ids: list[int]):
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(owner_id)
+        for chat_id in chat_ids:
+            chat = await service.persist_managed_chat(
+                owner_id, resolved(chat_id, title=f"Chat {chat_id}")
+            )
+            await service.add_item(owner_id, config.id, chat.id)
+        return config.id
+
+
+async def _count(session_factory, model) -> int:
+    async with session_factory() as session:
+        return int((await session.execute(select(func.count()).select_from(model))).scalar_one())
+
+
+# ---------------------------------------------------------------- A. lifecycle
+
+
+async def test_owner_lifecycle_ordering_and_resume(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    gateway = FakeGateway()
+    gateway.add_chat("alpha", -1001, username="alpha")
+    gateway.set_bot(-1001)
+    gateway.add_chat("betagroup", -1002, chat_type="supergroup", username="betagroup")
+    gateway.set_bot(-1002)
+
+    first = await register_managed_chat(
+        session_factory, gateway, owner.id, "@alpha", ManagedChatKind.CHANNEL
+    )
+    second = await register_managed_chat(
+        session_factory, gateway, owner.id, "https://t.me/betagroup", ManagedChatKind.GROUP
+    )
+    assert first.id != second.id
+    assert first.can_check_members is True
+    assert second.chat_type == "supergroup"
+
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(owner.id)
+        await service.add_item(owner.id, config.id, first.id)
+        view = await service.add_item(owner.id, config.id, second.id)
+        assert [item.managed_chat_id for item in view.items] == [first.id, second.id]
+
+        moved = await service.move_item(owner.id, config.id, second.id, "up")
+        assert [item.managed_chat_id for item in moved.items] == [second.id, first.id]
+        again = await service.move_item(owner.id, config.id, second.id, "up")
+        assert [item.managed_chat_id for item in again.items] == [second.id, first.id]
+
+        optional = await service.set_item_required(owner.id, config.id, first.id, False)
+        assert optional.items[1].is_required is False
+
+        paused = await service.set_config_active(owner.id, config.id, False)
+        assert paused.is_active is False
+        resumed = await service.resume_config(owner.id, config.id)
+        assert resumed.is_active is True
+
+        await service.pause_chat(owner.id, first.id)
+        await service.set_config_active(owner.id, config.id, False)
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await service.resume_config(owner.id, config.id)
+        assert exc.value.code == "resume_needs_check"
+        with pytest.raises(MandatorySubscriptionError):
+            await service.resume_chat(owner.id, first.id)
+        restored = await service.apply_access(
+            owner.id,
+            first.id,
+            ChatMemberState(status="administrator", is_member=True, user_id=1),
+        )
+        assert restored.can_check_members is True
+        assert restored.access_state == "ok"
+        assert (await service.resume_config(owner.id, config.id)).is_active is True
+
+        await service.remove_item(owner.id, config.id, second.id)
+        trimmed = await service.home(owner.id)
+        assert trimmed.config is not None
+        assert [item.managed_chat_id for item in trimmed.config.items] == [first.id]
+
+        await service.remove_chat(owner.id, first.id)
+        empty = await service.home(owner.id)
+        assert empty.config is not None
+        assert empty.config.items == ()
+
+
+async def test_add_requires_bot_admin_and_matching_type(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    gateway = FakeGateway()
+    gateway.add_chat("plain", -2001, username="plain")
+    gateway.set_bot(-2001, "member")
+
+    with pytest.raises(MandatorySubscriptionError) as exc:
+        await register_managed_chat(
+            session_factory, gateway, owner.id, "@plain", ManagedChatKind.CHANNEL
+        )
+    assert exc.value.code == "bot_not_admin"
+
+    gateway.set_bot(-2001)
+    with pytest.raises(MandatorySubscriptionError) as exc:
+        await register_managed_chat(
+            session_factory, gateway, owner.id, "@plain", ManagedChatKind.GROUP
+        )
+    assert exc.value.code == "type_mismatch"
+
+
+# ------------------------------------------------------ B. private link secrecy
+
+
+async def test_private_invite_link_is_encrypted_and_never_rendered(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    codec = InviteLinkCodec(keys={1: SECRET}, active_version=1)
+    link = "https://t.me/+abcdefgh12345"
+
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session, codec=codec)
+        chat = await service.persist_managed_chat(
+            owner.id, resolved(-3001, username=None, chat_type="group")
+        )
+        assert chat.join_link is None
+        view = await service.set_invite_link(owner.id, chat.id, link)
+        assert view.has_invite_link is True
+        assert view.masked_invite_link == "https://t.me/+••••••••"
+        assert link not in (view.masked_invite_link or "")
+        assert codec.matches(link, codec.fingerprint(link))
+
+    async with session_factory() as session:
+        row = await session.get(ManagedChat, view.id)
+        assert row is not None
+        assert row.invite_link_ciphertext is not None
+        assert link.encode() not in row.invite_link_ciphertext
+        assert len(row.invite_link_fingerprint) == 32
+        home = await MandatorySubscriptionService(session, codec=codec).home(owner.id)
+        rendered = render_mandatory_home(home, "ru")
+        assert link not in rendered
+        assert "t.me/+" not in rendered
+
+    wrong = InviteLinkCodec(keys={2: "another-secret-" + "y" * 20}, active_version=2)
+    with pytest.raises(InviteLinkError):
+        wrong.decrypt(row.invite_link_ciphertext)
+
+    async with UnitOfWork(session_factory) as uow:
+        without_key = MandatorySubscriptionService(uow.session, codec=None)
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await without_key.set_invite_link(owner.id, view.id, link)
+        assert exc.value.code == "invite_secret_missing"
+
+    assert normalize_invite_link("t.me/+abcdefgh12345") == link
+    for bad in (
+        "https://t.me/publicchannel",
+        "https://t.me/c/12345/1",
+        "https://example.com/+abcdefgh12345",
+    ):
+        assert normalize_invite_link(bad) is None
+    with pytest.raises(MandatorySubscriptionError) as exc:
+        parse_chat_target("https://t.me/+abcdefgh12345")
+    assert exc.value.code == "private_link_unsupported"
+
+
+# ------------------------------------------- C. multi-chat outcomes and failures
+
+
+async def test_multi_chat_aggregate_and_transient_failures(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7002)
+    config_id = await _config_with_chats(session_factory, owner.id, [-4001, -4002, -4003])
+    gateway = FakeGateway()
+    gateway.set_member(-4001, worker.telegram_id, "member")
+    gateway.set_member(-4002, worker.telegram_id, "left")
+    gateway.fail("member", (-4003, worker.telegram_id), TelegramFailure.RATE_LIMITED, retry=9)
+
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert report.result is AggregateResult.FAIL
+    assert report.items[2].result is VerificationStatus.RATE_LIMITED
+    assert report.items[2].retry_after == 9
+    assert report.has_temporary is True
+    assert await _count(session_factory, MandatorySubscriptionCheckRun) == 1
+
+    gateway.set_member(-4002, worker.telegram_id, "member")
+    gateway.errors.pop(("member", (-4003, worker.telegram_id)))
+    gateway.fail("member", (-4003, worker.telegram_id), TelegramFailure.SERVER)
+    partial = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert partial.result is AggregateResult.PARTIAL
+
+    gateway.fail("member", (-4003, worker.telegram_id), TelegramFailure.NETWORK)
+    gateway.fail("member", (-4001, worker.telegram_id), TelegramFailure.SERVER)
+    gateway.fail("member", (-4002, worker.telegram_id), TelegramFailure.NETWORK)
+    error = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert error.result is AggregateResult.ERROR
+
+    gateway.errors.clear()
+    for chat_id in (-4001, -4002, -4003):
+        gateway.set_member(chat_id, worker.telegram_id, "creator")
+    passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert passed.result is AggregateResult.PASS
+
+    # An optional resource never blocks a pass.
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        extra = await service.persist_managed_chat(owner.id, resolved(-4004))
+        await service.add_item(owner.id, config_id, extra.id, required=False)
+    gateway.set_member(-4004, worker.telegram_id, "left")
+    still_passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert still_passed.result is AggregateResult.PASS
+    assert any(not item.is_required for item in still_passed.items)
+
+
+async def test_chat_not_found_is_error_and_updates_access(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7003)
+    config_id = await _config_with_chats(session_factory, owner.id, [-4101])
+    gateway = FakeGateway()
+    gateway.fail("member", (-4101, worker.telegram_id), TelegramFailure.CHAT_NOT_FOUND)
+
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert report.result is AggregateResult.ERROR
+    assert report.items[0].result is VerificationStatus.CHAT_NOT_FOUND
+    async with session_factory() as session:
+        chat = (
+            await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -4101))
+        ).scalar_one()
+        assert chat.access_state.value == "chat_not_found"
+        assert chat.can_check_members is False
+
+
+async def test_access_loss_blocks_participant_without_granting(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    config_id = await _config_with_chats(session_factory, owner.id, [-4201])
+    async with session_factory() as session:
+        managed = (
+            await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -4201))
+        ).scalar_one()
+        managed_chat_id = managed.id
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_chat_id)
+    worker = await _new_user(session_factory, 7004)
+    gateway = FakeGateway()
+    gateway.set_member(-4201, worker.telegram_id, "member")
+
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert report.result is AggregateResult.ERROR
+    assert report.passed is False
+    assert report.items[0].result is VerificationStatus.PERMANENT_FAILURE
+
+
+# ------------------------------------------------------ D. global gate safety
+
+
+async def test_global_policy_requires_operator_selection_and_admin_owner(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    config_id = await _config_with_chats(session_factory, owner.id, [-5001])
+
+    async with session_factory() as session:
+        service = MandatorySubscriptionService(session)
+        assert await service.trusted_global_policy(None) is None
+        assert await service.trusted_global_policy(config_id) is None
+
+    async with UnitOfWork(session_factory) as uow:
+        user = await uow.session.get(type(owner), owner.id)
+        user.role = UserRole.ADMIN
+    async with session_factory() as session:
+        policy = await MandatorySubscriptionService(session).trusted_global_policy(config_id)
+        assert policy is not None and policy.config_id == config_id
+
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_config_active(
+            owner.id, config_id, False
+        )
+    async with session_factory() as session:
+        assert await MandatorySubscriptionService(session).trusted_global_policy(config_id) is None
+
+
+async def test_optional_only_config_is_not_a_global_gate(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        user = await uow.session.get(type(owner), owner.id)
+        user.role = UserRole.ADMIN
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(owner.id)
+        chat = await service.persist_managed_chat(owner.id, resolved(-5101))
+        await service.add_item(owner.id, config.id, chat.id, required=False)
+        config_id = config.id
+    async with session_factory() as session:
+        assert await MandatorySubscriptionService(session).trusted_global_policy(config_id) is None
+
+
+async def test_global_gate_fails_closed_and_never_shows_menu(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        user = await uow.session.get(type(owner), owner.id)
+        user.role = UserRole.ADMIN
+    config_id = await _config_with_chats(session_factory, owner.id, [-5201])
+    worker = await _new_user(session_factory, 7005)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+
+    message = FakeMessage()
+    gateway = FakeGateway()
+    gateway.set_member(-5201, worker.telegram_id, "left")
+    blocked = await send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    assert blocked is True
+    assert message.answers and "limited" in message.answers[-1].lower()
+
+    passing = FakeGateway()
+    passing.set_member(-5201, worker.telegram_id, "member")
+    message = FakeMessage()
+    assert (
+        await send_global_gate(message, worker, session_factory, settings, "en", passing) is False
+    )
+    assert message.answers == []
+
+    message = FakeMessage()
+    assert await send_global_gate(message, worker, session_factory, settings, "en", None) is True
+    assert "temporarily unavailable" in message.answers[-1].lower()
+
+
+async def test_untrusted_selected_config_does_not_gate(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    config_id = await _config_with_chats(session_factory, owner.id, [-5301])
+    worker = await _new_user(session_factory, 7006)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = FakeGateway()
+    gateway.set_member(-5301, worker.telegram_id, "left")
+    assert (
+        await send_global_gate(message, worker, session_factory, settings, "en", gateway) is False
+    )
+    assert message.answers == []
+
+
+# ------------------------------------- E. my_chat_member and no auto-resume
+
+
+async def test_my_chat_member_loss_restore_notifies_once_and_never_resumes(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    config_id = await _config_with_chats(session_factory, owner.id, [-6001])
+
+    loss = BotAccessUpdate(
+        chat_id=-6001,
+        chat_type="channel",
+        title="Resource",
+        member_status="member",
+        update_id=11,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, loss)
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, loss)
+
+    assert await _count(session_factory, NotificationOutbox) == 1
+    async with session_factory() as session:
+        notification = (
+            await session.execute(
+                select(NotificationOutbox).where(
+                    NotificationOutbox.event_type == "mandatory.access_lost"
+                )
+            )
+        ).scalar_one()
+        assert notification.params["reason"] not in {"member", "left", "kicked"}
+        assert notification.params["reason"]
+    async with session_factory() as session:
+        chat = (
+            await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -6001))
+        ).scalar_one()
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+        config = await session.get(MandatorySubscriptionConfig, config_id)
+        assert config.is_active is True  # loss does not silently rewrite policy
+
+    restore = BotAccessUpdate(
+        chat_id=-6001,
+        chat_type="channel",
+        title="Resource",
+        member_status="administrator",
+        update_id=12,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_config_active(
+            owner.id, config_id, False
+        )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+
+    async with session_factory() as session:
+        config = await session.get(MandatorySubscriptionConfig, config_id)
+        assert config.is_active is False  # restoration never auto-resumes
+        chat = (
+            await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -6001))
+        ).scalar_one()
+        assert chat.access_state.value == "ok"
+        assert chat.can_check_members is True
+        removed_chat_id = chat.id
+    assert await _count(session_factory, NotificationOutbox) == 2
+
+    # An owner-removed chat is not resurrected by a later membership update.
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_chat(owner.id, removed_chat_id)
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, removed_chat_id)
+        assert chat is not None
+        assert chat.removed_at is not None
+        assert chat.can_check_members is False
+        assert chat.access_state.value == "paused"
+    assert await _count(session_factory, NotificationOutbox) == 2
+
+
+# --------------------------------- F. ownership, concurrency, idempotency
+
+
+async def test_ownership_boundaries_and_duplicate_clicks(clean_db, session_factory) -> None:
+    first = await _owner(session_factory, 7101)
+    async with UnitOfWork(session_factory) as uow:
+        second = await make_user(uow.session, 7102)
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(first.id)
+        chat = await service.persist_managed_chat(first.id, resolved(-7001))
+        config_id, chat_id = config.id, chat.id
+
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await service.add_item(second.id, config_id, chat_id)
+        assert exc.value.code == "config_not_found"
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await service.get_chat(second.id, chat_id)
+        assert exc.value.code == "chat_not_found"
+        with pytest.raises(MandatorySubscriptionError):
+            await service.set_item_required(second.id, config_id, chat_id, False)
+
+    async def duplicate_add() -> None:
+        async with UnitOfWork(session_factory) as uow:
+            await MandatorySubscriptionService(uow.session).add_item(first.id, config_id, chat_id)
+
+    await asyncio.gather(*(duplicate_add() for _ in range(5)))
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id
+                )
+            )
+        ).scalars()
+        assert len(list(rows)) == 1
+
+
+async def test_concurrent_checks_are_independent_rows(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7103)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7101])
+    gateway = FakeGateway()
+    gateway.set_member(-7101, worker.telegram_id, "member")
+
+    reports = await asyncio.gather(
+        *(
+            run_mandatory_check(
+                session_factory,
+                gateway,
+                config_id,
+                user_id=worker.id,
+                telegram_id=worker.telegram_id,
+            )
+            for _ in range(4)
+        )
+    )
+    assert all(report.result is AggregateResult.PASS for report in reports)
+    assert await _count(session_factory, MandatorySubscriptionCheckRun) == 4
+    assert len({report.run_id for report in reports}) == 4
+
+
+# ------------------------------------------ G. localization and callback safety
+
+
+async def test_screens_are_localized_and_hide_private_links(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    codec = InviteLinkCodec(keys={1: SECRET}, active_version=1)
+    link = "https://t.me/+abcdefgh12345"
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session, codec=codec)
+        config = await service.ensure_config(owner.id)
+        chat = await service.persist_managed_chat(
+            owner.id, resolved(-8001, username=None, chat_type="group", title="Private")
+        )
+        await service.set_invite_link(owner.id, chat.id, link)
+        await service.add_item(owner.id, config.id, chat.id)
+        config_id = config.id
+    async with session_factory() as session:
+        home = await MandatorySubscriptionService(session, codec=codec).home(owner.id)
+        chat_view = await MandatorySubscriptionService(session, codec=codec).get_chat(
+            owner.id, chat.id
+        )
+
+    for locale in ("ru", "en"):
+        owner_text = render_mandatory_home(home, locale)
+        chat_text = render_mandatory_chat(chat_view, home.config, locale)
+        assert "mandatory." not in owner_text
+        assert "{" not in owner_text
+        assert "mandatory." not in chat_text
+        assert link not in owner_text + chat_text
+        assert "Private" in chat_text
+
+    gateway = FakeGateway()
+    gateway.set_member(-8001, owner.telegram_id, "left")
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=owner.id,
+        telegram_id=owner.telegram_id,
+        codec=codec,
+    )
+    for locale in ("ru", "en"):
+        verify_text = render_mandatory_verify(report, locale)
+        assert "mandatory." not in verify_text
+        assert "{" not in verify_text
+        assert link not in verify_text
+
+
+def test_callback_ownership_and_staleness() -> None:
+    callback = mandatory_callback("home", 900, ref=1)
+    assert is_valid_mandatory(callback, 900) is True
+    assert is_valid_mandatory(callback, 901) is False
+    assert is_valid_mandatory(callback, 900, now=callback.issued) is True
+    assert is_valid_mandatory(callback, 900, now=callback.issued - 10_000) is False
+    with pytest.raises(ValueError):
+        mandatory_callback("unknown", 900)
+    with pytest.raises(ValueError):
+        mandatory_callback("home", 900, ref=-1)
+
+
+def test_rate_limit_scopes_are_distinct() -> None:
+    scopes = {
+        RATE_SCOPE_VERIFY,
+        RATE_SCOPE_ADD,
+        RATE_SCOPE_ACCESS_CHECK,
+        RATE_SCOPE_CONFIG,
+        RATE_SCOPE_CALLBACK,
+    }
+    assert len(scopes) == 5
+    assert all(scope.startswith("mandatory_") for scope in scopes)
+
+
+def test_aggregate_semantics_are_explicit() -> None:
+    from pr_point.application.mandatory_subscriptions import VerificationItem
+
+    def item(result: VerificationStatus, required: bool = True):
+        return VerificationItem(
+            managed_chat_id=1,
+            telegram_chat_id=1,
+            title="t",
+            chat_type="channel",
+            is_required=required,
+            sort_order=0,
+            join_link=None,
+            result=result,
+        )
+
+    assert aggregate_result([item(VerificationStatus.PASS)]) is AggregateResult.PASS
+    assert aggregate_result([item(VerificationStatus.NOT_MEMBER)]) is AggregateResult.FAIL
+    assert (
+        aggregate_result(
+            [
+                item(VerificationStatus.PASS),
+                item(VerificationStatus.TEMPORARY_FAILURE),
+            ]
+        )
+        is AggregateResult.PARTIAL
+    )
+    assert aggregate_result([item(VerificationStatus.TEMPORARY_FAILURE)]) is AggregateResult.ERROR
+    assert (
+        aggregate_result([item(VerificationStatus.NOT_MEMBER, required=False)])
+        is AggregateResult.PASS
+    )
+    assert aggregate_result([]) is AggregateResult.ERROR
+
+
+class FakeMessage:
+    def __init__(self) -> None:
+        self.answers: list[str] = []
+
+    async def answer(self, text: str, **kwargs) -> None:
+        self.answers.append(text)
+
+
+class FakeState:
+    def __init__(self, state: str | None = None, data: dict | None = None) -> None:
+        self.state = state
+        self.data = data or {}
+
+    async def clear(self) -> None:
+        self.state = None
+        self.data = {}
+
+    async def set_state(self, state) -> None:
+        self.state = state.state if hasattr(state, "state") else str(state)
+
+    async def update_data(self, **kwargs) -> None:
+        self.data.update(kwargs)
+
+    async def get_data(self) -> dict:
+        return dict(self.data)
+
+    async def get_state(self) -> str | None:
+        return self.state
+
+
+class FakeEditableMessage:
+    def __init__(self) -> None:
+        self.edits: list[tuple[str, object]] = []
+        self.answers: list[str] = []
+
+    async def edit_text(self, text: str, reply_markup=None) -> None:
+        self.edits.append((text, reply_markup))
+
+    async def answer(self, text: str, **kwargs) -> None:
+        self.answers.append(text)
+
+
+class FakeCallback:
+    def __init__(self, telegram_id: int, message: FakeEditableMessage) -> None:
+        from types import SimpleNamespace
+
+        self.from_user = SimpleNamespace(id=telegram_id)
+        self.message = message
+        self.answers: list[tuple[str | None, bool]] = []
+
+    async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+        self.answers.append((text, show_alert))
+
+
+async def test_handler_home_item_and_history_flow(clean_db, session_factory) -> None:
+    from datetime import datetime
+
+    from pr_point.bot.handlers.mandatory import handle_mandatory_callback
+
+    owner = await _owner(session_factory)
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(owner.id)
+        chat = await service.persist_managed_chat(owner.id, resolved(-8101, title="Managed"))
+        await service.add_item(owner.id, config.id, chat.id)
+        config_id, chat_id = config.id, chat.id
+    state = FakeState()
+    settings = Settings(_env_file=None)
+
+    message = FakeEditableMessage()
+    callback = FakeCallback(owner.telegram_id, message)
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("home", owner.telegram_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "Managed" in message.edits[-1][0]
+
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("open", owner.telegram_id, ref=chat_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "Managed" in message.edits[-1][0]
+    assert "required" in message.edits[-1][0]
+
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("optional", owner.telegram_id, ref=chat_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "optional" in message.edits[-1][0]
+
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("item_remove", owner.telegram_id, ref=chat_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "Add to check list" in [
+        button.text for row in message.edits[-1][1].inline_keyboard for button in row
+    ]
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("item_add", owner.telegram_id, ref=chat_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "required" in message.edits[-1][0]
+
+    await handle_mandatory_callback(
+        callback,
+        mandatory_callback("history", owner.telegram_id, ref=config_id),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert "Recent checks" in message.edits[-1][0]
+
+    # A stale callback and a foreign owner are rejected.
+    stale = mandatory_callback(
+        "home", owner.telegram_id, issued=int(datetime.now(UTC).timestamp()) - 10_000
+    )
+    stale_callback = FakeCallback(owner.telegram_id, FakeEditableMessage())
+    await handle_mandatory_callback(
+        stale_callback,
+        stale,
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+    assert stale_callback.answers and stale_callback.answers[-1][1] is True
+    await handle_mandatory_callback(
+        FakeCallback(999_999, FakeEditableMessage()),
+        mandatory_callback("home", 999_999),
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=settings,
+        state=state,
+    )
+
+
+async def test_handler_add_text_registers_chat_and_item(clean_db, session_factory) -> None:
+    from pr_point.bot.handlers.mandatory import (
+        MandatoryStates,
+        handle_mandatory_text,
+    )
+
+    owner = await _owner(session_factory)
+    gateway = FakeGateway()
+    gateway.add_chat("handlerchannel", -8201, username="handlerchannel")
+    gateway.set_bot(-8201)
+    state = FakeState(MandatoryStates.waiting_target.state, {"kind": "channel"})
+    message = FakeEditableMessage()
+    message.text = "@handlerchannel"
+    from types import SimpleNamespace
+
+    message.from_user = SimpleNamespace(id=owner.telegram_id)
+
+    await handle_mandatory_text(
+        message,
+        state,
+        user=owner,
+        session_factory=session_factory,
+        locale="en",
+        settings=Settings(_env_file=None),
+        telegram_gateway=gateway,
+    )
+    async with session_factory() as session:
+        chat = (
+            await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -8201))
+        ).scalar_one()
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.managed_chat_id == chat.id
+                    )
+                )
+            ).scalars()
+        )
+    assert len(items) == 1 and items[0].is_required is True
+    assert state.state is None
+    assert message.answers

@@ -58,6 +58,12 @@ Copy `.env.example` to `.env`. Never commit `.env`.
 | `CHEQUE_KEYS` | bot | `{}` | JSON map of retained non-zero key versions, for example `{"1":"<32+ chars>"}`. Never commit real values. |
 | `CHEQUE_ACTIVE_KEY_VERSION` | bot | `0` | Version used for new cheques; must exist in `CHEQUE_SECRET` or `CHEQUE_KEYS`. Existing rows keep their stored version. |
 | `RATE_LIMIT_CHEQUE_CLAIM_PER_MINUTE` | bot | `10` | Per-user cheque claim attempts; Redis unavailable fails closed. Per-hour/per-cheque buckets are not implemented. |
+| `RATE_LIMIT_MANDATORY_VERIFY_PER_MINUTE` | bot | `10` | Participant subscription checks; separate from Earn and cheque buckets. |
+| `RATE_LIMIT_MANDATORY_ADD_PER_MINUTE` | bot | `5` | Owner add-chat attempts. |
+| `RATE_LIMIT_MANDATORY_CHECK_PER_MINUTE` | bot | `10` | Owner access checks. |
+| `RATE_LIMIT_MANDATORY_CONFIG_PER_MINUTE` | bot | `20` | Owner item/config mutations. |
+| `RATE_LIMIT_MANDATORY_CALLBACK_PER_MINUTE` | bot | `60` | Mandatory-subscription callback spam guard. |
+| `MANDATORY_GLOBAL_CONFIG_ID` | bot | unset | Optional platform-wide gate. Must reference an active config owned by a trusted `admin` with at least one required item. Unset keeps the gate disabled. |
 
 Secrets are parsed as `SecretStr`. `Settings.safe_summary()`, the JSON formatter, and configuration errors never print a token or DSN password. Validation errors are rendered without pydantic's `input_value`.
 

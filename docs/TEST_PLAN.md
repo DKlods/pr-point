@@ -843,3 +843,45 @@ Manual Premium Boost evidence is a screenshot reviewed by the campaign owner/mod
 | CI | GitHub Actions | **not executed; no pass claimed** |
 
 The test environment uses real PostgreSQL and Redis; the SQLAlchemy C-extension wheels were unavailable under host policy, so the pure-Python fallback was used. That is a local environment limitation, not a test-only mock of the database.
+
+---
+
+## 20. Phase 11 executed test record — mandatory subscription checks (13 December 2026)
+
+### 20.1 Coverage groups
+
+| Group | Scenarios |
+|---|---|
+| A. Owner lifecycle | Add public username/link; type check; bot-admin requirement; config creation; item add/dedupe; required/optional toggle; ordering up/down at edges; pause/resume rules; chat pause/resume/check; item/chat removal. |
+| B. Private-link secrecy | AES-GCM ciphertext contains no plaintext; 32-byte keyed fingerprint; masked rendering; wrong-key decryption fails; missing codec fails closed; private link rejected as an add target; malformed public/private links rejected. |
+| C. Multi-resource outcomes | Member/creator pass; left fail; 429 with `retry_after`; server/network temporary failures; `partial`; all-unresolved `error`; chat-not-found access update; paused-resource error; optional item does not block a pass; one check-run row per report. |
+| D. Global gate safety | No selection → no policy; untrusted owner → no policy; paused config → no policy; optional-only config → no policy; trusted active config → gate; failing gate shows no menu; passing gate continues; unavailable gateway fails closed; untrusted selected config does not gate. |
+| E. `my_chat_member` | Loss updates metadata and notifies once; duplicate update does not duplicate outbox; restoration does not auto-resume; owner-removed chat stays removed; notification count assertions. |
+| F. Ownership/concurrency/idempotency | Cross-owner config/chat mutations rejected; five concurrent duplicate adds produce one row; four concurrent checks produce four independent runs. |
+| G. Localization/UI | RU/EN owner, chat, and verify screens render without missing keys or placeholders; private link absent from all rendered text; stale/foreign callbacks rejected; unknown/invalid callback actions raise; five distinct rate-limit scopes; aggregate semantics asserted directly; handler home/open/optional/history flow; add-text flow persists a required item. |
+
+### 20.2 Executed checks (13 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **19 passed** in 8.09 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **508 passed** in 181.08 s |
+| Phase 4 subscription/start-flow/locale regressions | passed inside the full suite |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed |
+| RU/EN Babel compile | passed |
+| `uv lock --check` | passed |
+
+The 19-test increase over the Phase 10 baseline of 489 is exactly the Phase 11 coverage. No existing assertion was weakened; the dispatcher wiring test was extended for the new `mandatory` router.
+
+### 20.3 Staging checklist (not executed)
+
+- [ ] Add a real public channel and a real public group where the bot is administrator; confirm type mismatch and non-admin rejection.
+- [ ] Attach a real private invite link, confirm the owner screen shows only the mask, and confirm a participant receives a working URL button after a failed check.
+- [ ] Verify a participant who is a member, one who is not, one with a pending join request, and one after a 429.
+- [ ] Remove the bot from the chat and confirm the owner notification; restore rights and confirm no automatic resume; run Check access then Resume.
+- [ ] Configure `MANDATORY_GLOBAL_CONFIG_ID` with a trusted admin-owned active config; confirm failing users see no menu and passing users do; unset it and confirm normal `/start`.
+- [ ] Repeat Verify, Add, Pause/Resume, and callback clicks quickly to confirm rate limiting and idempotency.
+
+Live Telegram was **not executed** in Phase 11. This is an honest limitation, not a claimed pass.

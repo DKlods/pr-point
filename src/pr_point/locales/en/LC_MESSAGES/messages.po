@@ -1903,3 +1903,366 @@ msgstr "Payment received: {stars} ⭐ credited as {points} Points. Order #{order
 
 msgid "notify.stars.refunded"
 msgstr "Refund for order #{order_id} confirmed: {stars} ⭐, {points} Points deducted."
+
+msgid "mandatory.title"
+msgstr "🔎 Mandatory subscription"
+
+msgid "mandatory.empty"
+msgstr "You have not added any channels or groups yet."
+
+msgid "mandatory.empty.hint"
+msgstr "Add a channel or group where this bot is an administrator. The bot checks administrator rights before saving it."
+
+msgid "mandatory.config.line"
+msgstr "Status: {state}"
+
+msgid "mandatory.config.active"
+msgstr "active"
+
+msgid "mandatory.config.paused"
+msgstr "paused"
+
+msgid "mandatory.no_items"
+msgstr "No resources are assigned to the check yet."
+
+msgid "mandatory.item_line"
+msgstr "{state} — {title} ({kind})"
+
+msgid "mandatory.required"
+msgstr "required"
+
+msgid "mandatory.optional"
+msgstr "optional"
+
+msgid "mandatory.gate_available"
+msgstr "A platform-wide subscription check is active."
+
+msgid "mandatory.home.hint"
+msgstr "Open a resource to check access, change its role, or reorder the list."
+
+msgid "mandatory.add_channel"
+msgstr "➕ Add channel"
+
+msgid "mandatory.add_group"
+msgstr "➕ Add group"
+
+msgid "mandatory.verify"
+msgstr "✅ Check subscription"
+
+msgid "mandatory.check_subscription"
+msgstr "✅ Check my subscription"
+
+msgid "mandatory.config.pause_button"
+msgstr "⏸ Pause check"
+
+msgid "mandatory.config.resume_button"
+msgstr "▶️ Resume check"
+
+msgid "mandatory.history_button"
+msgstr "🕘 History"
+
+msgid "mandatory.chat.title"
+msgstr "🔎 {title}"
+
+msgid "mandatory.chat.type"
+msgstr "Type: {chat_type}"
+
+msgid "mandatory.chat.telegram_id"
+msgstr "Telegram chat ID: {chat_id}"
+
+msgid "mandatory.chat.access"
+msgstr "Access: {state}"
+
+msgid "mandatory.chat.bot_status"
+msgstr "Bot status: {status}"
+
+msgid "mandatory.chat.username"
+msgstr "Public username: @{username}"
+
+msgid "mandatory.chat.invite_set"
+msgstr "Private invite link: {masked} (encrypted, never shown in full)"
+
+msgid "mandatory.chat.last_checked"
+msgstr "Last checked: {when}"
+
+msgid "mandatory.chat.item"
+msgstr "In the check list: {kind}"
+
+msgid "mandatory.chat.not_in_config"
+msgstr "Not in the check list. Add it from the home screen."
+
+msgid "mandatory.remove.confirm"
+msgstr "Remove “{title}” from your managed chats? Check items that use it will also be removed."
+
+msgid "mandatory.remove.confirm_button"
+msgstr "Remove"
+
+msgid "mandatory.check_access"
+msgstr "🔄 Check access"
+
+msgid "mandatory.resume"
+msgstr "▶️ Resume"
+
+msgid "mandatory.pause"
+msgstr "⏸ Pause"
+
+msgid "mandatory.mark_optional"
+msgstr "Mark optional"
+
+msgid "mandatory.mark_required"
+msgstr "Mark required"
+
+msgid "mandatory.remove_item"
+msgstr "Remove from list"
+
+msgid "mandatory.move_up"
+msgstr "⬆️ Move up"
+
+msgid "mandatory.move_down"
+msgstr "⬇️ Move down"
+
+msgid "mandatory.invite_set"
+msgstr "🔐 Set private invite link"
+
+msgid "mandatory.invite_replace"
+msgstr "🔐 Replace invite link"
+
+msgid "mandatory.invite_clear"
+msgstr "🗑 Clear invite link"
+
+msgid "mandatory.remove_chat"
+msgstr "🗑 Remove chat"
+
+msgid "mandatory.verify.title"
+msgstr "🔎 Subscription check: {name}"
+
+msgid "mandatory.gate.intro"
+msgstr "Access is limited until the required subscriptions are confirmed."
+
+msgid "mandatory.verify.none"
+msgstr "No resources are configured for this check."
+
+msgid "mandatory.verify.item"
+msgstr "{status} — {title} ({kind})"
+
+msgid "mandatory.verify.aggregate"
+msgstr "Result: {result}"
+
+msgid "mandatory.verify.pass_hint"
+msgstr "All required subscriptions are confirmed."
+
+msgid "mandatory.verify.fail_hint"
+msgstr "Some required subscriptions are missing. Join them and check again."
+
+msgid "mandatory.verify.partial_hint"
+msgstr "Some required subscriptions could not be verified. Try again in a moment."
+
+msgid "mandatory.verify.error_hint"
+msgstr "The check could not be completed. Nothing was granted; please try again later."
+
+msgid "mandatory.verify.retry_hint"
+msgstr "Telegram is rate-limiting or temporarily unavailable. Wait and retry."
+
+msgid "mandatory.verify.join"
+msgstr "Join: {title}"
+
+msgid "mandatory.verify.again"
+msgstr "🔄 Check again"
+
+msgid "mandatory.history.title"
+msgstr "🕘 Recent checks"
+
+msgid "mandatory.history.empty"
+msgstr "No checks have been recorded yet."
+
+msgid "mandatory.history.line"
+msgstr "{when} — {result}"
+
+msgid "mandatory.add.prompt.channel"
+msgstr "Send the public @username, t.me link, or numeric chat ID of a channel where the bot is an administrator."
+
+msgid "mandatory.add.prompt.group"
+msgstr "Send the public @username, t.me link, or numeric chat ID of a group where the bot is an administrator."
+
+msgid "mandatory.invite.prompt"
+msgstr "Send a private invite link in the form https://t.me/+token. It is encrypted at rest and never logged or shown in full."
+
+msgid "mandatory.check.done"
+msgstr "Access state updated."
+
+msgid "mandatory.removed"
+msgstr "Chat removed."
+
+msgid "mandatory.status.pass"
+msgstr "subscribed"
+
+msgid "mandatory.status.not_member"
+msgstr "not subscribed"
+
+msgid "mandatory.status.pending_request"
+msgstr "join request pending"
+
+msgid "mandatory.status.bot_not_admin"
+msgstr "bot lacks rights"
+
+msgid "mandatory.status.chat_not_found"
+msgstr "chat not found"
+
+msgid "mandatory.status.bot_removed"
+msgstr "bot removed"
+
+msgid "mandatory.status.rate_limited"
+msgstr "rate limited"
+
+msgid "mandatory.status.temporary_failure"
+msgstr "temporary error"
+
+msgid "mandatory.status.invalid_request"
+msgstr "invalid request"
+
+msgid "mandatory.status.permanent_failure"
+msgstr "cannot verify"
+
+msgid "mandatory.status.unknown"
+msgstr "unknown status"
+
+msgid "mandatory.access.ok"
+msgstr "ok"
+
+msgid "mandatory.access.missing_rights"
+msgstr "missing rights"
+
+msgid "mandatory.access.chat_not_found"
+msgstr "chat not found"
+
+msgid "mandatory.access.kicked"
+msgstr "bot removed"
+
+msgid "mandatory.access.paused"
+msgstr "paused"
+
+msgid "mandatory.access.unknown"
+msgstr "unknown"
+
+msgid "mandatory.result.pass"
+msgstr "passed"
+
+msgid "mandatory.result.fail"
+msgstr "failed"
+
+msgid "mandatory.result.partial"
+msgstr "partially verified"
+
+msgid "mandatory.result.error"
+msgstr "error"
+
+msgid "mandatory.error.unavailable"
+msgstr "The subscription check is temporarily unavailable."
+
+msgid "mandatory.error.invalid_target"
+msgstr "Send a public @username, a t.me link, or a numeric chat ID."
+
+msgid "mandatory.error.private_link_unsupported"
+msgstr "A private invite link cannot be added as a target. Add the bot to the chat first and use its numeric ID."
+
+msgid "mandatory.error.type_mismatch"
+msgstr "The chat type does not match the selected option."
+
+msgid "mandatory.error.bot_not_admin"
+msgstr "The bot must be an administrator of this chat."
+
+msgid "mandatory.error.bot_removed"
+msgstr "The bot was removed from this chat."
+
+msgid "mandatory.error.owner_not_found"
+msgstr "The owner profile was not found."
+
+msgid "mandatory.error.owner_inactive"
+msgstr "The owner account is not active."
+
+msgid "mandatory.error.config_not_found"
+msgstr "The subscription check was not found."
+
+msgid "mandatory.error.chat_not_found"
+msgstr "The chat was not found."
+
+msgid "mandatory.error.chat_removed"
+msgstr "The chat was already removed."
+
+msgid "mandatory.error.item_not_found"
+msgstr "The resource is not in the check list."
+
+msgid "mandatory.error.no_items"
+msgstr "Add at least one resource first."
+
+msgid "mandatory.error.resume_needs_check"
+msgstr "Check access to every resource successfully first."
+
+msgid "mandatory.error.invite_secret_missing"
+msgstr "Private invite-link encryption is not configured, so this feature is disabled."
+
+msgid "mandatory.error.invite_link_invalid"
+msgstr "That is not a valid private invite link."
+
+msgid "mandatory.error.invite_public_chat"
+msgstr "A public chat already has a link; a private invite link is not needed."
+
+msgid "mandatory.error.config_paused"
+msgstr "The owner paused this check."
+
+msgid "mandatory.error.invalid_action"
+msgstr "This action is not allowed."
+
+msgid "mandatory.error.telegram_chat_not_found"
+msgstr "Telegram could not find the chat."
+
+msgid "mandatory.error.telegram_bot_not_admin"
+msgstr "The bot does not have enough rights in the chat."
+
+msgid "mandatory.error.telegram_bot_removed"
+msgstr "The bot was removed from the chat."
+
+msgid "mandatory.error.telegram_rate_limited"
+msgstr "Telegram is rate-limiting requests. Try again later."
+
+msgid "mandatory.error.telegram_network"
+msgstr "A network error occurred while contacting Telegram. Try again later."
+
+msgid "mandatory.error.telegram_server"
+msgstr "Telegram returned a server error. Try again later."
+
+msgid "mandatory.error.telegram_invalid_request"
+msgstr "Telegram rejected the request."
+
+msgid "mandatory.error.telegram_unknown"
+msgstr "The chat could not be verified with Telegram."
+
+msgid "mandatory.gate.unavailable"
+msgstr "The subscription check is temporarily unavailable. Nothing was granted; please try again later."
+
+msgid "notify.mandatory_access_lost"
+msgstr "⚠️ The bot lost administrator access to “{title}” (chat {chat_id}, reason: {reason}). The mandatory-subscription check was not resumed automatically. Restore the bot's rights, run Check access, and then Resume."
+
+msgid "notify.mandatory_access_restored"
+msgstr "✅ The bot regained administrator access to “{title}” (chat {chat_id}). Nothing was resumed automatically. Run Check access, then Resume the mandatory-subscription check."
+
+msgid "mandatory.unlisted"
+msgstr "not in list"
+
+msgid "mandatory.item_add"
+msgstr "Add to check list"
+
+msgid "mandatory.access_reason.member"
+msgstr "the bot is no longer an administrator"
+
+msgid "mandatory.access_reason.restricted"
+msgstr "the bot's rights are restricted"
+
+msgid "mandatory.access_reason.left"
+msgstr "the bot left the chat"
+
+msgid "mandatory.access_reason.kicked"
+msgstr "the bot was removed from the chat"
+
+msgid "mandatory.access_reason.unknown"
+msgstr "access could not be confirmed"

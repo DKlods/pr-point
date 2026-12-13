@@ -640,3 +640,35 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 - A legitimate pre-checkout and a legitimate `successful_payment` processed after ambiguity both succeed; the order reaches `paid`, the charge id is preserved, the available balance is credited once, and a duplicate payment update adds no second successful-payment event or credit.
 - Real-PostgreSQL and handler-level race tests process pre-checkout and successful payment before the invoice message id is persisted. The final status remains `pre_checkout_passed` or `paid`, the message id is stored, the charge id is preserved, and no exception escapes. A conflicting second id is not overwritten and produces `invoice_message_id_conflict`.
 - Live Telegram behavior was not executed. The tests use a fake gateway against real PostgreSQL; no live `sendInvoice` result or user delivery was observed.
+
+---
+
+## 19. Phase 11 security record — mandatory subscription checks
+
+### 19.1 Threat model and controls
+
+| Threat | Control |
+|---|---|
+| Callback forgery / IDOR | Callback data carries only an action, an opaque resource id, the Telegram owner id, and an issue time. The handler validates structure, freshness, and the current Telegram user, then the service re-checks `owner_id` in SQL. A callback payload is never authorization. |
+| Cross-owner configuration access | Every config/chat/item query is bound to the resolved user id. A foreign id returns `config_not_found` / `chat_not_found`; no existence leak. |
+| Arbitrary owner config becomes a platform policy | The global gate requires an operator-set config id, an active config, a trusted `admin` owner, and at least one required item. An owner UI action cannot change global selection. |
+| Private invite-link disclosure | AES-256-GCM envelope + keyed HMAC fingerprint; plaintext is never stored, logged, or rendered. Owner screens show `https://t.me/+••••••••`. Decryption is server-side only for a participant URL button. Missing key material fails closed. |
+| Private invite link used as a target | Rejected locally with a localized "private link unsupported" message; the bot does not pretend `getChat` can resolve an invite token. |
+| Membership over-grant | `member`, `administrator`, `creator`, and `restricted` with `is_member=true` pass. `restricted` with `is_member=false`, `left`, and `kicked` fail. Unknown/API failures are errors, not passes and not "not subscribed". |
+| Join-request inference | A pending join request is reported only when Telegram supplies evidence; the check never infers it from an API failure. |
+| Rate-limit and transient abuse | Dedicated Redis scopes for verify, add, access check, config mutation, and callback traffic. Redis failure fails closed; `retry_after` is shown and respected; no retry loop is started. |
+| Notification spam | `my_chat_member` enqueues at most one outbox row per real status transition with a deterministic idempotency key. Removed chats are skipped. |
+| Silent re-activation | Restoration never resumes a config or campaign. Removed chats stay removed; Resume requires a fresh successful access check. |
+| Earn/financial coupling | ОП reads and writes only mandatory tables. It never touches Points, ledger, `task_completions`, settlements, referrals, or payment rows. |
+
+### 19.2 Operational notes
+
+- `MANDATORY_GLOBAL_CONFIG_ID` is a deployment decision. Leaving it unset keeps the gate disabled. The referenced config must stay active and owned by a trusted `admin`; otherwise it silently stops being a gate (fails closed, never opens).
+- Private invite-link keys are derived from `CHEQUE_SECRET` / `CHEQUE_KEYS` through HKDF with distinct labels for lookup and ciphertext. Rotating the cheque keyring also affects new invite links; keep old versions until no retained envelope needs them.
+- The bot cannot revoke a replaced Telegram invite link. Owners must revoke it in Telegram; a leaked link is an incident.
+- Check-run details contain only per-resource outcomes and safe reason codes. They must not be extended with raw Telegram payloads or invite links.
+- Logs record counts, action names, failure classes, and config/chat identifiers, never link plaintext, callback secrets, or member data.
+
+### 19.3 Verification and limitations
+
+Local verification used a fake Telegram gateway against real PostgreSQL and Redis; no live bot/chat environment was available. The suite covers private-link secrecy (ciphertext, fingerprint, masked rendering, wrong-key failure), cross-owner boundaries, duplicate/concurrent callbacks, multi-resource outcomes including 429/server/chat-not-found/access loss, global-gate fail-closed behavior, and `my_chat_member` idempotency. Live Telegram membership checks and invite links were **not executed**.

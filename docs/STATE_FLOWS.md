@@ -1406,3 +1406,60 @@ A temporary Telegram API failure is not a `my_chat_member` access-loss event and
 - **Duplicate cancellation:** the second caller locks after the first commit, sees `cancelled`, and returns `changed = false` with no second refund.
 - **Settlement vs completion:** settlement locks the attempt; the second caller sees `settled` and returns the duplicate outcome; one completion row and one ledger transaction.
 - **Duplicate/stale/forged callbacks:** owner id and issue time are checked before any service call; service operations are idempotent.
+
+---
+
+## 26. Phase 11 mandatory subscription flows
+
+### 26.1 Owner management
+
+1. The menu action `menu.mandatory_subscriptions` opens the owner home. The handler re-resolves the trusted global config independently; the callback payload never decides whether a policy is global.
+2. Home lists managed chats. Owner-only operations lock the target config/chat item and re-check `owner_id`.
+3. Add flow: `add_channel`/`add_group` sets a short-lived FSM state and asks for a public username/link or numeric ID. The handler parses the target locally, calls `getChat` and `getBotChatMember` with no transaction open, then persists the managed chat and inserts it into the default config as required in one new transaction.
+4. Private invite links are a separate FSM step for an existing chat. The link is normalized, encrypted, and fingerprinted; only a masked marker is rendered back.
+5. Reordering lock all items, parks their orders above the current maximum, flushes, swaps, then assigns contiguous orders. Repeated clicks are no-ops at the edges.
+6. Removing a chat soft-removes it, pauses its access state, and deletes its items from the owner's configs. It is not resurrected by later membership events.
+
+### 26.2 Participant verification
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Participant
+    participant H as Handler
+    participant DB as PostgreSQL
+    participant T as Telegram
+    P->>H: Verify callback
+    H->>H: validate owner, freshness, action, resource scope
+    H->>DB: read check plan (config, items, access state)
+    DB-->>H: snapshot
+    H->>T: getChatMember per resource (no transaction open)
+    T-->>H: member/administrator/creator/restricted/left/kicked or error
+    H->>H: map outcomes and derive aggregate
+    H->>DB: insert check run + update observed access problems
+    H-->>P: per-resource statuses, aggregate, retry hint
+```
+
+Aggregate rules:
+
+- required pass only → `pass`;
+- any required definite miss (`not_member`, `pending_request`) → `fail`;
+- required pass + unresolved → `partial`;
+- only unresolved/error required items → `error`;
+- no items → `error`; optional-only config → `pass` for display but is never a global gate.
+
+Temporary failures remain `rate_limited` or `temporary_failure`. They never become `not_member`, never grant access, and never cause a busy loop; the UI shows a localized retry hint and preserves `retry_after`.
+
+### 26.3 Global gate (`/start`)
+
+1. If `MANDATORY_GLOBAL_CONFIG_ID` is unset, `/start` is unchanged.
+2. The handler resolves the trusted policy (active + trusted `admin` owner + at least one required item). Missing/invalid policy → no gate.
+3. A non-admin user with a trusted active policy gets a fresh check before the main menu. A passing report continues to the menu; a failing/partial report shows the resource list and URL buttons and does not show the menu; an `error` report shows a localized unavailable message and does not grant access.
+4. Admin users and owners can still open management screens to repair resources. Unrelated callbacks are never gated.
+
+### 26.4 Access loss and restoration
+
+1. `my_chat_member` updates every matching `managed_chat` row under a row lock.
+2. One outbox notification is enqueued per real status transition. The idempotency key includes the managed-chat row, update id, and new status, so redelivery does not duplicate.
+3. Loss pauses campaigns (Phase 4 behaviour) and marks the managed chat as missing access. Restoration updates metadata but does not resume campaigns or the mandatory config.
+4. A config/chats resume requires `can_check_members`, `access_state = ok`, and no `removed_at`; otherwise the owner must run an explicit access check first.

@@ -34,6 +34,7 @@ from pr_point.bot.callbacks import (
     earn_page_callback,
     history_callback,
     issued_now,
+    mandatory_callback,
     nav_callback,
     pay_callback,
     report_reason_callback,
@@ -2466,3 +2467,487 @@ def cheque_result_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarku
             ]
         ]
     )
+
+
+# --------------------------------------------------------- mandatory subscription
+
+
+def _mandatory_status_label(status: str, locale: str) -> str:
+    key = f"mandatory.status.{status}"
+    text = translate(key, locale=locale)
+    return text if text != key else translate("mandatory.status.unknown", locale=locale)
+
+
+def _mandatory_access_label(state: str, locale: str) -> str:
+    key = f"mandatory.access.{state}"
+    text = translate(key, locale=locale)
+    return text if text != key else translate("mandatory.access.unknown", locale=locale)
+
+
+def _mandatory_aggregate_label(result: str, locale: str) -> str:
+    key = f"mandatory.result.{result}"
+    text = translate(key, locale=locale)
+    return text if text != key else translate("mandatory.result.error", locale=locale)
+
+
+def render_mandatory_home(home, locale: str, *, gate_available: bool = False) -> str:
+    lines = [translate("mandatory.title", locale=locale)]
+    config = home.config
+    if config is None:
+        lines.append(translate("mandatory.empty", locale=locale))
+        lines.append(translate("mandatory.empty.hint", locale=locale))
+        return "\n\n".join(lines)
+    state = (
+        translate("mandatory.config.active", locale=locale)
+        if config.is_active
+        else translate("mandatory.config.paused", locale=locale)
+    )
+    lines.append(translate("mandatory.config.line", locale=locale, state=state))
+    if not config.items:
+        lines.append(translate("mandatory.no_items", locale=locale))
+    else:
+        for item in config.items:
+            kind = (
+                translate("mandatory.required", locale=locale)
+                if item.is_required
+                else translate("mandatory.optional", locale=locale)
+            )
+            lines.append(
+                translate(
+                    "mandatory.item_line",
+                    locale=locale,
+                    title=item.chat.display_title,
+                    kind=kind,
+                    state=_mandatory_access_label(item.chat.access_state, locale),
+                )
+            )
+        listed = {item.managed_chat_id for item in config.items}
+        for chat in home.managed_chats:
+            if chat.id in listed or chat.removed_at is not None:
+                continue
+            lines.append(
+                translate(
+                    "mandatory.item_line",
+                    locale=locale,
+                    title=chat.display_title,
+                    kind=translate("mandatory.unlisted", locale=locale),
+                    state=_mandatory_access_label(chat.access_state, locale),
+                )
+            )
+    if gate_available:
+        lines.append(translate("mandatory.gate_available", locale=locale))
+    lines.append(translate("mandatory.home.hint", locale=locale))
+    return "\n".join(lines)
+
+
+def mandatory_home_keyboard(
+    home,
+    telegram_id: int,
+    locale: str,
+    *,
+    gate_available: bool = False,
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    config = home.config
+    if config is not None:
+        for item in config.items:
+            mark = "✅" if item.chat.is_active else "⚠️"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{mark} {item.chat.display_title}",
+                        callback_data=mandatory_callback(
+                            "open", telegram_id, ref=item.managed_chat_id, issued=issued
+                        ).pack(),
+                    )
+                ]
+            )
+    listed = {item.managed_chat_id for item in config.items} if config else set()
+    for chat in home.managed_chats:
+        if chat.id in listed or chat.removed_at is not None:
+            continue
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{'⚠️' if not chat.is_active else '➕'} {chat.display_title}",
+                    callback_data=mandatory_callback(
+                        "open", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("mandatory.add_channel", locale=locale),
+                callback_data=mandatory_callback("add_channel", telegram_id, issued=issued).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate("mandatory.add_group", locale=locale),
+                callback_data=mandatory_callback("add_group", telegram_id, issued=issued).pack(),
+            ),
+        ]
+    )
+    if config is not None and config.items:
+        if config.is_active:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=translate("mandatory.verify", locale=locale),
+                        callback_data=mandatory_callback(
+                            "verify", telegram_id, ref=config.id, issued=issued
+                        ).pack(),
+                    )
+                ]
+            )
+        toggle = "config_resume" if not config.is_active else "config_pause"
+        label = (
+            "mandatory.config.resume_button"
+            if not config.is_active
+            else "mandatory.config.pause_button"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(label, locale=locale),
+                    callback_data=mandatory_callback(
+                        toggle, telegram_id, ref=config.id, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("mandatory.history_button", locale=locale),
+                    callback_data=mandatory_callback(
+                        "history", telegram_id, ref=config.id, issued=issued
+                    ).pack(),
+                ),
+            ]
+        )
+    if gate_available:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("mandatory.check_subscription", locale=locale),
+                    callback_data=mandatory_callback("verify", telegram_id, issued=issued).pack(),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("earn.button.menu", locale=locale),
+                callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_mandatory_chat(chat, config, locale: str) -> str:
+    lines = [
+        translate("mandatory.chat.title", locale=locale, title=chat.display_title),
+        translate("mandatory.chat.type", locale=locale, chat_type=chat.chat_type),
+        translate("mandatory.chat.telegram_id", locale=locale, chat_id=chat.telegram_chat_id),
+        translate(
+            "mandatory.chat.access",
+            locale=locale,
+            state=_mandatory_access_label(chat.access_state, locale),
+        ),
+        translate(
+            "mandatory.chat.bot_status",
+            locale=locale,
+            status=chat.bot_member_status,
+        ),
+    ]
+    if chat.username:
+        lines.append(translate("mandatory.chat.username", locale=locale, username=chat.username))
+    if chat.has_invite_link:
+        lines.append(
+            translate(
+                "mandatory.chat.invite_set",
+                locale=locale,
+                masked=chat.masked_invite_link or "https://t.me/+••••••••",
+            )
+        )
+    if chat.last_checked_at is not None:
+        lines.append(
+            translate(
+                "mandatory.chat.last_checked",
+                locale=locale,
+                when=chat.last_checked_at.strftime("%Y-%m-%d %H:%M UTC"),
+            )
+        )
+    if config is not None:
+        item = next((row for row in config.items if row.managed_chat_id == chat.id), None)
+        if item is not None:
+            kind = (
+                translate("mandatory.required", locale=locale)
+                if item.is_required
+                else translate("mandatory.optional", locale=locale)
+            )
+            lines.append(translate("mandatory.chat.item", locale=locale, kind=kind))
+        else:
+            lines.append(translate("mandatory.chat.not_in_config", locale=locale))
+    return "\n".join(lines)
+
+
+def render_mandatory_confirm_remove(chat, locale: str) -> str:
+    return translate("mandatory.remove.confirm", locale=locale, title=chat.display_title)
+
+
+def mandatory_chat_keyboard(chat, config, telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("mandatory.check_access", locale=locale),
+                callback_data=mandatory_callback(
+                    "check", telegram_id, ref=chat.id, issued=issued
+                ).pack(),
+            ),
+            InlineKeyboardButton(
+                text=translate(
+                    "mandatory.resume" if chat.access_state == "paused" else "mandatory.pause",
+                    locale=locale,
+                ),
+                callback_data=mandatory_callback(
+                    "resume" if chat.access_state == "paused" else "pause",
+                    telegram_id,
+                    ref=chat.id,
+                    issued=issued,
+                ).pack(),
+            ),
+        ]
+    )
+    item = (
+        next((row for row in config.items if row.managed_chat_id == chat.id), None)
+        if config is not None
+        else None
+    )
+    if item is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(
+                        "mandatory.mark_optional"
+                        if item.is_required
+                        else "mandatory.mark_required",
+                        locale=locale,
+                    ),
+                    callback_data=mandatory_callback(
+                        "optional" if item.is_required else "required",
+                        telegram_id,
+                        ref=chat.id,
+                        issued=issued,
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("mandatory.remove_item", locale=locale),
+                    callback_data=mandatory_callback(
+                        "item_remove", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("mandatory.move_up", locale=locale),
+                    callback_data=mandatory_callback(
+                        "up", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("mandatory.move_down", locale=locale),
+                    callback_data=mandatory_callback(
+                        "down", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                ),
+            ]
+        )
+    elif config is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("mandatory.item_add", locale=locale),
+                    callback_data=mandatory_callback(
+                        "item_add", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+    if chat.is_private:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate(
+                        "mandatory.invite_replace"
+                        if chat.has_invite_link
+                        else "mandatory.invite_set",
+                        locale=locale,
+                    ),
+                    callback_data=mandatory_callback(
+                        "invite", telegram_id, ref=chat.id, issued=issued
+                    ).pack(),
+                )
+            ]
+        )
+        if chat.has_invite_link:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=translate("mandatory.invite_clear", locale=locale),
+                        callback_data=mandatory_callback(
+                            "invite_clear", telegram_id, ref=chat.id, issued=issued
+                        ).pack(),
+                    )
+                ]
+            )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("mandatory.remove_chat", locale=locale),
+                callback_data=mandatory_callback(
+                    "remove", telegram_id, ref=chat.id, issued=issued
+                ).pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("common.back", locale=locale),
+                callback_data=mandatory_callback("home", telegram_id, issued=issued).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def mandatory_confirm_keyboard(chat_id: int, telegram_id: int, locale: str) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("mandatory.remove.confirm_button", locale=locale),
+                    callback_data=mandatory_callback(
+                        "remove_confirm", telegram_id, ref=chat_id, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=mandatory_callback(
+                        "open", telegram_id, ref=chat_id, issued=issued
+                    ).pack(),
+                ),
+            ]
+        ]
+    )
+
+
+def render_mandatory_verify(report, locale: str, *, gate: bool = False) -> str:
+    lines = [
+        translate("mandatory.verify.title", locale=locale, name=report.name),
+    ]
+    if gate:
+        lines.append(translate("mandatory.gate.intro", locale=locale))
+    if not report.items:
+        lines.append(translate("mandatory.verify.none", locale=locale))
+    for item in report.items:
+        kind = (
+            translate("mandatory.required", locale=locale)
+            if item.is_required
+            else translate("mandatory.optional", locale=locale)
+        )
+        title = item.title or str(item.managed_chat_id)
+        lines.append(
+            translate(
+                "mandatory.verify.item",
+                locale=locale,
+                title=title,
+                kind=kind,
+                status=_mandatory_status_label(item.result.value, locale),
+            )
+        )
+    lines.append(
+        translate(
+            "mandatory.verify.aggregate",
+            locale=locale,
+            result=_mandatory_aggregate_label(report.result.value, locale),
+        )
+    )
+    if report.result.value == "pass":
+        lines.append(translate("mandatory.verify.pass_hint", locale=locale))
+    elif report.result.value == "fail":
+        lines.append(translate("mandatory.verify.fail_hint", locale=locale))
+    elif report.result.value == "partial":
+        lines.append(translate("mandatory.verify.partial_hint", locale=locale))
+    else:
+        lines.append(translate("mandatory.verify.error_hint", locale=locale))
+    if report.has_temporary:
+        lines.append(translate("mandatory.verify.retry_hint", locale=locale))
+    return "\n".join(lines)
+
+
+def mandatory_verify_keyboard(
+    report, telegram_id: int, locale: str, *, gate: bool = False
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in report.items:
+        if item.result.value == "pass" or not item.join_link:
+            continue
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("mandatory.verify.join", locale=locale, title=item.title or "—"),
+                    url=item.join_link,
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=translate("mandatory.verify.again", locale=locale),
+                callback_data=mandatory_callback(
+                    "verify", telegram_id, ref=report.config_id, issued=issued
+                ).pack(),
+            )
+        ]
+    )
+    if not gate:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("common.back", locale=locale),
+                    callback_data=mandatory_callback("home", telegram_id, issued=issued).pack(),
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def render_mandatory_history(runs, locale: str) -> str:
+    lines = [translate("mandatory.history.title", locale=locale)]
+    if not runs:
+        lines.append(translate("mandatory.history.empty", locale=locale))
+    for run in runs:
+        lines.append(
+            translate(
+                "mandatory.history.line",
+                locale=locale,
+                when=run.checked_at.strftime("%Y-%m-%d %H:%M UTC"),
+                result=_mandatory_aggregate_label(run.result, locale),
+            )
+        )
+    return "\n".join(lines)
+
+
+def render_mandatory_add_prompt(kind: str, locale: str) -> str:
+    return translate(f"mandatory.add.prompt.{kind}", locale=locale)
+
+
+def render_mandatory_invite_prompt(locale: str) -> str:
+    return translate("mandatory.invite.prompt", locale=locale)

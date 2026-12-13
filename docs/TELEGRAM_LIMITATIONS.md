@@ -421,3 +421,20 @@ No real bot token or controlled test chat was available. Live Telegram view-post
 ### 10.6 Live verification status
 
 No bot token, controlled public test chat/channel, boosted test channel, or Mini App endpoint was available. Reaction delivery, `getUserChatBoosts`, and live `initData` validation were **not executed** against Telegram. The automated suite uses mocked Telegram adapters with real PostgreSQL and Redis; the manual staging checklist is in `docs/TEST_PLAN.md` §17.2.
+
+---
+
+## 11. Phase 11 implementation record — mandatory subscription
+
+### 11.1 What the Bot API can and cannot prove
+
+- `getChat` resolves a public `@username` or a numeric chat id, but **not** an invite token. A private invite link cannot be used as an add target; the owner must add the bot first and supply the real chat id, or wait for `my_chat_member` discovery.
+- `getChatMember` returns the participant's status. `creator`, `administrator`, and `member` are positive. `restricted` is positive only when `is_member=true`; `restricted` with `is_member=false`, `left`, and `kicked` are negative. A `pending_request` is only reported when the API supplies evidence; it is never inferred from an error.
+- `getBotChatMember` proves whether the bot is an administrator. Losing that right makes membership checks unreliable; the resource is marked unusable until an explicit check succeeds again.
+- A 429 carries `retry_after`. Network and server errors are temporary and must not be converted to "not subscribed". `chat not found` / bot removed are access problems, not participant failures.
+- `my_chat_member` is best-effort and can arrive late, duplicated, or out of order. It is treated as a metadata signal, not as proof that every member check will succeed.
+- The bot cannot revoke a private invite link it has stored or replaced. Revocation is a manual owner action in Telegram.
+
+### 11.2 Live verification status
+
+Live Telegram calls for `getChat`, `getChatMember`, `getBotChatMember`, private invite joins, and `my_chat_member` delivery were **not executed** in Phase 11. Tests used a fake gateway against real PostgreSQL and Redis. No live success is claimed.

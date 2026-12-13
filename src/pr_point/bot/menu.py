@@ -23,8 +23,15 @@ ACCOUNT_ACTION = "menu.account"
 EARN_ACTION = "menu.earn"
 ADVERTISE_ACTION = "menu.advertise"
 CHEQUES_ACTION = "menu.cheques"
+MANDATORY_ACTION = "menu.mandatory_subscriptions"
 IMPLEMENTED_ACTIONS: frozenset[str] = frozenset(
-    {ACCOUNT_ACTION, EARN_ACTION, ADVERTISE_ACTION, CHEQUES_ACTION}
+    {
+        ACCOUNT_ACTION,
+        EARN_ACTION,
+        ADVERTISE_ACTION,
+        CHEQUES_ACTION,
+        MANDATORY_ACTION,
+    }
 )
 
 

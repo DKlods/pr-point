@@ -504,6 +504,20 @@ Initial configurable defaults:
 | OPS-06 | Access loss is detected and surfaced to the owner. |
 | OPS-07 | Third-party bot-token input is not implemented until the owner defines the protocol and security model. |
 
+### 11.1 Phase 11 delivered behaviour
+
+- The owner screen is reachable from the persistent menu item `menu.mandatory_subscriptions`. It lists managed chats, their required/optional role and order, and the aggregate owner controls.
+- An owner adds a public `@username`, a public `t.me` link, or a numeric chat ID. The bot resolves the chat through `getChat`, verifies the type (channel vs group/supergroup), and requires administrator status through `getBotChatMember` before persisting.
+- Private invite links cannot be used as add targets. For an already known private chat, the owner may attach an encrypted invite link; screens show only `https://t.me/+••••••••`.
+- Owner actions: add, open, check access, pause/resume one chat, mark required/optional, move up/down, remove from the list, remove the chat, pause/resume the config, and view recent checks. Ownership is enforced in the service layer on every query.
+- Participants see a localized resource list with per-resource status, join links for unresolved resources, and a Verify action. Required items gate; optional items are recorded and shown but never block.
+- Per-resource outcomes are `pass`, `not_member`, `pending_request`, `bot_not_admin`, `chat_not_found`, `bot_removed`, `rate_limited`, `temporary_failure`, `invalid_request`, and `permanent_failure`. Aggregate outcomes are `pass`, `fail`, `partial`, and `error`.
+- A global gate is **disabled by default**. It exists only when an operator sets `MANDATORY_GLOBAL_CONFIG_ID` to an active config owned by a trusted `admin` user and containing at least one required item. No trusted policy means `/start` behaves exactly as before.
+- A failed or unavailable gate never shows the main menu and never grants access. Owners and administrators can still reach management screens to repair resources, and unrelated callbacks are not gated.
+- Access loss from `my_chat_member` is surfaced to the owner through the durable outbox. Restoration updates metadata but never auto-resumes; a fresh access check and an explicit Resume are required.
+- ОП remains separate from Earn: no `task_completions`, no Points, no ledger posting, and no referral or settlement effect.
+
+
 ---
 
 ## 12. Auto tasks from channels

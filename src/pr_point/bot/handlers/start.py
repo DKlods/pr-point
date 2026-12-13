@@ -18,7 +18,9 @@ from pr_point.application.users import (
 from pr_point.bot.menu import build_main_menu
 from pr_point.bot.screens import render_main_menu
 from pr_point.core.i18n import translate
+from pr_point.domain.enums import UserRole
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
+from pr_point.infrastructure.telegram import AiogramTelegramGateway, TelegramGateway
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,8 @@ async def handle_start(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     locale: str = "ru",
     settings=None,
+    telegram_gateway: TelegramGateway | None = None,
+    bot=None,
 ) -> None:
     if session_factory is None or message.from_user is None:
         return
@@ -61,6 +65,27 @@ async def handle_start(
         logger.exception("start.registration_failed telegram_id=%s", telegram_user.id)
         await message.answer(translate("health.unavailable", locale=locale))
         return
+
+    if (
+        settings is not None
+        and settings.mandatory_global_config_id is not None
+        and user.role is not UserRole.ADMIN
+    ):
+        from pr_point.bot.handlers.mandatory import send_global_gate
+
+        gateway = telegram_gateway
+        if gateway is None and bot is not None:
+            gateway = AiogramTelegramGateway(bot)
+        try:
+            blocked = await send_global_gate(
+                message, user, session_factory, settings, user.locale, gateway
+            )
+        except Exception:
+            logger.exception("start.mandatory_gate_failed telegram_id=%s", telegram_user.id)
+            await message.answer(translate("health.unavailable", locale=user.locale))
+            return
+        if blocked:
+            return
 
     await message.answer(
         render_main_menu(user.locale, user.first_name),

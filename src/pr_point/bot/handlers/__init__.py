@@ -12,6 +12,7 @@ from pr_point.bot.callbacks import (
     EarnPageCallback,
     HistoryCallback,
     LocaleCallback,
+    MandatoryCallback,
     NavCallback,
     PayCallback,
     ReportReasonCallback,
@@ -25,7 +26,15 @@ from pr_point.bot.callbacks import (
 
 def setup_routers(dispatcher: Dispatcher) -> None:
     """Create fresh routers per dispatcher so tests can build several safely."""
-    from pr_point.bot.handlers import advertise, cheques, earn, menu, payments, start
+    from pr_point.bot.handlers import (
+        advertise,
+        cheques,
+        earn,
+        mandatory,
+        menu,
+        payments,
+        start,
+    )
 
     start_router = Router(name="start")
     start_router.message.register(start.handle_start, CommandStart())
@@ -87,10 +96,23 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     payments_router.message.register(payments.handle_paysupport_command, Command("paysupport"))
     payments_router.callback_query.register(payments.handle_pay_callback, PayCallback.filter())
 
+    mandatory_router = Router(name="mandatory")
+    mandatory_router.callback_query.register(
+        mandatory.handle_mandatory_callback, MandatoryCallback.filter()
+    )
+    mandatory_router.message.register(
+        mandatory.handle_mandatory_text,
+        StateFilter(
+            mandatory.MandatoryStates.waiting_target,
+            mandatory.MandatoryStates.waiting_invite_link,
+        ),
+    )
+
     # /start and the stateful report handler must run before the catch-all menu.
     dispatcher.include_router(start_router)
     dispatcher.include_router(earn_router)
     dispatcher.include_router(advertise_router)
     dispatcher.include_router(cheque_router)
     dispatcher.include_router(payments_router)
+    dispatcher.include_router(mandatory_router)
     dispatcher.include_router(menu_router)

@@ -45,6 +45,7 @@ SCREENS: frozenset[str] = frozenset(
         "advertise",
         "my_campaigns",
         "topup",
+        "mandatory",
     }
 )
 EARN_CATEGORIES: frozenset[str] = frozenset(
@@ -93,6 +94,32 @@ CHEQUE_ACTIONS: frozenset[str] = frozenset(
 )
 CHEQUE_WIZARD_ACTIONS: frozenset[str] = frozenset({"back", "cancel", "confirm"})
 PAY_ACTIONS: frozenset[str] = frozenset({"home", "buy"})
+MANDATORY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "home",
+        "add_channel",
+        "add_group",
+        "open",
+        "check",
+        "pause",
+        "resume",
+        "remove",
+        "remove_confirm",
+        "invite",
+        "invite_clear",
+        "required",
+        "optional",
+        "up",
+        "down",
+        "item_remove",
+        "item_add",
+        "config_pause",
+        "config_resume",
+        "history",
+        "verify",
+        "back",
+    }
+)
 TASK_TYPE_VALUES: frozenset[str] = frozenset(task.value for task in SUPPORTED_TASK_TYPES)
 VERIFICATION_VALUES: frozenset[str] = frozenset({"automatic", "manual"})
 _VIEW_TOKEN_RE = re.compile(rf"^[0-9a-f]{{{VIEW_CONFIRM_TOKEN_LENGTH}}}$")
@@ -212,6 +239,13 @@ class PayCallback(CallbackData, prefix="pay"):
     owner: int
     issued: int
     request: str = ""
+
+
+class MandatoryCallback(CallbackData, prefix="mnd"):
+    action: str
+    ref: int
+    owner: int
+    issued: int
 
 
 def issued_now() -> int:
@@ -682,5 +716,36 @@ def is_valid_cheque_claim(
     return (
         callback.cheque_id > 0
         and len(callback.token) == CHEQUE_CLAIM_TOKEN_LENGTH
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def mandatory_callback(
+    action: str,
+    telegram_id: int,
+    *,
+    ref: int = 0,
+    issued: int | None = None,
+) -> MandatoryCallback:
+    if action not in MANDATORY_ACTIONS:
+        raise ValueError(f"unknown mandatory-subscription action: {action}")
+    if ref < 0:
+        raise ValueError("invalid mandatory-subscription reference")
+    return MandatoryCallback(
+        action=action,
+        ref=ref,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
+def is_valid_mandatory(
+    callback: MandatoryCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    return (
+        callback.action in MANDATORY_ACTIONS
+        and callback.ref >= 0
         and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
     )

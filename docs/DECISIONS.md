@@ -759,6 +759,38 @@ Ownership comes from real foreign keys, never from transaction metadata. Include
 
 **Consequences:** No new column or second state machine is needed. The handler no longer has to detect a race before persisting the id, and a conflicting or late id remains inspectable without changing the order status.
 
+### ADR-113 — Only an explicitly selected, trusted-owner config can gate the whole bot
+
+**Decision:** A mandatory-subscription config becomes a platform-wide gate only when all of the following hold: `MANDATORY_GLOBAL_CONFIG_ID` is set by the operator, the referenced config exists and is active, its owner has the trusted `admin` role, and it contains at least one `is_required` item. Otherwise the gate is disabled and participants are not blocked. A participant/owner config never becomes global through UI data, callback payloads, or ordinary owner actions.
+
+**Why:** The product spec forbids treating arbitrary owner configuration as a platform policy. Without an explicit selection and a trusted-owner check, one owner could accidentally gate every unrelated user, including users who cannot reach that owner's chat. An empty or optional-only config would also create an unrecoverable loop in which nobody can ever pass.
+
+**Consequences:** Deployments that want a global gate must set the environment variable and keep the selected config active and owned by a trusted administrator. Resolution failures fail closed for the gate (no menu, no grant) without granting access. This is documented as a configuration decision rather than an inferred policy.
+
+### ADR-114 — Private invite links are sealed, fingerprinted, and never rendered as text
+
+**Decision:** Private Telegram invite links are accepted only in the canonical `https://t.me/+<token>` shape (including the legacy `joinchat` form) and stored as an AES-256-GCM envelope plus a keyed HMAC-SHA-256 fingerprint. Encryption and lookup keys are derived from the retained cheque keyring through HKDF with separate domain labels; no new secret is added. Owner screens render a fixed masked form. The plaintext is decrypted server-side only to populate a Telegram URL button for a participant who still needs to join. Private links are rejected as *add targets* because `getChat` cannot resolve an invite token.
+
+**Why:** Invite links are bearer secrets; a plaintext column or a rendered URL would leak chat access through screenshots, logs, backups, or support exports. Reusing the cheque master secret with HKDF avoids a second key-management surface while keeping invite-link keys independent from cheque lookup, ciphertext, and claim keys. Rejecting invite links as targets is honest: pretending to add a chat the bot cannot resolve would hide a missing permission.
+
+**Consequences:** A deployment without cheque key material cannot set private invite links and fails closed with a localized error. Key rotation follows the cheque keyring; an old envelope remains decryptable while its version is retained. The bot cannot revoke a replaced Telegram invite, so the owner is told to revoke it in Telegram. No admin "reveal" action exists.
+
+### ADR-115 — Aggregate status separates definite misses from unresolved checks
+
+**Decision:** Only required items gate access. The aggregate is `pass` when every required item passes (or when only optional items exist), `fail` when any required item is definitely missing (`not_member`, `pending_request`), `partial` when required items mix pass and unresolved outcomes, and `error` when required items are all unresolved or there are no items. Temporary/API/permission failures remain distinct per-item statuses and never become `not_member`. Optional items are recorded and shown but never block a pass.
+
+**Why:** A participant needs an actionable distinction between "you have not joined" and "Telegram did not answer". Collapsing temporary errors into a negative membership result would incorrectly tell a subscribed user to join again and could hide an operational incident. Conflating partial results with a pass would grant access without proof.
+
+**Consequences:** A gate is never satisfied by optional-only configuration or by an empty item list. `retry_after` is preserved for rate limits. The check-run row stores per-item outcomes and a safe reason code, never invite links or raw API payloads.
+
+### ADR-116 — Access restoration updates metadata but never auto-resumes
+
+**Decision:** `my_chat_member` updates `ManagedChat` access metadata for existing rows, enqueues one durable owner notification per actual status change via the outbox, and never re-activates a paused config. A restored bot still requires an explicit "Check access" followed by "Resume". A chat the owner removed stays removed even if the bot later regains administrator rights.
+
+**Why:** Telegram membership events are not proof that member checks work for every resource, and they can arrive late or out of order. Auto-resuming would silently re-enable a gate whose owner may no longer want it and could block participants on a stale policy. Silent resurrection of a removed chat would also contradict the owner's explicit action.
+
+**Consequences:** Restoration is safe but manual. Duplicate updates are deduplicated by the outbox idempotency key, and notifications are never sent for chats the owner removed. Phase 4 campaign behavior is preserved: permission loss still pauses campaigns, while restoration still does not resume them automatically.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

@@ -1213,11 +1213,13 @@ Deletion policy: soft remove via `removed_at`; never hard-delete while reference
 Private invite links are bearer secrets:
 
 - only `invite_link_ciphertext` and `invite_link_fingerprint` are stored; there is no plaintext column;
-- decryption is limited to the owner's settings screen and an `admin` role;
-- admin UI renders a masked form (e.g. `https://t.me/+••••••••`) with an explicit "reveal" action that is audited;
-- full links are never written to logs, error messages, analytics, or outbox payloads;
-- replacing a link invalidates the old fingerprint and writes an audit row; revocation of the old Telegram link is attempted when possible, otherwise the owner is instructed to revoke it in Telegram;
+- the application decrypts a link only server-side to build a Telegram *URL button* for a participant who has not passed the check; the URL is never included in message text, logs, errors, analytics, or outbox payloads;
+- owner-facing screens show only a masked form (`https://t.me/+••••••••`);
+- fingerprint equality is keyed (HMAC-SHA-256); the encryption key and the lookup key are derived with HKDF domain separation from the retained cheque keyring, so no new deployment secret is introduced;
+- a missing or invalid key disables setting/replacing private links and fails closed; an undecryptable retained envelope hides the join button instead of surfacing ciphertext;
+- replacing a link overwrites the stored envelope and fingerprint; the bot cannot revoke the old Telegram invite, so the owner must revoke it in Telegram;
 - a leaked link is treated as an incident under `SECURITY.md`.
+
 
 ### 12.2 `mandatory_subscription_configs`
 
@@ -1258,6 +1260,17 @@ Index: `UNIQUE (config_id, sort_order)`.
 Indexes: `INDEX (user_id, checked_at)`, `INDEX (config_id, checked_at)`.
 
 This table is audit/UX support, not a reward source. It must not be joined to `task_completions`.
+
+### 12.5 Phase 11 implementation notes
+
+- No migration was added: the four tables and their constraints already existed at migration head `b3f6a1c9d2e4`; `alembic check` reports no new upgrade operations.
+- `mandatory_subscription_check_runs.details` stores only `managed_chat_id`, `required`, per-item result, member status, retry-after, a safe reason, and a safe blocked detail. It never stores invite links, Telegram payloads, or member personal data.
+- `managed_chats.invite_link_fingerprint` is a keyed HMAC-SHA-256 digest (32 bytes). The ciphertext is an AES-256-GCM envelope with a key-version header. Both keys are derived from the retained cheque keyring with HKDF domain separation.
+- Service-layer ownership predicates are part of every config/chat/item query (`owner_id` is always bound). Row locks (`SELECT … FOR UPDATE`) protect owner, config, chat, and item mutations; duplicate item inserts are idempotent and reordering parks rows above the current range before assigning contiguous orders, so the unique `(config_id, sort_order)` constraint cannot be violated by a swap.
+- Telegram calls happen outside open database transactions: the check plan is read in a short session, the gateway is called with no transaction open, and the result is recorded in a new `UnitOfWork`.
+- A removed chat keeps `removed_at` set and is never resurrected by a later `my_chat_member` update. Access restoration updates metadata only; `is_active` is not changed.
+- `MANDATORY_GLOBAL_CONFIG_ID` is deployment configuration, not a database policy column. The database row remains owner-scoped. Trust is evaluated by joining the config to its owner's `role`.
+
 
 ---
 

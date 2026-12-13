@@ -24,6 +24,7 @@ from pr_point.bot.menu import (
     CHEQUES_ACTION,
     EARN_ACTION,
     IMPLEMENTED_ACTIONS,
+    MANDATORY_ACTION,
     action_for_label,
     build_main_menu,
     menu_label,
@@ -67,6 +68,7 @@ async def handle_menu_text(
     locale: str = "ru",
     state: FSMContext | None = None,
     bot_username: str | None = None,
+    settings=None,
 ) -> None:
     action = action_for_label(message.text)
     if action is None:
@@ -104,6 +106,12 @@ async def handle_menu_text(
         from pr_point.bot.handlers.cheques import send_cheques_home
 
         await send_cheques_home(message, user, locale, state)
+    elif action == MANDATORY_ACTION:
+        from pr_point.bot.handlers.mandatory import send_mandatory_home
+
+        await send_mandatory_home(
+            message, user, session_factory, locale, settings=settings, state=state
+        )
 
 
 async def handle_nav(

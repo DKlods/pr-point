@@ -640,3 +640,45 @@ Open technical risks and fallbacks are recorded in `docs/DECISIONS.md`.
 - Claim, cancel, and expiry all lock the `cheques` row first, then wallet accounts in ascending account-id order using the shared ledger service. Expiry uses `DatabaseClock`; the worker sweeps due cheques in short transactions.
 - The outbox records claim/cancel/expiry notifications in the same transaction. No code or deep link is stored in outbox parameters.
 - No new table, queue, or cache dependency was introduced. Redis remains ephemeral and is not authoritative for cheque state.
+
+---
+
+## 18. Phase 11 architecture — mandatory subscription checks
+
+### 18.1 Modules
+
+| Module | Responsibility |
+|---|---|
+| `application/mandatory_subscriptions.py` | Owner-scoped config/chat/item service, check-plan snapshot, aggregate derivation, check-run recording, trusted global-policy resolution, orchestration (`register_managed_chat`, `refresh_managed_chat_access`, `run_mandatory_check`, `global_gate_report`), and outbox notification. |
+| `core/invite_links.py` | Normalization, AES-256-GCM envelope, keyed HMAC fingerprint, HKDF key derivation from the retained cheque keyring. |
+| `bot/handlers/mandatory.py` | Thin callback/FSM handlers, rate-limit scopes, participant verification, global `/start` gate. |
+| `bot/screens.py` | Localized owner/participant renderers and inline keyboards, including masked invite links and URL join buttons. |
+| `bot/callbacks.py` | `MandatoryCallback` (`mnd`) with action, opaque ref, Telegram owner, issue time, and validation. |
+| `application/chat_access.py` | Existing Phase 4 `my_chat_member` handling extended with idempotent mandatory-access notifications. |
+
+### 18.2 Transaction and external-call boundary
+
+Owner mutations run in a `UnitOfWork` with row locks. Participant checks use three phases: read a check plan in a short session, release it, call the gateway with **no open transaction**, then record the run and observed access problems in a new `UnitOfWork`. Telegram is never called while a database transaction is open.
+
+### 18.3 Trust boundaries
+
+- Callback data is untrusted. The resolved user and SQL `owner_id` predicates are authoritative.
+- Global policy is deployment configuration (`MANDATORY_GLOBAL_CONFIG_ID`) plus a trusted `admin` owner and at least one required item. There is no database flag that lets an owner self-promote a config to global.
+- Private invite links are ciphertext at rest and masked at the edges. The plaintext exists only in memory and in a Telegram URL button.
+- Check runs record safe, minimal per-item outcomes; no invite links, raw payloads, or member personal data.
+
+### 18.4 Failure behavior
+
+| Failure | Behavior |
+|---|---|
+| Telegram 429 | Item is `rate_limited` with `retry_after`; aggregate does not become a pass; UI shows a retry hint. |
+| Telegram network/server | `temporary_failure`; no negative membership, no grant, no retry loop. |
+| Chat not found / bot removed / insufficient rights | Access problem is recorded on the managed chat; item is an error/blocked status; participant is not granted. |
+| Paused config/resource | Verification refuses with a localized error; resume requires a fresh successful access check. |
+| Missing invite-link key | Private-link mutations fail closed with `invite_secret_missing`; existing undecryptable envelopes hide the join button. |
+| Global policy lookup failure | `/start` shows a localized unavailable message and does not show the menu or grant access. |
+| Duplicate/concurrent action | Row locks, unique keys, and idempotent upserts produce one item/run/notification; repeated clicks are safe. |
+
+### 18.5 Deliberate non-coupling
+
+ОП does not call the Earn, ledger, settlement, referral, or payment services. Its tables are not joined to `task_completions`. Access checks are UX/security gates, not financial events.

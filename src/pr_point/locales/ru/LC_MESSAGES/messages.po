@@ -1903,3 +1903,366 @@ msgstr "Оплата получена: {stars} ⭐ зачислены как {po
 
 msgid "notify.stars.refunded"
 msgstr "Возврат по заказу №{order_id} подтверждён: {stars} ⭐, списано {points} Points."
+
+msgid "mandatory.title"
+msgstr "🔎 Обязательная подписка"
+
+msgid "mandatory.empty"
+msgstr "Вы ещё не добавили ни одного канала или группы."
+
+msgid "mandatory.empty.hint"
+msgstr "Добавьте канал или группу, где бот является администратором. Бот проверит права администратора перед сохранением."
+
+msgid "mandatory.config.line"
+msgstr "Статус: {state}"
+
+msgid "mandatory.config.active"
+msgstr "активна"
+
+msgid "mandatory.config.paused"
+msgstr "приостановлена"
+
+msgid "mandatory.no_items"
+msgstr "В проверке пока нет ресурсов."
+
+msgid "mandatory.item_line"
+msgstr "{state} — {title} ({kind})"
+
+msgid "mandatory.required"
+msgstr "обязательный"
+
+msgid "mandatory.optional"
+msgstr "необязательный"
+
+msgid "mandatory.gate_available"
+msgstr "Действует общая проверка подписки платформы."
+
+msgid "mandatory.home.hint"
+msgstr "Откройте ресурс, чтобы проверить доступ, изменить роль или порядок в списке."
+
+msgid "mandatory.add_channel"
+msgstr "➕ Добавить канал"
+
+msgid "mandatory.add_group"
+msgstr "➕ Добавить группу"
+
+msgid "mandatory.verify"
+msgstr "✅ Проверить подписку"
+
+msgid "mandatory.check_subscription"
+msgstr "✅ Проверить мою подписку"
+
+msgid "mandatory.config.pause_button"
+msgstr "⏸ Приостановить"
+
+msgid "mandatory.config.resume_button"
+msgstr "▶️ Возобновить"
+
+msgid "mandatory.history_button"
+msgstr "🕘 История"
+
+msgid "mandatory.chat.title"
+msgstr "🔎 {title}"
+
+msgid "mandatory.chat.type"
+msgstr "Тип: {chat_type}"
+
+msgid "mandatory.chat.telegram_id"
+msgstr "Telegram ID чата: {chat_id}"
+
+msgid "mandatory.chat.access"
+msgstr "Доступ: {state}"
+
+msgid "mandatory.chat.bot_status"
+msgstr "Статус бота: {status}"
+
+msgid "mandatory.chat.username"
+msgstr "Публичный username: @{username}"
+
+msgid "mandatory.chat.invite_set"
+msgstr "Приватная ссылка: {masked} (зашифрована, полностью не показывается)"
+
+msgid "mandatory.chat.last_checked"
+msgstr "Последняя проверка: {when}"
+
+msgid "mandatory.chat.item"
+msgstr "В списке проверки: {kind}"
+
+msgid "mandatory.chat.not_in_config"
+msgstr "Не входит в список проверки. Добавьте его на главном экране."
+
+msgid "mandatory.remove.confirm"
+msgstr "Удалить «{title}» из управляемых чатов? Элементы проверки, использующие его, также будут удалены."
+
+msgid "mandatory.remove.confirm_button"
+msgstr "Удалить"
+
+msgid "mandatory.check_access"
+msgstr "🔄 Проверить доступ"
+
+msgid "mandatory.resume"
+msgstr "▶️ Возобновить"
+
+msgid "mandatory.pause"
+msgstr "⏸ Приостановить"
+
+msgid "mandatory.mark_optional"
+msgstr "Сделать необязательным"
+
+msgid "mandatory.mark_required"
+msgstr "Сделать обязательным"
+
+msgid "mandatory.remove_item"
+msgstr "Убрать из списка"
+
+msgid "mandatory.move_up"
+msgstr "⬆️ Выше"
+
+msgid "mandatory.move_down"
+msgstr "⬇️ Ниже"
+
+msgid "mandatory.invite_set"
+msgstr "🔐 Задать приватную ссылку"
+
+msgid "mandatory.invite_replace"
+msgstr "🔐 Заменить приватную ссылку"
+
+msgid "mandatory.invite_clear"
+msgstr "🗑 Удалить приватную ссылку"
+
+msgid "mandatory.remove_chat"
+msgstr "🗑 Удалить чат"
+
+msgid "mandatory.verify.title"
+msgstr "🔎 Проверка подписки: {name}"
+
+msgid "mandatory.gate.intro"
+msgstr "Доступ ограничен, пока обязательные подписки не подтверждены."
+
+msgid "mandatory.verify.none"
+msgstr "Для этой проверки не настроено ни одного ресурса."
+
+msgid "mandatory.verify.item"
+msgstr "{status} — {title} ({kind})"
+
+msgid "mandatory.verify.aggregate"
+msgstr "Результат: {result}"
+
+msgid "mandatory.verify.pass_hint"
+msgstr "Все обязательные подписки подтверждены."
+
+msgid "mandatory.verify.fail_hint"
+msgstr "Некоторые обязательные подписки отсутствуют. Подпишитесь и проверьте снова."
+
+msgid "mandatory.verify.partial_hint"
+msgstr "Часть обязательных подписок проверить не удалось. Повторите через минуту."
+
+msgid "mandatory.verify.error_hint"
+msgstr "Проверку завершить не удалось. Доступ не выдан; попробуйте позже."
+
+msgid "mandatory.verify.retry_hint"
+msgstr "Telegram ограничивает запросы или временно недоступен. Подождите и повторите."
+
+msgid "mandatory.verify.join"
+msgstr "Подписаться: {title}"
+
+msgid "mandatory.verify.again"
+msgstr "🔄 Проверить снова"
+
+msgid "mandatory.history.title"
+msgstr "🕘 Последние проверки"
+
+msgid "mandatory.history.empty"
+msgstr "Проверок пока не было."
+
+msgid "mandatory.history.line"
+msgstr "{when} — {result}"
+
+msgid "mandatory.add.prompt.channel"
+msgstr "Отправьте публичный @username, ссылку t.me или числовой ID канала, где бот является администратором."
+
+msgid "mandatory.add.prompt.group"
+msgstr "Отправьте публичный @username, ссылку t.me или числовой ID группы, где бот является администратором."
+
+msgid "mandatory.invite.prompt"
+msgstr "Отправьте приватную ссылку вида https://t.me/+token. Она шифруется при хранении и никогда не попадает в логи и не показывается полностью."
+
+msgid "mandatory.check.done"
+msgstr "Состояние доступа обновлено."
+
+msgid "mandatory.removed"
+msgstr "Чат удалён."
+
+msgid "mandatory.status.pass"
+msgstr "подписка есть"
+
+msgid "mandatory.status.not_member"
+msgstr "нет подписки"
+
+msgid "mandatory.status.pending_request"
+msgstr "заявка ожидает одобрения"
+
+msgid "mandatory.status.bot_not_admin"
+msgstr "у бота нет прав"
+
+msgid "mandatory.status.chat_not_found"
+msgstr "чат не найден"
+
+msgid "mandatory.status.bot_removed"
+msgstr "бот удалён"
+
+msgid "mandatory.status.rate_limited"
+msgstr "ограничение запросов"
+
+msgid "mandatory.status.temporary_failure"
+msgstr "временная ошибка"
+
+msgid "mandatory.status.invalid_request"
+msgstr "некорректный запрос"
+
+msgid "mandatory.status.permanent_failure"
+msgstr "невозможно проверить"
+
+msgid "mandatory.status.unknown"
+msgstr "неизвестный статус"
+
+msgid "mandatory.access.ok"
+msgstr "в порядке"
+
+msgid "mandatory.access.missing_rights"
+msgstr "недостаточно прав"
+
+msgid "mandatory.access.chat_not_found"
+msgstr "чат не найден"
+
+msgid "mandatory.access.kicked"
+msgstr "бот удалён"
+
+msgid "mandatory.access.paused"
+msgstr "приостановлено"
+
+msgid "mandatory.access.unknown"
+msgstr "неизвестно"
+
+msgid "mandatory.result.pass"
+msgstr "успешно"
+
+msgid "mandatory.result.fail"
+msgstr "не пройдена"
+
+msgid "mandatory.result.partial"
+msgstr "проверена частично"
+
+msgid "mandatory.result.error"
+msgstr "ошибка"
+
+msgid "mandatory.error.unavailable"
+msgstr "Проверка подписки временно недоступна."
+
+msgid "mandatory.error.invalid_target"
+msgstr "Укажите публичный @username, ссылку t.me или числовой ID чата."
+
+msgid "mandatory.error.private_link_unsupported"
+msgstr "Приватную ссылку-приглашение нельзя добавить как цель. Сначала добавьте бота в чат и используйте числовой ID."
+
+msgid "mandatory.error.type_mismatch"
+msgstr "Тип чата не совпадает с выбранным вариантом."
+
+msgid "mandatory.error.bot_not_admin"
+msgstr "Бот должен быть администратором этого чата."
+
+msgid "mandatory.error.bot_removed"
+msgstr "Бот удалён из этого чата."
+
+msgid "mandatory.error.owner_not_found"
+msgstr "Профиль владельца не найден."
+
+msgid "mandatory.error.owner_inactive"
+msgstr "Учётная запись владельца неактивна."
+
+msgid "mandatory.error.config_not_found"
+msgstr "Настройка проверки не найдена."
+
+msgid "mandatory.error.chat_not_found"
+msgstr "Чат не найден."
+
+msgid "mandatory.error.chat_removed"
+msgstr "Чат уже удалён."
+
+msgid "mandatory.error.item_not_found"
+msgstr "Ресурса нет в списке проверки."
+
+msgid "mandatory.error.no_items"
+msgstr "Сначала добавьте хотя бы один ресурс."
+
+msgid "mandatory.error.resume_needs_check"
+msgstr "Сначала успешно проверьте доступ ко всем ресурсам."
+
+msgid "mandatory.error.invite_secret_missing"
+msgstr "Шифрование приватных ссылок не настроено, поэтому функция отключена."
+
+msgid "mandatory.error.invite_link_invalid"
+msgstr "Это не корректная приватная ссылка-приглашение."
+
+msgid "mandatory.error.invite_public_chat"
+msgstr "У публичного чата уже есть ссылка; приватная ссылка не нужна."
+
+msgid "mandatory.error.config_paused"
+msgstr "Владелец приостановил проверку."
+
+msgid "mandatory.error.invalid_action"
+msgstr "Это действие не разрешено."
+
+msgid "mandatory.error.telegram_chat_not_found"
+msgstr "Telegram не нашёл чат."
+
+msgid "mandatory.error.telegram_bot_not_admin"
+msgstr "У бота недостаточно прав в чате."
+
+msgid "mandatory.error.telegram_bot_removed"
+msgstr "Бот удалён из чата."
+
+msgid "mandatory.error.telegram_rate_limited"
+msgstr "Telegram ограничивает запросы. Повторите позже."
+
+msgid "mandatory.error.telegram_network"
+msgstr "Сетевая ошибка при обращении к Telegram. Повторите позже."
+
+msgid "mandatory.error.telegram_server"
+msgstr "Ошибка на стороне Telegram. Повторите позже."
+
+msgid "mandatory.error.telegram_invalid_request"
+msgstr "Telegram отклонил запрос."
+
+msgid "mandatory.error.telegram_unknown"
+msgstr "Не удалось проверить чат через Telegram."
+
+msgid "mandatory.gate.unavailable"
+msgstr "Проверка подписки временно недоступна. Доступ не выдан; попробуйте позже."
+
+msgid "notify.mandatory_access_lost"
+msgstr "⚠️ Бот потерял права администратора в «{title}» (чат {chat_id}, причина: {reason}). Проверка обязательной подписки не возобновлена автоматически. Верните права боту, выполните «Проверить доступ», затем «Возобновить»."
+
+msgid "notify.mandatory_access_restored"
+msgstr "✅ Бот снова получил права администратора в «{title}» (чат {chat_id}). Автоматически ничего не возобновлено. Выполните «Проверить доступ», затем возобновите проверку обязательной подписки."
+
+msgid "mandatory.unlisted"
+msgstr "?? ? ??????"
+
+msgid "mandatory.item_add"
+msgstr "???????? ? ?????? ????????"
+
+msgid "mandatory.access_reason.member"
+msgstr "??? ?????? ?? ?????????????"
+
+msgid "mandatory.access_reason.restricted"
+msgstr "????? ???? ??????????"
+
+msgid "mandatory.access_reason.left"
+msgstr "??? ??????? ???"
+
+msgid "mandatory.access_reason.kicked"
+msgstr "???? ??????? ?? ????"
+
+msgid "mandatory.access_reason.unknown"
+msgstr "?????? ?? ??????? ???????????"

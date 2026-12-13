@@ -419,7 +419,15 @@ def test_dispatcher_registers_phase3_wiring() -> None:
     assert build_dispatcher(settings)["settings"] is settings
     configured = build_dispatcher(settings, session_factory=object())
     names = [router.name for router in configured.sub_routers]
-    assert names == ["start", "earn", "advertise", "cheques", "payments", "menu"]
+    assert names == [
+        "start",
+        "earn",
+        "advertise",
+        "cheques",
+        "payments",
+        "mandatory",
+        "menu",
+    ]
 
 
 async def test_start_handler_replies_with_localized_menu(clean_db, session_factory) -> None:
