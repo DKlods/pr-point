@@ -885,3 +885,49 @@ The 19-test increase over the Phase 10 baseline of 489 is exactly the Phase 11 c
 - [ ] Repeat Verify, Add, Pause/Resume, and callback clicks quickly to confirm rate limiting and idempotency.
 
 Live Telegram was **not executed** in Phase 11. This is an honest limitation, not a claimed pass.
+
+---
+
+## 21. Phase 11 corrective-pass test record — pauses and access errors (13 December 2026)
+
+### 21.1 Added regression scenarios
+
+| Group | Scenarios |
+|---|---|
+| Manual pause | Pause a resource, run a successful Check Access, assert it stays paused with observed administrator metadata; participant verification remains blocked with `resource_paused`; explicit Resume enables it and a member passes. |
+| Paused + `my_chat_member` | Pause, then deliver an administrator membership update twice; resource stays paused, `can_check_members` stays false, no resurrection, participant verification stays blocked. |
+| Access loss/restoration | Loss blocks verification; restoration updates observed permission only; Resume before a fresh check fails; a fresh successful check records the observation but verification stays blocked; explicit Resume then enables a member pass. |
+| Removed resources | Owner removal survives a later administrator update and a direct successful check; Resume fails; the resource is not resurrected. |
+| In-flight check | A participant check snapshotted before a pause and later observing an access problem does not clear the pause. |
+| Transient access-check errors | `RATE_LIMITED` (with `retry_after`), `NETWORK`, `SERVER`, `UNKNOWN`, and `INVALID_REQUEST` leave a healthy resource `ok`, keep `can_check_members` true, keep `bot_member_status = administrator`, and surface the classified error. The same failures leave an existing blocked resource blocked with its metadata unchanged. A later successful check updates observed permissions normally. |
+| Definitive access errors | `CHAT_NOT_FOUND` → `chat_not_found`; `BOT_NOT_ADMIN` → `missing_rights`; `BOT_REMOVED` → `kicked`. Each sets `can_check_members = false`, leaves `removed_at` null, and surfaces `telegram_<failure>`. |
+| Duplicate/out-of-order updates | Duplicate `my_chat_member` updates do not duplicate outbox rows; a stale loss can block conservatively but cannot reactivate; a stale restoration cannot clear a pause or re-enable a blocked resource. |
+| Concurrency | Check Access racing a later Pause never ends `ok` and verification stays blocked; Resume attempted before an in-flight Check Access completes fails with `resume_needs_check`, then succeeds after the check. Both cases repeated three times. |
+
+`SubscriptionVerifier` membership semantics remain covered by the existing verification tests and were not changed.
+
+### 21.2 Executed checks (13 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **40 passed** in 21.03 s |
+| Phase 4 subscription/verification/start-flow regressions | **86 passed** in 22.07 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **529 passed** in 221.24 s |
+| Concurrency cases repeated 3× | passed on every run |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed |
+| RU/EN Babel compile | passed |
+| Localization parity (`test_locales.py`) | **17 passed** |
+| `uv lock --check` | passed |
+
+No migration was added. The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used the supported pure-Python fallback; PostgreSQL and Redis were real.
+
+### 21.3 Staging checklist (not executed)
+
+- [ ] Pause a real managed channel, run Check access, confirm it stays paused, then Resume and confirm participant checks work.
+- [ ] Remove bot administrator rights, confirm the owner notification, restore rights, confirm no automatic resume, then run Check access and Resume.
+- [ ] Confirm an owner-removed chat is not resurrected by a later membership event.
+- [ ] Induce a 429 and a network failure and confirm the resource's stored access state and bot status are unchanged.
+
+Live Telegram was **not executed** in this corrective pass. This is an honest limitation, not a claimed pass.

@@ -28,6 +28,7 @@ from pr_point.application.mandatory_subscriptions import (
     ResolvedManagedChat,
     aggregate_result,
     parse_chat_target,
+    refresh_managed_chat_access,
     register_managed_chat,
     run_mandatory_check,
 )
@@ -144,6 +145,20 @@ class FakeGateway:
         return ChatBoostState(chat_id=chat_id, user_id=user_id, boost_count=0)
 
 
+class BlockingGateway(FakeGateway):
+    """Gateway that pauses inside the Telegram call to force a real race."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.called = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get_bot_chat_member(self, chat_id: int) -> ChatMemberState:
+        self.called.set()
+        await self.release.wait()
+        return await super().get_bot_chat_member(chat_id)
+
+
 def resolved(
     chat_id: int,
     *,
@@ -195,6 +210,16 @@ async def _count(session_factory, model) -> int:
         return int((await session.execute(select(func.count()).select_from(model))).scalar_one())
 
 
+async def _managed_chat_id(session_factory, telegram_chat_id: int) -> int:
+    async with session_factory() as session:
+        chat = (
+            await session.execute(
+                select(ManagedChat).where(ManagedChat.telegram_chat_id == telegram_chat_id)
+            )
+        ).scalar_one()
+        return chat.id
+
+
 # ---------------------------------------------------------------- A. lifecycle
 
 
@@ -241,15 +266,25 @@ async def test_owner_lifecycle_ordering_and_resume(clean_db, session_factory) ->
         with pytest.raises(MandatorySubscriptionError) as exc:
             await service.resume_config(owner.id, config.id)
         assert exc.value.code == "resume_needs_check"
-        with pytest.raises(MandatorySubscriptionError):
+        with pytest.raises(MandatorySubscriptionError) as exc:
             await service.resume_chat(owner.id, first.id)
-        restored = await service.apply_access(
+        assert exc.value.code == "resume_needs_check"
+        checked = await service.apply_access(
             owner.id,
             first.id,
             ChatMemberState(status="administrator", is_member=True, user_id=1),
         )
-        assert restored.can_check_members is True
-        assert restored.access_state == "ok"
+        # A successful check updates observed permission metadata but must not
+        # clear the owner's manual pause or treat itself as an implicit Resume.
+        assert checked.can_check_members is True
+        assert checked.bot_member_status == "administrator"
+        assert checked.access_state == "paused"
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await service.resume_config(owner.id, config.id)
+        assert exc.value.code == "resume_needs_check"
+        resumed = await service.resume_chat(owner.id, first.id)
+        assert resumed.access_state == "ok"
+        assert resumed.can_check_members is True
         assert (await service.resume_config(owner.id, config.id)).is_active is True
 
         await service.remove_item(owner.id, config.id, second.id)
@@ -617,10 +652,66 @@ async def test_my_chat_member_loss_restore_notifies_once_and_never_resumes(
         chat = (
             await session.execute(select(ManagedChat).where(ManagedChat.telegram_chat_id == -6001))
         ).scalar_one()
-        assert chat.access_state.value == "ok"
-        assert chat.can_check_members is True
+        # Restoration updates the observed Telegram permission only. The
+        # lifecycle stays blocked and no fresh check has been completed.
+        assert chat.bot_member_status == "administrator"
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
         removed_chat_id = chat.id
     assert await _count(session_factory, NotificationOutbox) == 2
+
+    worker = await _new_user(session_factory, 7007)
+    gateway = FakeGateway()
+    gateway.set_bot(-6001)
+    gateway.set_member(-6001, worker.telegram_id, "member")
+    blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+        require_active=False,
+    )
+    assert blocked.result is AggregateResult.ERROR
+    assert blocked.items[0].result is VerificationStatus.BOT_NOT_ADMIN
+
+    # A fresh owner check records the observation but still requires Resume.
+    checked = await refresh_managed_chat_access(session_factory, gateway, owner.id, removed_chat_id)
+    assert checked.access_state == "missing_rights"
+    assert checked.can_check_members is True
+    assert checked.bot_member_status == "administrator"
+    still_blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+        require_active=False,
+    )
+    assert still_blocked.result is AggregateResult.ERROR
+    assert still_blocked.items[0].result is VerificationStatus.BOT_NOT_ADMIN
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await MandatorySubscriptionService(uow.session).resume_config(owner.id, config_id)
+        assert exc.value.code == "resume_needs_check"
+    async with UnitOfWork(session_factory) as uow:
+        resumed = await MandatorySubscriptionService(uow.session).resume_chat(
+            owner.id, removed_chat_id
+        )
+    assert resumed.access_state == "ok"
+    async with UnitOfWork(session_factory) as uow:
+        assert (
+            await MandatorySubscriptionService(uow.session).resume_config(owner.id, config_id)
+        ).is_active is True
+    passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert passed.result is AggregateResult.PASS
 
     # An owner-removed chat is not resurrected by a later membership update.
     async with UnitOfWork(session_factory) as uow:
@@ -634,6 +725,451 @@ async def test_my_chat_member_loss_restore_notifies_once_and_never_resumes(
         assert chat.can_check_members is False
         assert chat.access_state.value == "paused"
     assert await _count(session_factory, NotificationOutbox) == 2
+
+
+# --------------------------- E2. pause, access-loss recovery, error classes
+
+
+async def test_manual_pause_survives_check_and_blocks_participant(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7301)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7301])
+    managed_id = await _managed_chat_id(session_factory, -7301)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+
+    gateway = FakeGateway()
+    gateway.fail("bot", -7301, TelegramFailure.NETWORK)
+    with pytest.raises(MandatorySubscriptionError):
+        await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        # A transient error cannot clear a manual pause or its missing check.
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
+
+    gateway.errors.clear()
+    gateway.set_bot(-7301)
+    gateway.set_member(-7301, worker.telegram_id, "member")
+    checked = await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert checked.access_state == "paused"
+    assert checked.can_check_members is True
+    assert checked.bot_member_status == "administrator"
+
+    blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert blocked.result is AggregateResult.ERROR
+    assert blocked.items[0].result is VerificationStatus.PERMANENT_FAILURE
+    assert blocked.items[0].detail == "resource_paused"
+
+    async with UnitOfWork(session_factory) as uow:
+        resumed = await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+    assert resumed.access_state == "ok"
+    passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert passed.result is AggregateResult.PASS
+
+
+async def test_my_chat_member_restoration_does_not_clear_manual_pause(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7302)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7302])
+    managed_id = await _managed_chat_id(session_factory, -7302)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+
+    restore = BotAccessUpdate(
+        chat_id=-7302,
+        chat_type="channel",
+        title="Resource",
+        member_status="administrator",
+        update_id=21,
+        occurred_at=datetime.now(UTC),
+    )
+    for _ in range(2):
+        async with UnitOfWork(session_factory) as uow:
+            await handle_bot_access_change(uow.session, restore)
+
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
+        assert chat.removed_at is None
+        assert chat.bot_member_status == "administrator"
+
+    gateway = FakeGateway()
+    gateway.set_member(-7302, worker.telegram_id, "member")
+    blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert blocked.result is AggregateResult.ERROR
+    assert blocked.items[0].result is VerificationStatus.PERMANENT_FAILURE
+
+
+async def test_access_loss_restoration_requires_check_then_resume(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7303)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7303])
+    managed_id = await _managed_chat_id(session_factory, -7303)
+    gateway = FakeGateway()
+    gateway.set_member(-7303, worker.telegram_id, "member")
+
+    loss = BotAccessUpdate(
+        chat_id=-7303,
+        chat_type="channel",
+        title="Resource",
+        member_status="member",
+        update_id=31,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, loss)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+        assert chat.bot_member_status == "member"
+
+    blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert blocked.result is AggregateResult.ERROR
+    assert blocked.items[0].result is VerificationStatus.BOT_NOT_ADMIN
+
+    restore = BotAccessUpdate(
+        chat_id=-7303,
+        chat_type="channel",
+        title="Resource",
+        member_status="administrator",
+        update_id=32,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        # Restoration updates observed permission metadata only.
+        assert chat.bot_member_status == "administrator"
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+
+    still_blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert still_blocked.result is AggregateResult.ERROR
+
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+        assert exc.value.code == "resume_needs_check"
+
+    gateway.set_bot(-7303)
+    checked = await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert checked.access_state == "missing_rights"
+    assert checked.can_check_members is True
+    assert checked.bot_member_status == "administrator"
+
+    # A fresh check alone still does not enable participant verification.
+    checked_but_blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert checked_but_blocked.result is AggregateResult.ERROR
+
+    async with UnitOfWork(session_factory) as uow:
+        resumed = await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+    assert resumed.access_state == "ok"
+    passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert passed.result is AggregateResult.PASS
+
+
+async def test_removed_chat_is_not_resurrected_by_check_or_update(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    await _config_with_chats(session_factory, owner.id, [-7304])
+    managed_id = await _managed_chat_id(session_factory, -7304)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_chat(owner.id, managed_id)
+
+    restore = BotAccessUpdate(
+        chat_id=-7304,
+        chat_type="channel",
+        title="Resource",
+        member_status="administrator",
+        update_id=41,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.removed_at is not None
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
+
+    gateway = FakeGateway()
+    gateway.set_bot(-7304)
+    checked = await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert checked.removed_at is not None
+    assert checked.access_state == "paused"
+    assert checked.can_check_members is False
+    async with UnitOfWork(session_factory) as uow:
+        with pytest.raises(MandatorySubscriptionError) as exc:
+            await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+        assert exc.value.code == "resume_needs_check"
+
+
+async def test_out_of_order_membership_updates_block_conservatively(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7306)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7306])
+    managed_id = await _managed_chat_id(session_factory, -7306)
+
+    loss = BotAccessUpdate(
+        chat_id=-7306,
+        chat_type="channel",
+        title="Resource",
+        member_status="member",
+        update_id=51,
+        occurred_at=datetime.now(UTC),
+    )
+    restore = BotAccessUpdate(
+        chat_id=-7306,
+        chat_type="channel",
+        title="Resource",
+        member_status="administrator",
+        update_id=52,
+        occurred_at=datetime.now(UTC),
+    )
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, loss)
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, restore)
+    # A redelivered, now stale loss update can block conservatively but must
+    # not duplicate its notification.
+    async with UnitOfWork(session_factory) as uow:
+        await handle_bot_access_change(uow.session, loss)
+    assert await _count(session_factory, NotificationOutbox) == 2
+
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+        assert chat.bot_member_status == "member"
+
+    gateway = FakeGateway()
+    gateway.set_bot(-7306)
+    gateway.set_member(-7306, worker.telegram_id, "member")
+    blocked = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert blocked.result is AggregateResult.ERROR
+    assert blocked.items[0].result is VerificationStatus.BOT_NOT_ADMIN
+
+    checked = await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert checked.access_state == "missing_rights"
+    assert checked.can_check_members is True
+    async with UnitOfWork(session_factory) as uow:
+        resumed = await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+    assert resumed.access_state == "ok"
+    passed = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+    assert passed.result is AggregateResult.PASS
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "retry"),
+    [
+        (TelegramFailure.RATE_LIMITED, "telegram_rate_limited", 17),
+        (TelegramFailure.NETWORK, "telegram_network", None),
+        (TelegramFailure.SERVER, "telegram_server", None),
+        (TelegramFailure.UNKNOWN, "telegram_unknown", None),
+        (TelegramFailure.INVALID_REQUEST, "telegram_invalid_request", None),
+    ],
+)
+async def test_transient_access_check_failure_preserves_healthy_state(
+    clean_db, session_factory, failure, code, retry
+) -> None:
+    owner = await _owner(session_factory)
+    await _config_with_chats(session_factory, owner.id, [-7401])
+    managed_id = await _managed_chat_id(session_factory, -7401)
+    gateway = FakeGateway()
+    gateway.fail("bot", -7401, failure, retry=retry)
+
+    with pytest.raises(MandatorySubscriptionError) as exc:
+        await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert exc.value.code == code
+    assert exc.value.retry_after == retry
+
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "ok"
+        assert chat.can_check_members is True
+        assert chat.bot_member_status == "administrator"
+        assert chat.removed_at is None
+
+    # A later explicit check updates the observed permission normally.
+    gateway.errors.clear()
+    gateway.set_bot(-7401)
+    recovered = await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert recovered.access_state == "ok"
+    assert recovered.can_check_members is True
+    assert recovered.bot_member_status == "administrator"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TelegramFailure.RATE_LIMITED,
+        TelegramFailure.NETWORK,
+        TelegramFailure.SERVER,
+        TelegramFailure.UNKNOWN,
+        TelegramFailure.INVALID_REQUEST,
+    ],
+)
+async def test_transient_access_check_failure_does_not_clear_existing_block(
+    clean_db, session_factory, failure
+) -> None:
+    owner = await _owner(session_factory)
+    await _config_with_chats(session_factory, owner.id, [-7402])
+    managed_id = await _managed_chat_id(session_factory, -7402)
+    gateway = FakeGateway()
+    gateway.fail("bot", -7402, TelegramFailure.BOT_NOT_ADMIN)
+    with pytest.raises(MandatorySubscriptionError):
+        await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+        assert chat.bot_member_status == "bot_not_admin"
+
+    gateway.fail("bot", -7402, failure)
+    with pytest.raises(MandatorySubscriptionError):
+        await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "missing_rights"
+        assert chat.can_check_members is False
+        assert chat.bot_member_status == "bot_not_admin"
+
+
+@pytest.mark.parametrize(
+    ("failure", "state", "status"),
+    [
+        (TelegramFailure.CHAT_NOT_FOUND, "chat_not_found", "chat_not_found"),
+        (TelegramFailure.BOT_NOT_ADMIN, "missing_rights", "bot_not_admin"),
+        (TelegramFailure.BOT_REMOVED, "kicked", "kicked"),
+    ],
+)
+async def test_definitive_access_failure_updates_access_metadata(
+    clean_db, session_factory, failure, state, status
+) -> None:
+    owner = await _owner(session_factory)
+    await _config_with_chats(session_factory, owner.id, [-7403])
+    managed_id = await _managed_chat_id(session_factory, -7403)
+    gateway = FakeGateway()
+    gateway.fail("bot", -7403, failure)
+
+    with pytest.raises(MandatorySubscriptionError) as exc:
+        await refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+    assert exc.value.code == f"telegram_{failure.value}"
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == state
+        assert chat.can_check_members is False
+        assert chat.bot_member_status == status
+        assert chat.removed_at is None
+
+
+async def test_in_flight_participant_check_does_not_clear_manual_pause(
+    clean_db, session_factory
+) -> None:
+    from pr_point.application.mandatory_subscriptions import VerificationItem
+
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 7305)
+    config_id = await _config_with_chats(session_factory, owner.id, [-7505])
+    managed_id = await _managed_chat_id(session_factory, -7505)
+    async with session_factory() as session:
+        plan = await MandatorySubscriptionService(session).prepare_check(config_id)
+    assert plan.targets[0].blocked is None
+
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+    target = plan.targets[0]
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).record_check(
+            plan,
+            (
+                VerificationItem(
+                    managed_chat_id=target.managed_chat_id,
+                    telegram_chat_id=target.telegram_chat_id,
+                    title=target.title,
+                    chat_type=target.chat_type,
+                    is_required=target.is_required,
+                    sort_order=target.sort_order,
+                    join_link=target.join_link,
+                    result=VerificationStatus.BOT_NOT_ADMIN,
+                    member_status="member",
+                    detail="bot_not_admin",
+                ),
+            ),
+            user_id=worker.id,
+            aggregate=AggregateResult.ERROR,
+        )
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
 
 
 # --------------------------------- F. ownership, concurrency, idempotency
@@ -698,6 +1234,76 @@ async def test_concurrent_checks_are_independent_rows(clean_db, session_factory)
     assert all(report.result is AggregateResult.PASS for report in reports)
     assert await _count(session_factory, MandatorySubscriptionCheckRun) == 4
     assert len({report.run_id for report in reports}) == 4
+
+
+async def test_concurrent_check_and_pause_never_reactivates(clean_db, session_factory) -> None:
+    for offset in range(3):
+        owner = await _new_user(session_factory, 7601 + offset)
+        chat_value = -7601 - offset
+        config_id = await _config_with_chats(session_factory, owner.id, [chat_value])
+        managed_id = await _managed_chat_id(session_factory, chat_value)
+        gateway = BlockingGateway()
+        gateway.set_bot(chat_value)
+
+        task = asyncio.create_task(
+            refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+        )
+        await gateway.called.wait()
+        async with UnitOfWork(session_factory) as uow:
+            await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+        gateway.release.set()
+        view = await task
+        assert view.access_state == "paused"
+
+        async with session_factory() as session:
+            chat = await session.get(ManagedChat, managed_id)
+            assert chat.access_state.value == "paused"
+            assert chat.removed_at is None
+
+        worker = await _new_user(session_factory, 7611 + offset)
+        gateway.set_member(chat_value, worker.telegram_id, "member")
+        report = await run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+        assert report.result is AggregateResult.ERROR
+        assert report.items[0].result is VerificationStatus.PERMANENT_FAILURE
+
+
+async def test_resume_before_access_check_completes_fails(clean_db, session_factory) -> None:
+    for offset in range(3):
+        owner = await _new_user(session_factory, 7701 + offset)
+        chat_value = -7701 - offset
+        await _config_with_chats(session_factory, owner.id, [chat_value])
+        managed_id = await _managed_chat_id(session_factory, chat_value)
+        async with UnitOfWork(session_factory) as uow:
+            await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+
+        gateway = BlockingGateway()
+        gateway.set_bot(chat_value)
+        task = asyncio.create_task(
+            refresh_managed_chat_access(session_factory, gateway, owner.id, managed_id)
+        )
+        await gateway.called.wait()
+
+        async with UnitOfWork(session_factory) as uow:
+            with pytest.raises(MandatorySubscriptionError) as exc:
+                await MandatorySubscriptionService(uow.session).resume_chat(owner.id, managed_id)
+            assert exc.value.code == "resume_needs_check"
+
+        gateway.release.set()
+        view = await task
+        assert view.access_state == "paused"
+        assert view.can_check_members is True
+        assert view.can_resume is True
+        async with UnitOfWork(session_factory) as uow:
+            resumed = await MandatorySubscriptionService(uow.session).resume_chat(
+                owner.id, managed_id
+            )
+        assert resumed.access_state == "ok"
 
 
 # ------------------------------------------ G. localization and callback safety

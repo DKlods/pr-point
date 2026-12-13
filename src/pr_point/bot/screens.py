@@ -2708,11 +2708,13 @@ def mandatory_chat_keyboard(chat, config, telegram_id: int, locale: str) -> Inli
             ),
             InlineKeyboardButton(
                 text=translate(
-                    "mandatory.resume" if chat.access_state == "paused" else "mandatory.pause",
+                    "mandatory.resume"
+                    if chat.can_resume or chat.access_state == "paused"
+                    else "mandatory.pause",
                     locale=locale,
                 ),
                 callback_data=mandatory_callback(
-                    "resume" if chat.access_state == "paused" else "pause",
+                    "resume" if chat.can_resume or chat.access_state == "paused" else "pause",
                     telegram_id,
                     ref=chat.id,
                     issued=issued,

@@ -657,8 +657,10 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 | Membership over-grant | `member`, `administrator`, `creator`, and `restricted` with `is_member=true` pass. `restricted` with `is_member=false`, `left`, and `kicked` fail. Unknown/API failures are errors, not passes and not "not subscribed". |
 | Join-request inference | A pending join request is reported only when Telegram supplies evidence; the check never infers it from an API failure. |
 | Rate-limit and transient abuse | Dedicated Redis scopes for verify, add, access check, config mutation, and callback traffic. Redis failure fails closed; `retry_after` is shown and respected; no retry loop is started. |
+| Transient failure treated as permission loss | Only `CHAT_NOT_FOUND`, `BOT_NOT_ADMIN`, and `BOT_REMOVED` may write access metadata. `RATE_LIMITED`, `NETWORK`, `SERVER`, `UNKNOWN`, and `INVALID_REQUEST` leave `access_state`, `can_check_members`, and `bot_member_status` untouched, preserve `retry_after`, and return a localized retryable error. A transient failure cannot clear a healthy state or an existing block. |
 | Notification spam | `my_chat_member` enqueues at most one outbox row per real status transition with a deterministic idempotency key. Removed chats are skipped. |
-| Silent re-activation | Restoration never resumes a config or campaign. Removed chats stay removed; Resume requires a fresh successful access check. |
+| Silent re-activation | Manual pause is sticky. Check Access and `my_chat_member` restoration update observed permission metadata only; they never set `access_state = ok`. The only transition to active is an explicit Resume after a fresh successful check. Removed chats stay removed. |
+| Participant pass while blocked | Every non-`ok` lifecycle (`paused`, `missing_rights`, `chat_not_found`, `kicked`, `unknown`) blocks participant verification, even after a fresh check and before Resume. A locally blocked target is not recorded as a new Telegram access observation. |
 | Earn/financial coupling | ОП reads and writes only mandatory tables. It never touches Points, ledger, `task_completions`, settlements, referrals, or payment rows. |
 
 ### 19.2 Operational notes
@@ -672,3 +674,17 @@ Use a correlation ID per update/job/payment event to trace logs, ledger transact
 ### 19.3 Verification and limitations
 
 Local verification used a fake Telegram gateway against real PostgreSQL and Redis; no live bot/chat environment was available. The suite covers private-link secrecy (ciphertext, fingerprint, masked rendering, wrong-key failure), cross-owner boundaries, duplicate/concurrent callbacks, multi-resource outcomes including 429/server/chat-not-found/access loss, global-gate fail-closed behavior, and `my_chat_member` idempotency. Live Telegram membership checks and invite links were **not executed**.
+
+### 19.4 Corrective-pass note — access-state failure classification (13 December 2026)
+
+The initial Phase 11 implementation let `refresh_managed_chat_access()` persist every `TelegramCallError` as missing rights and let Check Access overwrite a manual pause. The corrected rules are:
+
+- Definitive access failures may update `access_state` and `can_check_members`: `CHAT_NOT_FOUND` → `chat_not_found`; `BOT_NOT_ADMIN` → `missing_rights`; `BOT_REMOVED` → `kicked`.
+- Non-definitive failures are not evidence about permission: `RATE_LIMITED`, `NETWORK`, `SERVER`, `UNKNOWN`, and `INVALID_REQUEST` update no persisted access field, including `bot_member_status` and `can_check_members`.
+- `retry_after` remains attached to the classified error; the handler shows the localized retryable message; no retry loop starts.
+- Manual pause is sticky across Check Access and `my_chat_member` restoration. Only an explicit owner Resume, after a fresh successful check and with the bot currently administrator, may set the resource to `ok`.
+- Access-loss recovery likewise requires a fresh successful check followed by Resume. Restoration alone never enables a resource.
+- Participant verification blocks every non-`ok` lifecycle. Locally blocked targets are not treated as new Telegram access observations.
+- `SubscriptionVerifier` participant-membership behavior is unchanged.
+
+No migration was needed: the existing `managed_chats` columns separate observed permission (`bot_member_status`), lifecycle (`access_state`), fresh-check state (`can_check_members`), and owner removal (`removed_at`).

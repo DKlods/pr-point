@@ -1459,7 +1459,32 @@ Temporary failures remain `rate_limited` or `temporary_failure`. They never beco
 
 ### 26.4 Access loss and restoration
 
-1. `my_chat_member` updates every matching `managed_chat` row under a row lock.
-2. One outbox notification is enqueued per real status transition. The idempotency key includes the managed-chat row, update id, and new status, so redelivery does not duplicate.
-3. Loss pauses campaigns (Phase 4 behaviour) and marks the managed chat as missing access. Restoration updates metadata but does not resume campaigns or the mandatory config.
-4. A config/chats resume requires `can_check_members`, `access_state = ok`, and no `removed_at`; otherwise the owner must run an explicit access check first.
+1. `my_chat_member` locks every matching `managed_chat` row that the owner has not removed. Owner-removed rows are left untouched and are never resurrected.
+2. Observed `bot_member_status` and `last_checked_at` update. One outbox notification is enqueued per real status transition; the idempotency key includes the managed-chat row, update id, and new status, so redelivery does not duplicate.
+3. Loss pauses campaigns (Phase 4 behaviour), sets `can_check_members = false`, and moves the mandatory resource to `missing_rights`, `chat_not_found`, or `kicked`. A manual pause stays `paused`.
+4. Restoration updates the observed permission to administrator, but the lifecycle stays blocked and `can_check_members` stays false. Restoration never resumes a campaign or the mandatory config.
+5. Recovery is explicit: a successful owner Check Access records the fresh observation and sets `can_check_members = true`, but the lifecycle remains blocked (`paused` or the prior access-loss state). Only an explicit owner Resume changes it to `ok`.
+6. Resume requires: not removed, `can_check_members = true`, `bot_member_status` currently an administrator/creator, and a resumable lifecycle. Otherwise it returns `resume_needs_check`.
+7. A config resume additionally requires every listed chat to be `ok` with `can_check_members = true`; otherwise the owner must check and resume each affected resource.
+8. Transient Telegram failures (`rate_limited`, `network`, `server`, `unknown`, `invalid_request`) update no persisted access field. They surface a localized retryable error with `retry_after` and do not clear a healthy or blocked state.
+
+### 26.5 Access-state separation
+
+| Field | Meaning |
+|---|---|
+| `bot_member_status` | Last definitive Telegram bot-member observation, or a definitive access-failure marker. Never a transport error string. |
+| `access_state` | Resource lifecycle: `ok`, `paused`, `missing_rights`, `chat_not_found`, `kicked`, or `unknown`. |
+| `can_check_members` | A fresh successful access check has confirmed the bot can check members. A pause invalidates it; restoration does not set it. |
+| `removed_at` | The owner removed the resource. Distinct from a bot kick or missing rights. |
+
+| Event | `access_state` | `can_check_members` | Notes |
+|---|---|---|---|
+| Successful add/resolve | `ok` | `true` | Explicit owner action with a fresh Telegram resolution |
+| Manual Pause | `paused` | `false` | Observed permission metadata unchanged |
+| Check Access success while paused | `paused` | `true` | No implicit resume |
+| Check Access success while access-loss-blocked | blocked | `true` | Fresh check recorded; explicit Resume still required |
+| `my_chat_member` loss | `missing_rights` / `chat_not_found` / `kicked` | `false` | Manual pause stays `paused` |
+| `my_chat_member` restoration | unchanged (blocked) | `false` | Observed permission becomes administrator only |
+| Resume | `ok` | `true` | Only explicit transition to active |
+| Remove | `paused` plus `removed_at` | `false` | Never resurrected by a later check or update |
+| Transient Telegram error | unchanged | unchanged | Not proof of loss or restoration |

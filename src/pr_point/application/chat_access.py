@@ -80,16 +80,23 @@ async def handle_bot_access_change(
     )
     previous_status = {chat.id: chat.bot_member_status for chat in managed_chats}
     for chat in managed_chats:
+        if chat.removed_at is not None:
+            # An owner removed this chat. Membership events must not rewrite
+            # or resurrect it; only an explicit re-add can do that.
+            continue
         chat.bot_member_status = update.member_status
         chat.last_checked_at = now
-        if chat.removed_at is not None:
-            # An owner removed this chat. Access events must not silently
-            # re-activate it; only an explicit add/check can do that.
+        if update.access_ok:
+            if chat.access_state is ManagedChatAccessState.OK:
+                # Already active and observed healthy again.
+                continue
+            # Restoration is an observation, not a successful access check.
+            # Keep the resource blocked and require Check access + Resume.
             chat.can_check_members = False
-            chat.access_state = ManagedChatAccessState.PAUSED
-            continue
-        chat.can_check_members = update.access_ok
-        chat.access_state = state
+        else:
+            chat.can_check_members = False
+            if chat.access_state is not ManagedChatAccessState.PAUSED:
+                chat.access_state = state
 
     for chat in managed_chats:
         if chat.removed_at is not None:

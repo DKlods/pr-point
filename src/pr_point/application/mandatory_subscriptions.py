@@ -45,10 +45,12 @@ from pr_point.infrastructure.db.models.mandatory import (
 )
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 from pr_point.infrastructure.telegram import (
+    ACCESS_FAILURES,
     ADMIN_STATUSES,
     ChatInfo,
     ChatMemberState,
     TelegramCallError,
+    TelegramFailure,
     TelegramGateway,
 )
 
@@ -147,6 +149,21 @@ class ManagedChatView:
             self.removed_at is None
             and self.can_check_members
             and self.access_state == ManagedChatAccessState.OK.value
+        )
+
+    @property
+    def can_resume(self) -> bool:
+        """A fresh check confirmed access and only an explicit Resume remains.
+
+        A manually paused resource is also resumable after a successful check.
+        Restoration and a successful check never enable a resource by
+        themselves; this property only tells the UI which action is meaningful.
+        """
+        return (
+            self.removed_at is None
+            and self.access_state != ManagedChatAccessState.OK.value
+            and self.can_check_members
+            and self.bot_member_status in ADMIN_STATUSES
         )
 
 
@@ -711,10 +728,24 @@ class MandatorySubscriptionService:
             existing.title = resolved.chat.title
             existing.username = resolved.chat.username
             existing.bot_member_status = resolved.bot_member.status
-            existing.can_check_members = access_ok
-            existing.access_state = state
             existing.last_checked_at = now
-            existing.removed_at = None
+            if existing.removed_at is not None:
+                # An explicit re-add after owner removal may reactivate the
+                # chat because the caller has just re-resolved it with Telegram.
+                existing.removed_at = None
+                existing.can_check_members = access_ok
+                existing.access_state = state
+            elif existing.access_state is ManagedChatAccessState.PAUSED:
+                # Re-adding the same target is not an explicit Resume. A manual
+                # pause survives even a fresh Telegram observation.
+                existing.can_check_members = access_ok
+            elif access_ok:
+                # A blocked resource stays blocked until the owner resumes it;
+                # a repeat add must not silently re-enable it.
+                existing.can_check_members = True
+            else:
+                existing.can_check_members = False
+                existing.access_state = state
         await self.session.flush()
         await self.session.refresh(existing)
         return _view_chat(existing, self.codec)
@@ -755,15 +786,27 @@ class MandatorySubscriptionService:
         managed_chat_id: int,
         bot_member: ChatMemberState,
     ) -> ManagedChatView:
+        """Record a successful Telegram access observation.
+
+        This updates observed permission metadata and records that a fresh
+        check has completed. It never enables a paused or access-loss resource
+        by itself: the lifecycle state stays paused/blocked until the owner
+        performs an explicit Resume.
+        """
         chat = await self._owned_chat(owner_id, managed_chat_id, lock=True)
+        if chat.removed_at is not None:
+            # A late Telegram observation must never resurrect an owner-removed
+            # resource.
+            return _view_chat(chat, self.codec)
         access_ok = bot_member.status in ADMIN_STATUSES
-        state = _access_state(bot_member.status)
         chat.bot_member_status = bot_member.status
         chat.can_check_members = access_ok
-        chat.access_state = state
         chat.last_checked_at = await self._now()
-        if state is ManagedChatAccessState.KICKED:
-            chat.removed_at = chat.removed_at or chat.last_checked_at
+        if chat.access_state is not ManagedChatAccessState.PAUSED and not access_ok:
+            chat.access_state = _access_state(bot_member.status)
+        # A healthy observation on an already active chat keeps it active.
+        # A healthy observation on a blocked chat records the fresh check but
+        # keeps the lifecycle blocked until Resume.
         await self.session.flush()
         await self.session.refresh(chat)
         return _view_chat(chat, self.codec)
@@ -771,23 +814,31 @@ class MandatorySubscriptionService:
     async def apply_access_failure(
         self, owner_id: int, managed_chat_id: int, exc: TelegramCallError
     ) -> ManagedChatView:
-        state = (
-            ManagedChatAccessState.CHAT_NOT_FOUND
-            if exc.failure.value == "chat_not_found"
-            else ManagedChatAccessState.MISSING_RIGHTS
-        )
+        """Persist only definitive access failures.
+
+        Transient transport failures are not evidence of permission loss and
+        leave every persisted field untouched. The caller still surfaces the
+        classified error and any ``retry_after`` to the owner.
+        """
         chat = await self._owned_chat(owner_id, managed_chat_id, lock=True)
-        chat.bot_member_status = exc.failure.value
+        if exc.failure not in ACCESS_FAILURES or chat.removed_at is not None:
+            return _view_chat(chat, self.codec)
+        chat.bot_member_status = _failure_status(exc.failure)
         chat.can_check_members = False
-        chat.access_state = state
         chat.last_checked_at = await self._now()
+        if chat.access_state is not ManagedChatAccessState.PAUSED:
+            chat.access_state = _failure_state(exc.failure)
         await self.session.flush()
         await self.session.refresh(chat)
         return _view_chat(chat, self.codec)
 
     async def pause_chat(self, owner_id: int, managed_chat_id: int) -> ManagedChatView:
         chat = await self._owned_chat(owner_id, managed_chat_id, lock=True)
+        if chat.removed_at is not None:
+            raise MandatorySubscriptionError("chat_removed")
         chat.access_state = ManagedChatAccessState.PAUSED
+        # A pause invalidates any earlier successful check; Resume must be
+        # preceded by a fresh Check access.
         chat.can_check_members = False
         await self.session.flush()
         await self.session.refresh(chat)
@@ -795,12 +846,25 @@ class MandatorySubscriptionService:
 
     async def resume_chat(self, owner_id: int, managed_chat_id: int) -> ManagedChatView:
         chat = await self._owned_chat(owner_id, managed_chat_id, lock=True)
+        if chat.removed_at is not None:
+            raise MandatorySubscriptionError("resume_needs_check")
+        if chat.access_state is ManagedChatAccessState.OK:
+            return _view_chat(chat, self.codec)
         if (
             not chat.can_check_members
-            or chat.access_state is not ManagedChatAccessState.OK
-            or chat.removed_at is not None
+            or chat.bot_member_status not in ADMIN_STATUSES
+            or chat.access_state
+            not in {
+                ManagedChatAccessState.PAUSED,
+                ManagedChatAccessState.MISSING_RIGHTS,
+                ManagedChatAccessState.CHAT_NOT_FOUND,
+                ManagedChatAccessState.KICKED,
+                ManagedChatAccessState.UNKNOWN,
+            }
         ):
             raise MandatorySubscriptionError("resume_needs_check")
+        chat.access_state = ManagedChatAccessState.OK
+        chat.can_check_members = True
         await self.session.flush()
         await self.session.refresh(chat)
         return _view_chat(chat, self.codec)
@@ -884,6 +948,12 @@ class MandatorySubscriptionService:
             elif chat.access_state is ManagedChatAccessState.PAUSED:
                 blocked = VerificationStatus.PERMANENT_FAILURE
                 detail = "resource_paused"
+            elif chat.access_state is not ManagedChatAccessState.OK:
+                # A blocked lifecycle (access loss, unknown, or recovery
+                # awaiting Resume) never lets participant verification run,
+                # even after a fresh check has confirmed the bot can check.
+                blocked = VerificationStatus.BOT_NOT_ADMIN
+                detail = "access_not_confirmed"
             elif not chat.can_check_members:
                 blocked = VerificationStatus.BOT_NOT_ADMIN
                 detail = "bot_cannot_check"
@@ -960,21 +1030,35 @@ class MandatorySubscriptionService:
         """Record access problems observed during a participant check."""
         by_chat = {item.managed_chat_id: item for item in items}
         for target in plan.targets:
+            if target.blocked is not None:
+                # This target was blocked locally before Telegram was called;
+                # the outcome is not a new access observation.
+                continue
             item = by_chat.get(target.managed_chat_id)
             if item is None or not item.result.access_problem:
                 continue
-            chat = await self.session.get(ManagedChat, target.managed_chat_id)
-            if chat is None or chat.owner_id != plan.owner_id:
+            # The Telegram calls happened outside this transaction, so a pause
+            # may have committed while they were in flight. Lock the row and
+            # re-read the lifecycle before writing the observation.
+            chat = (
+                await self.session.execute(
+                    select(ManagedChat)
+                    .where(ManagedChat.id == target.managed_chat_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if chat is None or chat.owner_id != plan.owner_id or chat.removed_at is not None:
                 continue
             chat.bot_member_status = item.member_status or item.result.value
             chat.can_check_members = False
-            chat.access_state = (
-                ManagedChatAccessState.CHAT_NOT_FOUND
-                if item.result is VerificationStatus.CHAT_NOT_FOUND
-                else ManagedChatAccessState.MISSING_RIGHTS
-            )
-            if item.result is VerificationStatus.BOT_REMOVED:
-                chat.access_state = ManagedChatAccessState.KICKED
+            if chat.access_state is not ManagedChatAccessState.PAUSED:
+                chat.access_state = (
+                    ManagedChatAccessState.CHAT_NOT_FOUND
+                    if item.result is VerificationStatus.CHAT_NOT_FOUND
+                    else ManagedChatAccessState.MISSING_RIGHTS
+                )
+                if item.result is VerificationStatus.BOT_REMOVED:
+                    chat.access_state = ManagedChatAccessState.KICKED
             chat.last_checked_at = checked_at
 
     async def latest_run(self, config_id: int, user_id: int) -> VerificationReport | None:
@@ -1065,6 +1149,20 @@ def _access_state(member_status: str) -> ManagedChatAccessState:
     if member_status in {"member", "restricted"}:
         return ManagedChatAccessState.MISSING_RIGHTS
     return ManagedChatAccessState.UNKNOWN
+
+
+def _failure_state(failure: TelegramFailure) -> ManagedChatAccessState:
+    if failure is TelegramFailure.CHAT_NOT_FOUND:
+        return ManagedChatAccessState.CHAT_NOT_FOUND
+    if failure is TelegramFailure.BOT_REMOVED:
+        return ManagedChatAccessState.KICKED
+    return ManagedChatAccessState.MISSING_RIGHTS
+
+
+def _failure_status(failure: TelegramFailure) -> str:
+    if failure is TelegramFailure.BOT_REMOVED:
+        return "kicked"
+    return failure.value
 
 
 def _report_from_run(run: MandatorySubscriptionCheckRun) -> VerificationReport:
@@ -1169,10 +1267,14 @@ async def refresh_managed_chat_access(
     try:
         bot_member = await gateway.get_bot_chat_member(chat.telegram_chat_id)
     except TelegramCallError as exc:
-        async with UnitOfWork(session_factory) as uow:
-            await MandatorySubscriptionService(uow.session, codec=codec).apply_access_failure(
-                owner_id, managed_chat_id, exc
-            )
+        # Only definitive access failures are evidence about the bot's rights.
+        # A rate limit, network/server error, invalid request, or unknown
+        # adapter failure must not overwrite a healthy or blocked state.
+        if exc.failure in ACCESS_FAILURES:
+            async with UnitOfWork(session_factory) as uow:
+                await MandatorySubscriptionService(uow.session, codec=codec).apply_access_failure(
+                    owner_id, managed_chat_id, exc
+                )
         raise MandatorySubscriptionError(
             f"telegram_{exc.failure.value}", retry_after=exc.retry_after
         ) from exc

@@ -791,6 +791,25 @@ Ownership comes from real foreign keys, never from transaction metadata. Include
 
 **Consequences:** Restoration is safe but manual. Duplicate updates are deduplicated by the outbox idempotency key, and notifications are never sent for chats the owner removed. Phase 4 campaign behavior is preserved: permission loss still pauses campaigns, while restoration still does not resume them automatically.
 
+**Correction (13 December 2026):** The initial implementation under-specified how a manual pause interacts with observed restoration. ADR-117 makes the lifecycle explicit and supersedes this ADR where they differ.
+
+### ADR-117 — Manual resource pauses are sticky and transient Telegram errors are not permission loss
+
+**Decision:** A managed chat separates observed Telegram permission from resource lifecycle using existing columns, with no migration:
+
+- `bot_member_status` is the last definitive Telegram observation (or a definitive access-failure marker). Transport errors never write it.
+- `access_state` is the lifecycle: `ok`, `paused`, `missing_rights`, `chat_not_found`, `kicked`, or `unknown`.
+- `can_check_members` means a fresh successful access check has confirmed the bot can check members. A manual pause invalidates it.
+- `removed_at` means the owner removed the resource; it is distinct from a bot kick.
+
+A successful Check Access updates observed permissions and may set `can_check_members`, but it never sets `access_state = ok`. A `my_chat_member` restoration updates observed permissions only. The only transition to `ok` is an explicit owner Resume, which requires: not removed, a fresh successful check (`can_check_members = true`), the bot currently observed as administrator, and a resumable lifecycle. Loss sets a blocked lifecycle and invalidates the fresh check; recovery therefore requires Check Access followed by Resume.
+
+Access-check failures are classified before persistence. Only `CHAT_NOT_FOUND`, `BOT_NOT_ADMIN`, and `BOT_REMOVED` may update access metadata. `RATE_LIMITED`, `NETWORK`, `SERVER`, `UNKNOWN`, and `INVALID_REQUEST` leave `access_state`, `can_check_members`, and `bot_member_status` untouched, preserve `retry_after` on the classified error, and return a localized retryable response without a retry loop. A transient error therefore neither clears a healthy state nor clears an existing block.
+
+**Why:** `access_state` was previously both observed permission and lifecycle. Check Access and `my_chat_member` could therefore erase an owner's manual pause, and `resume_chat()` never performed the explicit transition it described. Treating every Telegram error as missing rights also turned rate limits and network incidents into durable permission loss, keeping participant verification blocked long after Telegram recovered. Telegram status is evidence, not an owner decision.
+
+**Consequences:** Manual pause is durable until Resume. Access-loss recovery is explicit and auditable. Removed chats stay removed. Duplicate and out-of-order membership updates can block conservatively but cannot re-enable a resource. Participant verification blocks every non-`ok` lifecycle, even after a fresh check and before Resume. Existing fields were sufficient, so no Alembic migration was added. The management keyboard offers Resume once a fresh check has completed (or while the resource is paused, where a premature Resume returns the localized "check first" error). Phase 4 campaign pause behavior is unchanged.
+
 ---
 
 ## 2. Open owner decisions and safe defaults
