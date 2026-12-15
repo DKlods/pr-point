@@ -978,3 +978,49 @@ No migration was added. The host application-control policy blocks unsigned SQLA
 - [ ] Run a participant check while an operator pauses the resource/config and confirm the participant is denied rather than passed.
 - [ ] Add a required resource or revoke the global config owner's admin role during a check and confirm the gate denies.
 - [ ] Confirm an item replacement or resource removal during a check produces an auditable `error` run and no menu access.
+
+---
+
+## 23. Phase 11 corrective-pass test record — optional resources remain non-gating (15 December 2026)
+
+### 23.1 Added regression scenarios
+
+All tests use real PostgreSQL and the existing fake gateways; concurrency cases use `asyncio.Event` barriers and no sleeps.
+
+| Scenario | Assertion |
+|---|---|
+| Optional resource paused before verification | Healthy required resource still yields aggregate `PASS`; optional item is recorded as `permanent_failure`/`resource_paused`; run is `pass` with `snapshot_valid = true`; optional stays `paused`, `can_check_members = false`. |
+| Optional resource with `can_check_members = false` | Required resource still passes; optional item is `bot_not_admin`/`bot_cannot_check`; run is `pass`; optional lifecycle remains `ok` with `can_check_members = false`. |
+| Optional resource definitive Telegram access error | Required resource passes; optional item is `chat_not_found`; run is `pass`; optional persisted as `chat_not_found` with `can_check_members = false`. |
+| Subsequent check after optional was marked blocked | Optional resource persisted as `missing_rights`, `can_check_members = false`; required resource still yields `PASS`; optional item is `bot_not_admin`/`access_not_confirmed`. |
+| Optional paused during in-flight `getChatMember` | Required resource passes; optional Telegram result is `pass`; run remains `pass` with `snapshot_valid = true`; optional chat stays `paused`, `can_check_members = false`. |
+| Required paused during in-flight `getChatMember` with optional present | Aggregate fails closed as `error`/`policy_changed`; per-item candidate statuses stay `pass`; run stores `snapshot_valid = false`, `candidate_result = pass`; required chat stays paused, optional unchanged. |
+| Required/optional flag change during in-flight check (both directions) with mixed policy | Aggregate is `error`/`policy_changed`; item mapping change persists; run is `error` with `snapshot_valid = false`. |
+| Optional item removed during in-flight check | Aggregate is `error`/`policy_changed`; item disappears from PostgreSQL; old optional chat stays `ok`; run is `error`. |
+| Optional item replaced during in-flight check | Aggregate is `error`/`policy_changed`; items become required + replacement optional; old optional chat stays `ok`; run is `error`. |
+| Optional resource owner-removed during in-flight check | Aggregate is `error`/`policy_changed`; item removed; optional chat is `removed_at` + `paused` + `can_check_members = false`; run is `error`. |
+
+Existing Phase 11 required-resource, config, trusted-admin, gate, lifecycle, and access-state tests were rerun unchanged.
+
+### 23.2 Executed checks (15 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **68 passed** in 31.31 s |
+| Phase 4 subscription/verification/start-flow regressions | **86 passed** in 16.23 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **557 passed** in 169.23 s |
+| New concurrency cases repeated 3× | **24 passed** each run (11.66 s / 12.35 s / 11.85 s) |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed (139 files) |
+| RU/EN Babel compile | passed |
+| Localization parity (`test_locales.py`) | **17 passed** |
+| `uv lock --check` | passed |
+
+No migration was added. The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used the supported pure-Python fallback; PostgreSQL and Redis were real. Live Telegram was **not executed**.
+
+### 23.3 Staging checklist (not executed)
+
+- [ ] Confirm a config with a healthy required resource and a paused/blocked optional resource still shows a pass for a subscribed participant.
+- [ ] Confirm an optional access error is visible per item without hiding the main menu for a subscribed required resource.
+- [ ] Confirm a required-resource pause during verification still denies access.

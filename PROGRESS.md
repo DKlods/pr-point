@@ -1528,3 +1528,51 @@ Added deterministic, event-driven races covering resource pause, config pause, n
 - The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
 - A policy mutation that commits after the final write transaction is outside the decision it audited; the next check or gate entry observes the new policy. No unbounded retry or in-memory/Redis snapshot is used.
 - Phase 12 has not started and requires separate review and explicit authorization.
+
+## 27. Phase 11 corrective pass — optional resources remain non-gating (15 December 2026)
+
+**Status:** semantic regression corrected and verified locally; live Telegram not executed; Phase 12 not started.
+
+**Base commit:** `d62b53f` (`fix: revalidate mandatory policy after membership checks`). **Corrective commit:** `fix: keep optional mandatory resources non-blocking`. The pass is additive; no history was rewritten.
+
+### 27.1 Defect and root cause
+
+`MandatorySubscriptionService._validate_snapshot()` applied `updated_at`, `access_state = ok`, and `can_check_members = true` checks to every target, regardless of `target.is_required`. `aggregate_result()` correctly ignored optional failures, but the final validator converted a required-only `PASS` into `ERROR` whenever an optional resource was paused, lacked a fresh access check, or had been blocked by a Telegram access error. This violated ADR-115 ("only required items gate access") and effectively made optional resources gates.
+
+The regression was reproduced with a mixed config (one required, one optional resource): pausing the optional resource or setting `can_check_members = false` before verification, or pausing the optional resource while `getChatMember` was in flight, returned `ERROR` instead of `PASS`.
+
+### 27.2 Correction
+
+`_validate_snapshot()` now separates policy identity from resource availability:
+
+- **All items (required and optional):** validate the exact `managed_chat_id` → (`telegram_chat_id`, `is_required`) mapping, config identity, chat owner identity, unchanged Telegram chat id, and `removed_at IS NULL`. Added, removed, replaced, or flag-changed items and identity/ownership changes still invalidate the snapshot; owner removal of an optional resource is still rejected.
+- **Required items only:** validate `access_state = ok`, `can_check_members = true`, and unchanged `updated_at`. Concurrent pause, access loss, removal, or mutation of a required resource still fails closed as `error`/`policy_changed`.
+- **Optional items:** pause, missing fresh access check, blocked lifecycle, lost bot access, definitive Telegram access errors, and `updated_at` changes caused by access-state transitions no longer block a required-resource pass. Optional per-item outcomes remain recorded and persisted.
+
+ADR-115 aggregate rules are unchanged; `aggregate_result()` was not modified. ADR-118 locking, transaction boundaries, and fail-closed required-resource protections remain intact. No migration was required.
+
+### 27.3 Regression coverage
+
+Added 11 deterministic test cases covering paused optional resource, optional `can_check_members = false`, optional definitive Telegram access error, subsequent verification after an optional resource is blocked, optional pause during in-flight `getChatMember`, required pause with optional present during in-flight check, required/optional flag changes in both directions with a mixed policy, optional item removal, optional item replacement, and optional resource owner removal during an in-flight check. Each asserts aggregate result, per-item statuses, `snapshot_valid`/reason/candidate fields, persisted check-run records, and PostgreSQL state. Concurrency cases were repeated three times; previous concurrency and access-state tests were rerun unchanged.
+
+### 27.4 Verification (15 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **68 passed** in 31.31 s |
+| Phase 4 subscription/verification/start-flow regressions | **86 passed** in 16.23 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **557 passed** in 169.23 s |
+| New concurrency cases repeated 3× | **24 passed** each run (11.66 s / 12.35 s / 11.85 s) |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed (139 files) |
+| RU/EN Babel compile | passed |
+| Localization parity (`test_locales.py`) | **17 passed** |
+| `uv lock --check` | passed |
+
+### 27.5 Known limitations
+
+- Live Telegram `getChatMember`, access checks, and `my_chat_member` delivery were **not executed** because no controlled bot/chat environment was available. This is an honest limitation, not a claimed pass.
+- The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
+- Optional resources still appear in verification screens and check-run details; their failures are visible but non-gating. Configuration identity changes for optional items still fail closed.
+- Phase 12 has not started and requires separate review and explicit authorization.

@@ -160,16 +160,22 @@ class BlockingGateway(FakeGateway):
 
 
 class BlockingMemberGateway(FakeGateway):
-    """Gateway that pauses inside the participant membership call."""
+    """Gateway that pauses inside the participant membership call.
 
-    def __init__(self) -> None:
+    By default the first membership call blocks. ``blocked_chat_id`` selects a
+    specific chat while allowing earlier targets to complete normally.
+    """
+
+    def __init__(self, blocked_chat_id: int | None = None) -> None:
         super().__init__()
+        self.blocked_chat_id = blocked_chat_id
         self.member_called = asyncio.Event()
         self.member_release = asyncio.Event()
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> ChatMemberState:
-        self.member_called.set()
-        await self.member_release.wait()
+        if self.blocked_chat_id is None or chat_id == self.blocked_chat_id:
+            self.member_called.set()
+            await self.member_release.wait()
         return await super().get_chat_member(chat_id, user_id)
 
 
@@ -216,6 +222,28 @@ async def _config_with_chats(session_factory, owner_id: int, chat_ids: list[int]
                 owner_id, resolved(chat_id, title=f"Chat {chat_id}")
             )
             await service.add_item(owner_id, config.id, chat.id)
+        return config.id
+
+
+async def _config_with_mixed_chats(
+    session_factory,
+    owner_id: int,
+    required_ids: list[int],
+    optional_ids: list[int],
+) -> int:
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        config = await service.ensure_config(owner_id)
+        for chat_id in required_ids + optional_ids:
+            chat = await service.persist_managed_chat(
+                owner_id, resolved(chat_id, title=f"Chat {chat_id}")
+            )
+            await service.add_item(
+                owner_id,
+                config.id,
+                chat.id,
+                required=chat_id in required_ids,
+            )
         return config.id
 
 
@@ -1962,6 +1990,491 @@ async def test_global_gate_policy_untrusted_after_entry_denies(
 
     assert blocked is True
     assert message.answers and "temporarily unavailable" in message.answers[-1].lower()
+
+
+# --------------- F3. optional resources never gate required-resource pass
+
+
+async def test_paused_optional_resource_does_not_block_required_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8201)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8201], [-8202])
+    required_id = await _managed_chat_id(session_factory, -8201)
+    optional_id = await _managed_chat_id(session_factory, -8202)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, optional_id)
+
+    gateway = FakeGateway()
+    gateway.set_member(-8201, worker.telegram_id, "member")
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[required_id].is_required is True
+    assert by_chat[optional_id].result is VerificationStatus.PERMANENT_FAILURE
+    assert by_chat[optional_id].detail == "resource_paused"
+    assert by_chat[optional_id].is_required is False
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["reason"] is None
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        required_chat = await session.get(ManagedChat, required_id)
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert required_chat.access_state.value == "ok"
+        assert required_chat.can_check_members is True
+        assert optional_chat.access_state.value == "paused"
+        assert optional_chat.can_check_members is False
+
+
+async def test_optional_without_can_check_members_does_not_block_required_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8202)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8203], [-8204])
+    required_id = await _managed_chat_id(session_factory, -8203)
+    optional_id = await _managed_chat_id(session_factory, -8204)
+    async with UnitOfWork(session_factory) as uow:
+        optional_chat = await uow.session.get(ManagedChat, optional_id)
+        optional_chat.can_check_members = False
+
+    gateway = FakeGateway()
+    gateway.set_member(-8203, worker.telegram_id, "member")
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.BOT_NOT_ADMIN
+    assert by_chat[optional_id].detail == "bot_cannot_check"
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.access_state.value == "ok"
+        assert optional_chat.can_check_members is False
+
+
+async def test_optional_definitive_access_error_does_not_block_required_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8203)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8205], [-8206])
+    required_id = await _managed_chat_id(session_factory, -8205)
+    optional_id = await _managed_chat_id(session_factory, -8206)
+
+    gateway = FakeGateway()
+    gateway.set_member(-8205, worker.telegram_id, "member")
+    gateway.fail(
+        "member",
+        (-8206, worker.telegram_id),
+        TelegramFailure.CHAT_NOT_FOUND,
+    )
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.CHAT_NOT_FOUND
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["reason"] is None
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.access_state.value == "chat_not_found"
+        assert optional_chat.can_check_members is False
+        assert optional_chat.bot_member_status == "chat_not_found"
+
+
+async def test_blocked_optional_resource_does_not_block_required_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8204)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8207], [-8208])
+    required_id = await _managed_chat_id(session_factory, -8207)
+    optional_id = await _managed_chat_id(session_factory, -8208)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).apply_access_failure(
+            owner.id,
+            optional_id,
+            TelegramCallError(TelegramFailure.BOT_NOT_ADMIN, method="getChatMember"),
+        )
+
+    gateway = FakeGateway()
+    gateway.set_member(-8207, worker.telegram_id, "member")
+    report = await run_mandatory_check(
+        session_factory,
+        gateway,
+        config_id,
+        user_id=worker.id,
+        telegram_id=worker.telegram_id,
+    )
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.BOT_NOT_ADMIN
+    assert by_chat[optional_id].detail == "access_not_confirmed"
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["reason"] is None
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.access_state.value == "missing_rights"
+        assert optional_chat.can_check_members is False
+
+
+async def test_optional_pause_during_membership_check_does_not_block_required_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8205)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8209], [-8210])
+    required_id = await _managed_chat_id(session_factory, -8209)
+    optional_id = await _managed_chat_id(session_factory, -8210)
+
+    gateway = BlockingMemberGateway(blocked_chat_id=-8210)
+    gateway.set_member(-8209, worker.telegram_id, "member")
+    gateway.set_member(-8210, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, optional_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["reason"] is None
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        required_chat = await session.get(ManagedChat, required_id)
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert required_chat.access_state.value == "ok"
+        assert required_chat.can_check_members is True
+        assert optional_chat.access_state.value == "paused"
+        assert optional_chat.can_check_members is False
+
+
+async def test_required_pause_with_optional_present_during_membership_check_fails_closed(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8206)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8211], [-8212])
+    required_id = await _managed_chat_id(session_factory, -8211)
+    optional_id = await _managed_chat_id(session_factory, -8212)
+
+    gateway = BlockingMemberGateway(blocked_chat_id=-8211)
+    gateway.set_member(-8211, worker.telegram_id, "member")
+    gateway.set_member(-8212, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, required_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        required_chat = await session.get(ManagedChat, required_id)
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert required_chat.access_state.value == "paused"
+        assert required_chat.can_check_members is False
+        assert optional_chat.access_state.value == "ok"
+        assert optional_chat.can_check_members is True
+
+
+@pytest.mark.parametrize(
+    ("toggle_required", "new_required"),
+    [(True, False), (False, True)],
+)
+async def test_flag_change_with_mixed_policy_during_membership_check_cannot_pass(
+    clean_db, session_factory, toggle_required, new_required
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8207)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8213], [-8214])
+    required_id = await _managed_chat_id(session_factory, -8213)
+    optional_id = await _managed_chat_id(session_factory, -8214)
+    toggle_id = required_id if toggle_required else optional_id
+    blocked_chat_id = -8213 if toggle_required else -8214
+
+    gateway = BlockingMemberGateway(blocked_chat_id=blocked_chat_id)
+    gateway.set_member(-8213, worker.telegram_id, "member")
+    gateway.set_member(-8214, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_item_required(
+            owner.id, config_id, toggle_id, new_required
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        item = (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id,
+                    MandatorySubscriptionItem.managed_chat_id == toggle_id,
+                )
+            )
+        ).scalar_one()
+        assert item.is_required is new_required
+
+
+async def test_optional_item_removal_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8208)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8215], [-8216])
+    required_id = await _managed_chat_id(session_factory, -8215)
+    optional_id = await _managed_chat_id(session_factory, -8216)
+
+    gateway = BlockingMemberGateway(blocked_chat_id=-8216)
+    gateway.set_member(-8215, worker.telegram_id, "member")
+    gateway.set_member(-8216, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_item(
+            owner.id, config_id, optional_id
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        assert [item.managed_chat_id for item in items] == [required_id]
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.access_state.value == "ok"
+        assert optional_chat.can_check_members is True
+
+
+async def test_optional_item_replacement_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8209)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8217], [-8218])
+    required_id = await _managed_chat_id(session_factory, -8217)
+    optional_id = await _managed_chat_id(session_factory, -8218)
+
+    gateway = BlockingMemberGateway(blocked_chat_id=-8218)
+    gateway.set_member(-8217, worker.telegram_id, "member")
+    gateway.set_member(-8218, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        await service.remove_item(owner.id, config_id, optional_id)
+        replacement = await service.persist_managed_chat(
+            owner.id, resolved(-8219, title="Replacement optional")
+        )
+        await service.add_item(owner.id, config_id, replacement.id, required=False)
+        replacement_id = replacement.id
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    assert {item.managed_chat_id for item in report.items} == {required_id, optional_id}
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        assert {item.managed_chat_id for item in items} == {required_id, replacement_id}
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.access_state.value == "ok"
+        assert optional_chat.can_check_members is True
+
+
+async def test_optional_resource_removal_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8210)
+    config_id = await _config_with_mixed_chats(session_factory, owner.id, [-8220], [-8221])
+    required_id = await _managed_chat_id(session_factory, -8220)
+    optional_id = await _managed_chat_id(session_factory, -8221)
+
+    gateway = BlockingMemberGateway(blocked_chat_id=-8221)
+    gateway.set_member(-8220, worker.telegram_id, "member")
+    gateway.set_member(-8221, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_chat(owner.id, optional_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    by_chat = {item.managed_chat_id: item for item in report.items}
+    assert by_chat[required_id].result is VerificationStatus.PASS
+    assert by_chat[optional_id].result is VerificationStatus.PASS
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        assert [item.managed_chat_id for item in items] == [required_id]
+        optional_chat = await session.get(ManagedChat, optional_id)
+        assert optional_chat.removed_at is not None
+        assert optional_chat.access_state.value == "paused"
+        assert optional_chat.can_check_members is False
 
 
 # ------------------------------------------ G. localization and callback safety

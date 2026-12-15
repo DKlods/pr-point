@@ -1172,10 +1172,9 @@ class MandatorySubscriptionService:
             changed = True
 
         for target in plan.targets:
-            # Every resource in the current policy is revalidated, including
-            # optional ones and ones already blocked in the snapshot: a policy
-            # mutation while Telegram was in flight always invalidates the
-            # result instead of allowing an outdated PASS.
+            # Resource identity and owner removal are policy-mapping facts and
+            # apply to every item, required or optional. The exact item mapping
+            # above already catches membership/flag/telegram-id changes.
             chat = chats.get(target.managed_chat_id)
             if chat is None or chat.owner_id != plan.owner_id:
                 valid = False
@@ -1187,15 +1186,22 @@ class MandatorySubscriptionService:
             if chat.removed_at is not None:
                 valid = False
                 changed = True
+            if not target.is_required:
+                # ADR-115: only required items gate access. Optional resources
+                # are recorded and shown, but their pause, blocked lifecycle,
+                # failed fresh check, or access-state transition must not turn a
+                # successful required-resource check into ERROR.
+                continue
             if target.chat_updated_at is not None and chat.updated_at != target.chat_updated_at:
+                # A concurrent mutation affecting a required resource is stale.
                 valid = False
                 changed = True
             lifecycle_ok = chat.access_state is ManagedChatAccessState.OK and chat.can_check_members
             if not lifecycle_ok:
                 valid = False
                 if target.blocked is None:
-                    # The snapshot saw a healthy resource; only a concurrent
-                    # mutation can make this stale.
+                    # The snapshot saw a healthy required resource; only a
+                    # concurrent mutation can make this stale.
                     changed = True
         return valid, changed, chats
 

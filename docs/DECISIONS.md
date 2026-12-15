@@ -826,6 +826,18 @@ A concurrent mismatch persists the check run as `error` with reason `policy_chan
 
 **Consequences:** The decision is linearizable at the write transaction: a mutation either commits before the revalidation (the result is stale and fails closed) or waits behind the row locks (the result reflects the policy it was checked against). Locks are only held after all Telegram awaits; no lock is held while waiting for the network. Lock order is `users` → config → managed chats (id order) → items, matching the existing mutation order, so Pause/Resume/Remove, item edits, config edits, and trusted-admin changes cannot deadlock with the boundary. No migration is required. The aggregate rules in ADR-115 are unchanged, but a would-be aggregate is only persisted after this validation. ADR-117 remains in force for resource lifecycle semantics.
 
+### ADR-119 — Snapshot revalidation validates identity for all items but availability only for required items
+
+**Decision:** ADR-118's final validator is refined to preserve ADR-115's rule that only required items gate access:
+
+- **All items, required and optional:** validate config identity and the exact current item mapping `managed_chat_id` → (`telegram_chat_id`, `is_required`), plus chat owner identity, unchanged Telegram chat id, and `removed_at IS NULL`. This still detects newly added, removed, or replaced items, required/optional changes, changed chat identity, ownership changes, and owner removal, including during an in-flight check.
+- **Required items only:** validate resource availability and freshness — `access_state = ok`, `can_check_members = true`, and unchanged `updated_at` since the snapshot. A concurrent pause, access loss, removal, or other mutation affecting a required resource still fails closed as `error`/`policy_changed`.
+- **Optional items:** their pause, `can_check_members = false`, blocked lifecycle, lost access, failed fresh check, or `updated_at` change caused by an access-state transition must not turn an otherwise successful required-resource verification into `ERROR`. Their individual result is still recorded and shown, and configuration identity changes are still rejected by the all-items mapping.
+
+**Why:** The initial ADR-118 implementation applied `updated_at`, `access_state = ok`, and `can_check_members = true` to every target. That made a paused, blocked, or access-check-failed optional resource veto a `PASS` from healthy required resources, contradicting ADR-115 and effectively turning optional resources into gates. A healthy required resource plus a paused optional resource reproduced the regression: `aggregate_result()` returned `PASS`, but `_validate_snapshot()` converted it to `ERROR`/`resource_unavailable`.
+
+**Consequences:** `aggregate_result()` is unchanged, so only required items determine the aggregate. A configuration with at least one required item can pass while an optional item is recorded as paused, blocked, or failed; optional results remain visible per item. Snapshot-consistency protection for policy identity and required-resource availability is unchanged. ADR-118 remains in force except where this decision narrows its per-resource availability checks to required items. No migration is required.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

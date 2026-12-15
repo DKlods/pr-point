@@ -699,3 +699,13 @@ A successful Telegram membership response could previously be recorded as `PASS`
 - ordering alone does not invalidate because results remain attached to managed-chat ids.
 
 A concurrent mismatch is persisted as `error`/`policy_changed`; a resource that was already blocked and remains blocked is persisted as `error`/`resource_unavailable`. Either way, `snapshot_valid = false` and the would-be `candidate_result` are stored, and nothing is returned or persisted as `PASS`. The global gate denies access when its policy becomes unresolved after the entry check. Locks are acquired only after Telegram calls finish, in the order `users` → config → managed chats → items. No retry loop is started, ADR-117 pause/Resume semantics are preserved, and a successful response still cannot auto-resume a paused resource. No migration was added.
+
+### 19.6 Corrective-pass note — optional resources remain non-gating (15 December 2026)
+
+The snapshot validator introduced in 19.5 applied resource-availability checks to every item and therefore let a paused, blocked, or access-check-failed optional resource convert a valid required-resource `PASS` into `ERROR`. That conflicted with ADR-115 and has been corrected:
+
+- **Policy identity (all items):** the exact `managed_chat_id` → (`telegram_chat_id`, `is_required`) mapping, config identity, chat ownership, Telegram chat id, and `removed_at IS NULL` are still required. New, removed, replaced, or flag-changed items — optional included — and identity or ownership changes invalidate the snapshot. Owner removal of an optional resource is still rejected.
+- **Availability and freshness (required items only):** `access_state = ok`, `can_check_members = true`, and unchanged `updated_at` continue to gate the aggregate for required resources, preserving fail-closed behavior for concurrent required-resource pauses and access loss.
+- **Optional items:** their pause, missing fresh access check, blocked lifecycle, lost bot access, definitive Telegram access error, or access-state `updated_at` change no longer turns a required-resource pass into `ERROR`. Their per-item outcome remains recorded and visible in the report and check-run details. Optional resources cannot become unintended gates.
+
+No retry loop was added, lock ordering and transaction boundaries are unchanged, and no migration was required.

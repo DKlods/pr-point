@@ -1507,3 +1507,13 @@ The read that builds a check plan and the write that records its result are sepa
 6. If the policy becomes unresolved after the global gate's entry check, deny with the localized unavailable message instead of showing the menu.
 
 Handled concurrent mutations include resource Pause, config pause, newly added required items, required/optional changes, config item removal/replacement, resource removal, chat identity/association change, reordering (safe), and trusted-admin revocation. A no-change control still passes.
+
+### 26.7 Optional-resource precedence in final validation
+
+This refines step 4 of 26.6 to match ADR-115 and ADR-119:
+
+- **All items (required and optional):** the exact item mapping `managed_chat_id` → (`telegram_chat_id`, `is_required`), config identity, chat ownership, Telegram chat id, and `removed_at IS NULL` are still validated. Adding, removing, or replacing any item — including an optional one — or changing its required flag or identity invalidates the snapshot.
+- **Required items only:** `access_state = ok`, `can_check_members = true`, and unchanged `updated_at` gate the aggregate outcome. A concurrent required-resource pause, access loss, removal, or mutation still fails closed.
+- **Optional items:** paused state, `can_check_members = false`, blocked lifecycle, lost bot access, an erroring access check, and `updated_at` changes from access-state transitions do not block a pass. The optional item's individual outcome is still recorded in the report and check run. Optional resources are never gates.
+
+The required-resource check remains unchanged: a healthy required resource passes even when an optional resource is paused before verification, lacks fresh access confirmation, received a definitive Telegram access error, is already blocked, or is paused while `getChatMember` is in flight.
