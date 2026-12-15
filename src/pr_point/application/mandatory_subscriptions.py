@@ -206,6 +206,10 @@ class CheckTarget:
     join_link: str | None
     blocked: VerificationStatus | None = None
     blocked_detail: str | None = None
+    # Snapshot token used to detect a resource mutation (pause, block,
+    # removal, re-add, access check) that happened while Telegram was being
+    # called. ``updated_at`` changes on every ORM update of the row.
+    chat_updated_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +218,9 @@ class CheckPlan:
     owner_id: int
     name: str
     targets: tuple[CheckTarget, ...]
+    config_updated_at: datetime | None = None
+    require_active: bool = True
+    require_trusted_admin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -887,7 +894,13 @@ class MandatorySubscriptionService:
 
     # --------------------------------------------------------- verification
 
-    async def prepare_check(self, config_id: int, *, require_active: bool = True) -> CheckPlan:
+    async def prepare_check(
+        self,
+        config_id: int,
+        *,
+        require_active: bool = True,
+        require_trusted_admin: bool = False,
+    ) -> CheckPlan:
         config = (
             await self.session.execute(
                 select(MandatorySubscriptionConfig).where(
@@ -968,6 +981,7 @@ class MandatorySubscriptionService:
                     join_link=view.join_link,
                     blocked=blocked,
                     blocked_detail=detail,
+                    chat_updated_at=chat.updated_at,
                 )
             )
         return CheckPlan(
@@ -975,6 +989,9 @@ class MandatorySubscriptionService:
             owner_id=config.owner_id,
             name=config.name,
             targets=tuple(targets),
+            config_updated_at=config.updated_at,
+            require_active=require_active,
+            require_trusted_admin=require_trusted_admin,
         )
 
     async def record_check(
@@ -983,14 +1000,33 @@ class MandatorySubscriptionService:
         items: Sequence[VerificationItem],
         *,
         user_id: int,
-        aggregate: AggregateResult,
-        reason: str | None = None,
     ) -> VerificationReport:
+        """Persist a verification run after revalidating the current policy.
+
+        Telegram is called before this method, so the in-memory plan may be
+        stale. This method is the linearization boundary: it locks the policy
+        rows, confirms that the plan still matches PostgreSQL, and only then
+        allows a successful aggregate to be persisted or returned.
+        """
         checked_at = await self._now()
+        candidate = aggregate_result(items)
+        reason = None
+        if not items:
+            reason = "no_items"
+        elif not any(item.is_required for item in items):
+            reason = "no_required_items"
+
+        snapshot_valid, snapshot_changed, chats = await self._validate_snapshot(plan)
+        result = candidate if snapshot_valid else AggregateResult.ERROR
+        if not snapshot_valid:
+            # A mutation while Telegram was in flight is a stale decision. A
+            # resource that was already blocked in the snapshot is a current
+            # policy that cannot pass; both fail closed but stay auditable.
+            reason = "policy_changed" if snapshot_changed else "resource_unavailable"
         run = MandatorySubscriptionCheckRun(
             config_id=plan.config_id,
             user_id=user_id,
-            result=aggregate.value,
+            result=result.value,
             checked_at=checked_at,
             details={
                 "items": [
@@ -1005,29 +1041,177 @@ class MandatorySubscriptionService:
                     for item in items
                 ],
                 "reason": reason,
+                "snapshot_valid": snapshot_valid,
+                "candidate_result": candidate.value,
             },
         )
         self.session.add(run)
-        await self._apply_check_access(plan, items, checked_at)
+        await self._apply_check_access(plan, items, checked_at, chats)
         await self.session.flush()
         return VerificationReport(
             config_id=plan.config_id,
             owner_id=plan.owner_id,
             name=plan.name,
-            result=aggregate,
+            result=result,
             items=tuple(items),
             checked_at=checked_at,
             run_id=run.id,
             reason=reason,
         )
 
+    async def _validate_snapshot(
+        self, plan: CheckPlan
+    ) -> tuple[bool, bool, dict[int, ManagedChat]]:
+        """Revalidate the verification snapshot under row locks.
+
+        Returns ``(valid, changed, chats)``. ``valid`` means the candidate
+        aggregate may be persisted; ``changed`` distinguishes a concurrent
+        policy mutation from a policy that was already unable to pass.
+
+        Lock order is ``users`` -> config -> managed chats -> items. Every
+        mutation service takes the config lock before changing items and locks
+        chats before deleting items, so holding the config and chats keeps the
+        policy stable until this transaction commits. No Telegram call is made
+        here.
+        """
+        owner = (
+            await self.session.execute(
+                select(User)
+                .where(User.id == plan.owner_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        config = (
+            await self.session.execute(
+                select(MandatorySubscriptionConfig)
+                .where(MandatorySubscriptionConfig.id == plan.config_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if config is None:
+            raise MandatorySubscriptionError("config_not_found")
+
+        plan_chat_ids = {target.managed_chat_id for target in plan.targets}
+        current_item_ids = set(
+            (
+                await self.session.execute(
+                    select(MandatorySubscriptionItem.managed_chat_id).where(
+                        MandatorySubscriptionItem.config_id == plan.config_id
+                    )
+                )
+            ).scalars()
+        )
+        chat_ids = sorted(plan_chat_ids | current_item_ids)
+        chats: dict[int, ManagedChat] = {}
+        if chat_ids:
+            rows = (
+                await self.session.execute(
+                    select(ManagedChat)
+                    .where(ManagedChat.id.in_(chat_ids))
+                    .order_by(ManagedChat.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+            chats = {chat.id: chat for chat in rows}
+        items = list(
+            (
+                await self.session.execute(
+                    select(MandatorySubscriptionItem)
+                    .where(MandatorySubscriptionItem.config_id == plan.config_id)
+                    .order_by(MandatorySubscriptionItem.managed_chat_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+
+        valid = True
+        changed = False
+        if config.owner_id != plan.owner_id:
+            # The config row no longer belongs to the verified owner.
+            valid = False
+            changed = True
+        if config.name != plan.name:
+            valid = False
+            changed = True
+        if plan.config_updated_at is not None and config.updated_at != plan.config_updated_at:
+            valid = False
+            changed = True
+        if plan.require_active and not config.is_active:
+            valid = False
+            changed = True
+        if plan.require_trusted_admin:
+            if owner is None or owner.role is not UserRole.ADMIN:
+                valid = False
+                changed = True
+            if not any(item.is_required for item in items):
+                valid = False
+                changed = True
+
+        current: dict[int, tuple[int | None, bool]] = {}
+        for item in items:
+            chat = chats.get(item.managed_chat_id)
+            if chat is None:
+                valid = False
+                changed = True
+                current[item.managed_chat_id] = (None, item.is_required)
+                continue
+            if chat.owner_id != plan.owner_id:
+                valid = False
+                changed = True
+            current[item.managed_chat_id] = (chat.telegram_chat_id, item.is_required)
+        planned = {
+            target.managed_chat_id: (target.telegram_chat_id, target.is_required)
+            for target in plan.targets
+        }
+        if current != planned:
+            valid = False
+            changed = True
+
+        for target in plan.targets:
+            # Every resource in the current policy is revalidated, including
+            # optional ones and ones already blocked in the snapshot: a policy
+            # mutation while Telegram was in flight always invalidates the
+            # result instead of allowing an outdated PASS.
+            chat = chats.get(target.managed_chat_id)
+            if chat is None or chat.owner_id != plan.owner_id:
+                valid = False
+                changed = True
+                continue
+            if chat.telegram_chat_id != target.telegram_chat_id:
+                valid = False
+                changed = True
+            if chat.removed_at is not None:
+                valid = False
+                changed = True
+            if target.chat_updated_at is not None and chat.updated_at != target.chat_updated_at:
+                valid = False
+                changed = True
+            lifecycle_ok = chat.access_state is ManagedChatAccessState.OK and chat.can_check_members
+            if not lifecycle_ok:
+                valid = False
+                if target.blocked is None:
+                    # The snapshot saw a healthy resource; only a concurrent
+                    # mutation can make this stale.
+                    changed = True
+        return valid, changed, chats
+
     async def _apply_check_access(
         self,
         plan: CheckPlan,
         items: Sequence[VerificationItem],
         checked_at: datetime,
+        chats: dict[int, ManagedChat],
     ) -> None:
-        """Record access problems observed during a participant check."""
+        """Record access problems observed during a participant check.
+
+        ``chats`` contains the rows already locked and re-read by
+        :meth:`_validate_snapshot`, so a pause that committed while Telegram
+        was in flight is never overwritten.
+        """
         by_chat = {item.managed_chat_id: item for item in items}
         for target in plan.targets:
             if target.blocked is not None:
@@ -1037,16 +1221,7 @@ class MandatorySubscriptionService:
             item = by_chat.get(target.managed_chat_id)
             if item is None or not item.result.access_problem:
                 continue
-            # The Telegram calls happened outside this transaction, so a pause
-            # may have committed while they were in flight. Lock the row and
-            # re-read the lifecycle before writing the observation.
-            chat = (
-                await self.session.execute(
-                    select(ManagedChat)
-                    .where(ManagedChat.id == target.managed_chat_id)
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
+            chat = chats.get(target.managed_chat_id)
             if chat is None or chat.owner_id != plan.owner_id or chat.removed_at is not None:
                 continue
             chat.bot_member_status = item.member_status or item.result.value
@@ -1293,11 +1468,14 @@ async def run_mandatory_check(
     telegram_id: int,
     codec: InviteLinkCodec | None = None,
     require_active: bool = True,
+    require_trusted_admin: bool = False,
 ) -> VerificationReport:
-    """Snapshot, release the transaction, call Telegram, then record."""
+    """Snapshot, release the transaction, call Telegram, then revalidate and record."""
     async with session_factory() as session:
         plan = await MandatorySubscriptionService(session, codec=codec).prepare_check(
-            config_id, require_active=require_active
+            config_id,
+            require_active=require_active,
+            require_trusted_admin=require_trusted_admin,
         )
     verifier = SubscriptionVerifier(gateway)
     results: list[VerificationItem] = []
@@ -1321,19 +1499,11 @@ async def run_mandatory_check(
                 detail=outcome.detail,
             )
         )
-    aggregate = aggregate_result(results)
-    reason = None
-    if not results:
-        reason = "no_items"
-    elif not any(item.is_required for item in results):
-        reason = "no_required_items"
     async with UnitOfWork(session_factory) as uow:
         return await MandatorySubscriptionService(uow.session, codec=codec).record_check(
             plan,
             results,
             user_id=user_id,
-            aggregate=aggregate,
-            reason=reason,
         )
 
 
@@ -1346,7 +1516,11 @@ async def global_gate_report(
     telegram_id: int,
     codec: InviteLinkCodec | None = None,
 ) -> VerificationReport | None:
-    """Return a participant report only for an explicitly trusted policy."""
+    """Return a participant report only for an explicitly trusted policy.
+
+    The trusted-owner and active-policy conditions are revalidated again at the
+    final write boundary, after Telegram returns.
+    """
     if config_id is None:
         return None
     async with session_factory() as session:
@@ -1362,6 +1536,7 @@ async def global_gate_report(
         user_id=user_id,
         telegram_id=telegram_id,
         codec=codec,
+        require_trusted_admin=True,
     )
 
 

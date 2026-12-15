@@ -810,6 +810,22 @@ Access-check failures are classified before persistence. Only `CHAT_NOT_FOUND`, 
 
 **Consequences:** Manual pause is durable until Resume. Access-loss recovery is explicit and auditable. Removed chats stay removed. Duplicate and out-of-order membership updates can block conservatively but cannot re-enable a resource. Participant verification blocks every non-`ok` lifecycle, even after a fresh check and before Resume. Existing fields were sufficient, so no Alembic migration was added. The management keyboard offers Resume once a fresh check has completed (or while the resource is paused, where a premature Resume returns the localized "check first" error). Phase 4 campaign pause behavior is unchanged.
 
+### ADR-118 — A successful membership response is revalidated against current policy before it can pass
+
+**Decision:** The write transaction in `record_check()` is the final-decision boundary for mandatory verification. Telegram calls remain outside every database transaction. After they complete, `record_check()` locks the owner `users` row first (when trust is required), then the config row, then every relevant `managed_chats` row in id order, then the config's item rows, and re-reads them with `populate_existing=True`. The freshly persisted aggregate is accepted only when all of the following match the snapshot that produced the Telegram calls:
+
+- the config still exists, belongs to the same owner, has the same name, and — when the call requires an active policy — is still active;
+- a global-gate check still resolves the config owner as a trusted `admin`, and at least one item is still required;
+- the current item set maps exactly to the planned `managed_chat_id` → (`telegram_chat_id`, `is_required`) set, so a newly added, removed, replaced, or required/optional-changed item invalidates the result;
+- every resource in the current policy still belongs to the owner, has the same Telegram chat id, has not been removed, is `access_state = ok`, and has `can_check_members = true`;
+- each chat row's `updated_at` is unchanged from the snapshot, catching a pause, block, access check, restoration, or remove that committed while Telegram was in flight.
+
+A concurrent mismatch persists the check run as `error` with reason `policy_changed`; a resource that was already blocked in the snapshot and is still blocked yields `error`/`resource_unavailable`. Both keep the per-item outcomes and record `snapshot_valid = false` plus the would-be `candidate_result` for audit. Neither returns or persists `PASS`. The owner's explicit resource/config lifecycle is not modified by this correction, and a successful Telegram response still cannot resume a paused resource. The global gate also denies when the policy becomes unresolved between its entry check and the final decision.
+
+**Why:** `prepare_check()` took a read snapshot, released it, and then awaited Telegram. `record_check()` trusted the caller's aggregate and only revalidated access-problem outcomes. A successful `getChatMember` result could therefore be persisted and shown as `PASS` after a concurrent Pause, config pause, item change, removal, or trusted-admin revocation, granting access on a policy that no longer existed. The defect was reproduced deterministically by blocking `getChatMember`, committing a policy mutation, then releasing a successful response.
+
+**Consequences:** The decision is linearizable at the write transaction: a mutation either commits before the revalidation (the result is stale and fails closed) or waits behind the row locks (the result reflects the policy it was checked against). Locks are only held after all Telegram awaits; no lock is held while waiting for the network. Lock order is `users` → config → managed chats (id order) → items, matching the existing mutation order, so Pause/Resume/Remove, item edits, config edits, and trusted-admin changes cannot deadlock with the boundary. No migration is required. The aggregate rules in ADR-115 are unchanged, but a would-be aggregate is only persisted after this validation. ADR-117 remains in force for resource lifecycle semantics.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

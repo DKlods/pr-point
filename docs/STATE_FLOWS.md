@@ -1435,9 +1435,15 @@ sequenceDiagram
     DB-->>H: snapshot
     H->>T: getChatMember per resource (no transaction open)
     T-->>H: member/administrator/creator/restricted/left/kicked or error
-    H->>H: map outcomes and derive aggregate
-    H->>DB: insert check run + update observed access problems
-    H-->>P: per-resource statuses, aggregate, retry hint
+    H->>H: map outcomes and derive candidate aggregate
+    H->>DB: lock owner/config/chats/items and revalidate the snapshot
+    alt snapshot still current
+        H->>DB: insert check run + update observed access problems
+        H-->>P: per-resource statuses, aggregate, retry hint
+    else policy changed in flight
+        H->>DB: insert error run (snapshot_valid = false, candidate result)
+        H-->>P: fail-closed error; no pass, no gate access
+    end
 ```
 
 Aggregate rules:
@@ -1454,7 +1460,7 @@ Temporary failures remain `rate_limited` or `temporary_failure`. They never beco
 
 1. If `MANDATORY_GLOBAL_CONFIG_ID` is unset, `/start` is unchanged.
 2. The handler resolves the trusted policy (active + trusted `admin` owner + at least one required item). Missing/invalid policy → no gate.
-3. A non-admin user with a trusted active policy gets a fresh check before the main menu. A passing report continues to the menu; a failing/partial report shows the resource list and URL buttons and does not show the menu; an `error` report shows a localized unavailable message and does not grant access.
+3. A non-admin user with a trusted active policy gets a fresh check before the main menu. The final decision revalidates the policy under locks (26.6). A passing report continues to the menu; a failing/partial report shows the resource list and URL buttons and does not show the menu; an `error` report shows a localized unavailable message and does not grant access. If the policy is no longer trusted, active, or resolvable at the final boundary, the gate denies.
 4. Admin users and owners can still open management screens to repair resources. Unrelated callbacks are never gated.
 
 ### 26.4 Access loss and restoration
@@ -1488,3 +1494,16 @@ Temporary failures remain `rate_limited` or `temporary_failure`. They never beco
 | Resume | `ok` | `true` | Only explicit transition to active |
 | Remove | `paused` plus `removed_at` | `false` | Never resurrected by a later check or update |
 | Transient Telegram error | unchanged | unchanged | Not proof of loss or restoration |
+
+### 26.6 Final-decision snapshot revalidation
+
+The read that builds a check plan and the write that records its result are separate transactions; Telegram is awaited between them. The write transaction is the decision boundary and never trusts the in-memory plan or aggregate by itself.
+
+1. Lock `users` (when global trust must be rechecked), then the config, then all current and planned managed chats in id order, then all config items; re-read each row with `populate_existing=True`.
+2. Require the same config owner, name, active state (when required), trusted-admin owner (for the global gate), and at least one required item.
+3. Require the current item mapping to equal the planned mapping of `managed_chat_id` → (`telegram_chat_id`, `is_required`). Ordering changes alone keep the association because results are keyed by the managed-chat id.
+4. Require every current policy resource to be owned by the same owner, not removed, `access_state = ok`, `can_check_members = true`, and unchanged `updated_at` since the snapshot.
+5. On a concurrent mismatch, persist `error` with reason `policy_changed`; a resource that was already blocked in the snapshot and is still blocked persists `error`/`resource_unavailable`. Keep the per-item outcomes, store `snapshot_valid = false` and `candidate_result`, and return no `PASS`. Do not retry, do not auto-resume, and do not write a new access observation over a concurrent pause.
+6. If the policy becomes unresolved after the global gate's entry check, deny with the localized unavailable message instead of showing the menu.
+
+Handled concurrent mutations include resource Pause, config pause, newly added required items, required/optional changes, config item removal/replacement, resource removal, chat identity/association change, reordering (safe), and trusted-admin revocation. A no-change control still passes.

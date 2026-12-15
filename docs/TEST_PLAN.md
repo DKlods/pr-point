@@ -931,3 +931,50 @@ No migration was added. The host application-control policy blocks unsigned SQLA
 - [ ] Induce a 429 and a network failure and confirm the resource's stored access state and bot status are unchanged.
 
 Live Telegram was **not executed** in this corrective pass. This is an honest limitation, not a claimed pass.
+
+---
+
+## 22. Phase 11 corrective-pass test record — stale policy after membership checks (13 December 2026)
+
+### 22.1 Added race scenarios
+
+Every scenario uses a fake gateway that blocks inside `getChatMember` (not only `getBotChatMember`) with `asyncio.Event`s, commits a PostgreSQL mutation while the check awaits Telegram, releases a successful response, and asserts the final report, the user-facing gate decision, the persisted check-run row, and the mutated PostgreSQL state. No sleeps are used.
+
+| Group | Scenarios |
+|---|---|
+| Resource pause | Pause a resource during the membership call; report is `error`/`policy_changed`, resource stays `paused`, `can_check_members = false`, check run stores `snapshot_valid = false` and `candidate_result = pass`. |
+| Config pause | Deactivate the config during the call; report is `error`/`policy_changed`, config stays inactive, run is `error`. |
+| New required item | Add a second required item during the call; report is `error`/`policy_changed`, both items persist, run is `error`. |
+| Required/optional change | Toggle the sole item in both directions during the call; report is `error`/`policy_changed`, the new flag persists. |
+| Resource removal | Owner-remove the resource during the call; chat keeps `removed_at`, item is deleted, report and gate deny. |
+| Config item removal | Remove the item without removing the chat; chat stays `ok`, item is gone, report is `error`/`policy_changed`. |
+| Item replacement | Remove the old item and add a replacement during the call; the stale PASS is rejected and only the replacement remains in the policy. |
+| Chat identity change | Change the managed chat's `telegram_chat_id` during the call; report is `error`/`policy_changed`. |
+| Ordering | Reorder two items during the call; results stay attached to managed-chat ids and the unchanged policy still evaluates normally. |
+| Global gate | Config pause, new required item, resource removal, and trusted-admin revocation during the call all return `blocked = True`, show the unavailable/verify screen, and persist an `error` run. A policy that becomes unresolved after the gate's entry check also denies. |
+| Control | No mutation during a blocked successful call still returns `PASS`; the gate control grants access with no menu; ordering does not mis-associate results. |
+
+Existing Phase 11 access-state tests were rerun unchanged: manual pause/Resume, transient vs definitive failures, restoration while paused, removed resources, and Check Access vs Pause/Resume races. A resource already blocked in the snapshot (no in-flight mutation) is reported as `error`/`resource_unavailable`; a concurrent mutation is `error`/`policy_changed`.
+
+### 22.2 Executed checks (13 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **57 passed** in 27.09 s |
+| Phase 4 subscription/verification/start-flow regressions | **86 passed** in 17.87 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **546 passed** in 152.27 s |
+| New concurrency cases repeated 3× | **17 passed** each run (9.01 s / 8.51 s / 8.95 s) |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed (139 files) |
+| RU/EN Babel compile | passed |
+| Localization parity (`test_locales.py`) | **17 passed** |
+| `uv lock --check` | passed |
+
+No migration was added. The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used the supported pure-Python fallback; PostgreSQL and Redis were real. Live Telegram was **not executed**.
+
+### 22.3 Staging checklist (not executed)
+
+- [ ] Run a participant check while an operator pauses the resource/config and confirm the participant is denied rather than passed.
+- [ ] Add a required resource or revoke the global config owner's admin role during a check and confirm the gate denies.
+- [ ] Confirm an item replacement or resource removal during a check produces an auditable `error` run and no menu access.

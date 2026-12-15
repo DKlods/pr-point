@@ -1479,3 +1479,52 @@ Concurrency cases were repeated three times. The full suite grew from 508 to 529
 - Live Telegram `getChat`, `getChatMember`, `getBotChatMember`, private invite joins, and `my_chat_member` delivery were **not executed** because no controlled bot/chat environment was available. This is an honest limitation, not a claimed pass.
 - The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
 - A stale `my_chat_member` loss update can conservatively block an active resource until the next successful Check Access and Resume. It can never reactivate or resume a resource by itself.
+
+## 26. Phase 11 corrective pass — stale policy after membership checks (13 December 2026)
+
+**Status:** P0 snapshot-consistency defect corrected and verified locally; live Telegram membership behavior not executed; Phase 12 not started.
+
+**Base commit:** `376b16b` (`fix: preserve mandatory resource pauses and access state`). **Corrective commit:** `fix: revalidate mandatory policy after membership checks`. The pass is additive; no history was rewritten.
+
+### 26.1 Defect and root cause
+
+`prepare_check()` read the config, items, and managed chats in one read transaction, released it, and then `run_mandatory_check()` awaited Telegram outside any transaction. `record_check()` accepted the caller-computed aggregate, inserted the check run, and `_apply_check_access()` only reconsidered items whose outcome was an access problem. A successful `getChatMember` result was therefore trusted even if a concurrent Pause, config pause, item add/remove/flag change, resource removal, chat identity change, or trusted-admin revocation had committed in the meantime. The stale result could be persisted and displayed as `PASS`, including at the global gate.
+
+The defect was reproduced first with a fake gateway blocking inside `getChatMember`, a committed resource pause, and a released success: the old code returned `PASS`.
+
+### 26.2 Correction — final-decision revalidation
+
+`record_check()` is now the linearization boundary. After Telegram returns, it opens one write transaction and locks rows in the order `users` (when global trust is required) → config → managed chats in id order → items. It re-reads each row with `populate_existing=True` and accepts the candidate aggregate only when all of the following still match the snapshot:
+
+- config exists, same owner and name, active when required, trusted `admin` owner for the global gate, and at least one required item;
+- current item mapping equals the planned `managed_chat_id` → (`telegram_chat_id`, `is_required`) mapping; added, removed, replaced, or flag-changed items invalidate;
+- every current policy resource is owner-matched, not removed, `access_state = ok`, `can_check_members = true`, and `updated_at` unchanged;
+- ordering alone is safe because results are keyed by managed-chat id.
+
+A concurrent mismatch is persisted as `error` with reason `policy_changed`; a resource already blocked and still blocked yields `error`/`resource_unavailable`. The run retains per-item outcomes, `snapshot_valid = false`, and the would-be `candidate_result`. Nothing is returned or persisted as `PASS`, no retry starts, and no resource is auto-resumed. The global gate also denies when its policy becomes unresolved after the entry check. Telegram calls remain outside all database transactions. No migration was needed.
+
+### 26.3 Regression coverage
+
+Added deterministic, event-driven races covering resource pause, config pause, new required item, required/optional change in both directions, resource removal, config item removal, item replacement, chat identity change, ordering, trusted-admin revocation, global-gate config pause/new required item/resource removal, policy invalidation after gate entry, and no-change control passes. Each asserts report, gate decision, PostgreSQL state, and the persisted check-run details. Existing access-state tests were rerun unchanged. Concurrency cases were repeated three times.
+
+### 26.4 Verification (13 December 2026, Python 3.14.10)
+
+| Check | Result |
+|---|---|
+| Focused Phase 11 suite | **57 passed** in 27.09 s |
+| Phase 4 subscription/verification/start-flow regressions | **86 passed** in 17.87 s |
+| Full `pytest -q` with live PostgreSQL 18.7 / Redis 8.10.3 | **546 passed** in 152.27 s |
+| New concurrency cases repeated 3× | **17 passed** each run (9.01 s / 8.51 s / 8.95 s) |
+| `alembic check` | no new upgrade operations (head `b3f6a1c9d2e4`) |
+| `ruff check .` | passed |
+| `ruff format --check .` | passed (139 files) |
+| RU/EN Babel compile | passed |
+| Localization parity (`test_locales.py`) | **17 passed** |
+| `uv lock --check` | passed |
+
+### 26.5 Known limitations
+
+- Live Telegram `getChatMember`, `getChatMember` access checks, and `my_chat_member` delivery were **not executed** because no controlled bot/chat environment was available. This is an honest limitation, not a claimed pass.
+- The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
+- A policy mutation that commits after the final write transaction is outside the decision it audited; the next check or gate entry observes the new policy. No unbounded retry or in-memory/Redis snapshot is used.
+- Phase 12 has not started and requires separate review and explicit authorization.

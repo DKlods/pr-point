@@ -146,7 +146,7 @@ class FakeGateway:
 
 
 class BlockingGateway(FakeGateway):
-    """Gateway that pauses inside the Telegram call to force a real race."""
+    """Gateway that pauses inside the bot access call to force a real race."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -157,6 +157,20 @@ class BlockingGateway(FakeGateway):
         self.called.set()
         await self.release.wait()
         return await super().get_bot_chat_member(chat_id)
+
+
+class BlockingMemberGateway(FakeGateway):
+    """Gateway that pauses inside the participant membership call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.member_called = asyncio.Event()
+        self.member_release = asyncio.Event()
+
+    async def get_chat_member(self, chat_id: int, user_id: int) -> ChatMemberState:
+        self.member_called.set()
+        await self.member_release.wait()
+        return await super().get_chat_member(chat_id, user_id)
 
 
 def resolved(
@@ -218,6 +232,21 @@ async def _managed_chat_id(session_factory, telegram_chat_id: int) -> int:
             )
         ).scalar_one()
         return chat.id
+
+
+async def _latest_run(session_factory, config_id: int, user_id: int):
+    async with session_factory() as session:
+        return (
+            await session.execute(
+                select(MandatorySubscriptionCheckRun)
+                .where(
+                    MandatorySubscriptionCheckRun.config_id == config_id,
+                    MandatorySubscriptionCheckRun.user_id == user_id,
+                )
+                .order_by(MandatorySubscriptionCheckRun.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
 
 
 # ---------------------------------------------------------------- A. lifecycle
@@ -1164,7 +1193,6 @@ async def test_in_flight_participant_check_does_not_clear_manual_pause(
                 ),
             ),
             user_id=worker.id,
-            aggregate=AggregateResult.ERROR,
         )
     async with session_factory() as session:
         chat = await session.get(ManagedChat, managed_id)
@@ -1304,6 +1332,636 @@ async def test_resume_before_access_check_completes_fails(clean_db, session_fact
                 owner.id, managed_id
             )
         assert resumed.access_state == "ok"
+
+
+# --------------------- F2. in-flight membership vs. policy changes
+
+
+async def test_resource_pause_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8101)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8101])
+    managed_id = await _managed_chat_id(session_factory, -8101)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8101, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).pause_chat(owner.id, managed_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["snapshot_valid"] is False
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_config_pause_during_membership_check_cannot_pass(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8102)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8102])
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8102, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_config_active(
+            owner.id, config_id, False
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        config = await session.get(MandatorySubscriptionConfig, config_id)
+        assert config.is_active is False
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+    assert run.details["snapshot_valid"] is False
+
+
+async def test_new_required_item_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8103)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8103])
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        extra = await service.persist_managed_chat(owner.id, resolved(-8113, title="Extra"))
+        extra_id = extra.id
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8103, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).add_item(
+            owner.id, config_id, extra_id, required=True
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        assert len(items) == 2
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("initial_required", "new_required"),
+    [(True, False), (False, True)],
+)
+async def test_item_requirement_change_during_membership_check_cannot_pass(
+    clean_db, session_factory, initial_required, new_required
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8104)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8104])
+    managed_id = await _managed_chat_id(session_factory, -8104)
+    if not initial_required:
+        async with UnitOfWork(session_factory) as uow:
+            await MandatorySubscriptionService(uow.session).set_item_required(
+                owner.id, config_id, managed_id, False
+            )
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8104, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_item_required(
+            owner.id, config_id, managed_id, new_required
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        item = (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id,
+                    MandatorySubscriptionItem.managed_chat_id == managed_id,
+                )
+            )
+        ).scalar_one()
+        assert item.is_required is new_required
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_resource_removal_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8105)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8105])
+    managed_id = await _managed_chat_id(session_factory, -8105)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8105, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_chat(owner.id, managed_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat is not None
+        assert chat.removed_at is not None
+        assert chat.access_state.value == "paused"
+        assert chat.can_check_members is False
+        assert (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id
+                )
+            )
+        ).scalar_one_or_none() is None
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_config_item_removal_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8106)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8106])
+    managed_id = await _managed_chat_id(session_factory, -8106)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8106, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_item(owner.id, config_id, managed_id)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat is not None and chat.removed_at is None
+        assert chat.access_state.value == "ok"
+        assert (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id
+                )
+            )
+        ).scalar_one_or_none() is None
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def _admin_owner(session_factory, telegram_id: int):
+    owner = await _owner(session_factory, telegram_id)
+    async with UnitOfWork(session_factory) as uow:
+        user = await uow.session.get(type(owner), owner.id)
+        user.role = UserRole.ADMIN
+    return owner
+
+
+async def test_global_gate_config_pause_during_membership_check_denies(
+    clean_db, session_factory
+) -> None:
+    owner = await _admin_owner(session_factory, 8107)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8107])
+    worker = await _new_user(session_factory, 8117)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8107, worker.telegram_id, "member")
+
+    task = asyncio.create_task(
+        send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).set_config_active(
+            owner.id, config_id, False
+        )
+    gateway.member_release.set()
+    blocked = await asyncio.wait_for(task, timeout=5)
+
+    assert blocked is True
+    assert message.answers
+    async with session_factory() as session:
+        config = await session.get(MandatorySubscriptionConfig, config_id)
+        assert config is not None and config.is_active is False
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_global_gate_trusted_admin_revocation_during_membership_check_denies(
+    clean_db, session_factory
+) -> None:
+    owner = await _admin_owner(session_factory, 8108)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8108])
+    worker = await _new_user(session_factory, 8118)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8108, worker.telegram_id, "member")
+
+    task = asyncio.create_task(
+        send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        user = await uow.session.get(type(owner), owner.id)
+        user.role = UserRole.USER
+    gateway.member_release.set()
+    blocked = await asyncio.wait_for(task, timeout=5)
+
+    assert blocked is True
+    assert message.answers
+    async with session_factory() as session:
+        user = await session.get(type(owner), owner.id)
+        assert user is not None and user.role is UserRole.USER
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_membership_check_without_policy_change_passes(clean_db, session_factory) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8109)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8109])
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8109, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.PASS
+    assert report.reason is None
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["snapshot_valid"] is True
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_reorder_during_membership_check_keeps_item_association(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8110)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8110, -8111])
+    first_id = await _managed_chat_id(session_factory, -8110)
+    second_id = await _managed_chat_id(session_factory, -8111)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8110, worker.telegram_id, "member")
+    gateway.set_member(-8111, worker.telegram_id, "left")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).move_item(
+            owner.id, config_id, second_id, "up"
+        )
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    # Reordering does not change the policy mapping: results stay attached to
+    # their managed-chat ids and are evaluated by the current required flags.
+    assert report.result is AggregateResult.FAIL
+    assert report.reason is None
+    by_chat = {item.managed_chat_id: item.result for item in report.items}
+    assert by_chat[first_id] is VerificationStatus.PASS
+    assert by_chat[second_id] is VerificationStatus.NOT_MEMBER
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "fail"
+    assert run.details["snapshot_valid"] is True
+
+
+async def test_config_item_replacement_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8111)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8112])
+    managed_id = await _managed_chat_id(session_factory, -8112)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8112, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        await service.remove_item(owner.id, config_id, managed_id)
+        replacement = await service.persist_managed_chat(
+            owner.id, resolved(-8113, title="Replacement")
+        )
+        await service.add_item(owner.id, config_id, replacement.id, required=True)
+        replacement_id = replacement.id
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    # The stale PASS belonged to a resource that is no longer part of the
+    # policy; the replacement was never checked.
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        assert [item.managed_chat_id for item in items] == [replacement_id]
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_resource_identity_change_during_membership_check_cannot_pass(
+    clean_db, session_factory
+) -> None:
+    owner = await _owner(session_factory)
+    worker = await _new_user(session_factory, 8112)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8114])
+    managed_id = await _managed_chat_id(session_factory, -8114)
+
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8114, worker.telegram_id, "member")
+    task = asyncio.create_task(
+        run_mandatory_check(
+            session_factory,
+            gateway,
+            config_id,
+            user_id=worker.id,
+            telegram_id=worker.telegram_id,
+        )
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        chat = await uow.session.get(ManagedChat, managed_id, with_for_update=True)
+        chat.telegram_chat_id = -8115
+    gateway.member_release.set()
+    report = await asyncio.wait_for(task, timeout=5)
+
+    assert report.result is AggregateResult.ERROR
+    assert report.reason == "policy_changed"
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat.telegram_chat_id == -8115
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_global_gate_new_required_item_during_membership_check_denies(
+    clean_db, session_factory
+) -> None:
+    owner = await _admin_owner(session_factory, 8113)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8116])
+    worker = await _new_user(session_factory, 8114)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8116, worker.telegram_id, "member")
+
+    task = asyncio.create_task(
+        send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        service = MandatorySubscriptionService(uow.session)
+        extra = await service.persist_managed_chat(owner.id, resolved(-8117, title="Extra"))
+        await service.add_item(owner.id, config_id, extra.id, required=True)
+        extra_id = extra.id
+    gateway.member_release.set()
+    blocked = await asyncio.wait_for(task, timeout=5)
+
+    assert blocked is True
+    assert message.answers
+    async with session_factory() as session:
+        items = list(
+            (
+                await session.execute(
+                    select(MandatorySubscriptionItem).where(
+                        MandatorySubscriptionItem.config_id == config_id
+                    )
+                )
+            ).scalars()
+        )
+        item_ids = {item.managed_chat_id for item in items}
+        assert len(item_ids) == 2
+        assert extra_id in item_ids
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_global_gate_resource_removal_during_membership_check_denies(
+    clean_db, session_factory
+) -> None:
+    owner = await _admin_owner(session_factory, 8115)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8118])
+    managed_id = await _managed_chat_id(session_factory, -8118)
+    worker = await _new_user(session_factory, 8116)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8118, worker.telegram_id, "member")
+
+    task = asyncio.create_task(
+        send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    async with UnitOfWork(session_factory) as uow:
+        await MandatorySubscriptionService(uow.session).remove_chat(owner.id, managed_id)
+    gateway.member_release.set()
+    blocked = await asyncio.wait_for(task, timeout=5)
+
+    assert blocked is True
+    assert message.answers
+    async with session_factory() as session:
+        chat = await session.get(ManagedChat, managed_id)
+        assert chat is not None and chat.removed_at is not None
+        assert (
+            await session.execute(
+                select(MandatorySubscriptionItem).where(
+                    MandatorySubscriptionItem.config_id == config_id
+                )
+            )
+        ).scalar_one_or_none() is None
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "error"
+    assert run.details["reason"] == "policy_changed"
+    assert run.details["candidate_result"] == "pass"
+
+
+async def test_global_gate_without_policy_change_grants_access(clean_db, session_factory) -> None:
+    owner = await _admin_owner(session_factory, 8117)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8119])
+    worker = await _new_user(session_factory, 8118)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+    gateway = BlockingMemberGateway()
+    gateway.set_member(-8119, worker.telegram_id, "member")
+
+    task = asyncio.create_task(
+        send_global_gate(message, worker, session_factory, settings, "en", gateway)
+    )
+    await asyncio.wait_for(gateway.member_called.wait(), timeout=5)
+    gateway.member_release.set()
+    blocked = await asyncio.wait_for(task, timeout=5)
+
+    assert blocked is False
+    assert message.answers == []
+    run = await _latest_run(session_factory, config_id, worker.id)
+    assert run is not None and run.result == "pass"
+    assert run.details["snapshot_valid"] is True
+
+
+async def test_global_gate_policy_untrusted_after_entry_denies(
+    clean_db, session_factory, monkeypatch
+) -> None:
+    owner = await _admin_owner(session_factory, 8119)
+    config_id = await _config_with_chats(session_factory, owner.id, [-8121])
+    worker = await _new_user(session_factory, 8120)
+    settings = Settings(_env_file=None, mandatory_global_config_id=config_id)
+    message = FakeMessage()
+
+    original = MandatorySubscriptionService.trusted_global_policy
+    calls = 0
+
+    async def flaky(self, selected_config_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original(self, selected_config_id)
+        # Simulate the config losing trust between the entry check and the
+        # final decision boundary.
+        return None
+
+    monkeypatch.setattr(MandatorySubscriptionService, "trusted_global_policy", flaky)
+    blocked = await send_global_gate(
+        message, worker, session_factory, settings, "en", FakeGateway()
+    )
+
+    assert blocked is True
+    assert message.answers and "temporarily unavailable" in message.answers[-1].lower()
 
 
 # ------------------------------------------ G. localization and callback safety

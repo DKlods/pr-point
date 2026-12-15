@@ -688,3 +688,14 @@ The initial Phase 11 implementation let `refresh_managed_chat_access()` persist 
 - `SubscriptionVerifier` participant-membership behavior is unchanged.
 
 No migration was needed: the existing `managed_chats` columns separate observed permission (`bot_member_status`), lifecycle (`access_state`), fresh-check state (`can_check_members`), and owner removal (`removed_at`).
+
+### 19.5 Corrective-pass note — stale policy snapshot after membership checks (13 December 2026)
+
+A successful Telegram membership response could previously be recorded as `PASS` after a concurrent policy mutation, because `record_check()` trusted the aggregate computed from the pre-Telegram snapshot. The final-decision boundary now revalidates PostgreSQL state inside one write transaction, after every Telegram await:
+
+- config existence, owner, name, active state, and — for the global gate — a still-trusted `admin` owner with at least one required item;
+- the exact current item set and required flags, keyed by `managed_chat_id`; added, removed, replaced, or changed items invalidate the result;
+- every current policy resource: owner identity, Telegram chat id, `removed_at IS NULL`, `access_state = ok`, `can_check_members = true`, and unchanged `updated_at`;
+- ordering alone does not invalidate because results remain attached to managed-chat ids.
+
+A concurrent mismatch is persisted as `error`/`policy_changed`; a resource that was already blocked and remains blocked is persisted as `error`/`resource_unavailable`. Either way, `snapshot_valid = false` and the would-be `candidate_result` are stored, and nothing is returned or persisted as `PASS`. The global gate denies access when its policy becomes unresolved after the entry check. Locks are acquired only after Telegram calls finish, in the order `users` → config → managed chats → items. No retry loop is started, ADR-117 pause/Resume semantics are preserved, and a successful response still cannot auto-resume a paused resource. No migration was added.

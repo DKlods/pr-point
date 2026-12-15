@@ -651,7 +651,11 @@ async def send_global_gate(
         await message.answer(translate("mandatory.gate.unavailable", locale=locale))
         return True
     if report is None:
-        return False
+        # The policy was trusted when the gate started but is no longer a
+        # trusted, active gate. Deny instead of silently granting access.
+        logger.warning("mandatory.global_gate_unresolved config_id=%s", config_id)
+        await message.answer(translate("mandatory.gate.unavailable", locale=locale))
+        return True
     if report.passed:
         return False
     await message.answer(
