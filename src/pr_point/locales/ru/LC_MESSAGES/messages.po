@@ -2266,3 +2266,156 @@ msgstr "???? ??????? ?? ????"
 
 msgid "mandatory.access_reason.unknown"
 msgstr "?????? ?? ??????? ???????????"
+
+msgid "advertise.button.auto"
+msgstr "Автопостинг"
+
+msgid "advertise.auto.title"
+msgstr "Автопостинг из канала"
+
+msgid "advertise.auto.hint"
+msgstr "Подключите публичный канал, где бот уже состоит, и создайте автокампанию. Новые посты станут задачами автоматически."
+
+msgid "advertise.auto.empty"
+msgstr "Пока нет подключённых каналов."
+
+msgid "advertise.auto.source"
+msgstr "Канал: {source}"
+
+msgid "advertise.auto.source_status"
+msgstr "Статус: {status}"
+
+msgid "advertise.auto.campaign_line"
+msgstr "Кампания #{campaign_id}: {status} ({active})"
+
+msgid "advertise.auto.campaign_active"
+msgstr "автоактивна"
+
+msgid "advertise.auto.campaign_inactive"
+msgstr "автонеактивна"
+
+msgid "advertise.auto.status.active"
+msgstr "активен"
+
+msgid "advertise.auto.status.pending"
+msgstr "ожидает"
+
+msgid "advertise.auto.status.disabled"
+msgstr "отключён"
+
+msgid "advertise.auto.status.unavailable"
+msgstr "бот не в канале"
+
+msgid "advertise.auto.status.reception_off"
+msgstr "приём остановлен"
+
+msgid "advertise.auto.button.connect"
+msgstr "Добавить канал"
+
+msgid "advertise.auto.button.create"
+msgstr "Создать автокампанию @{username}"
+
+msgid "advertise.auto.button.open"
+msgstr "Открыть кампанию #{campaign_id}"
+
+msgid "advertise.auto.button.back"
+msgstr "Назад"
+
+msgid "advertise.auto.connect_prompt"
+msgstr "Нажмите кнопку ниже и выберите канал, который вы создали и в котором состоит бот."
+
+msgid "advertise.auto.connect_button"
+msgstr "Выбрать канал"
+
+msgid "advertise.auto.wizard.title"
+msgstr "Введите название автокампании:"
+
+msgid "advertise.auto.wizard.title_invalid"
+msgstr "Название должно быть от 1 до 128 символов. Попробуйте снова:"
+
+msgid "advertise.auto.wizard.budget"
+msgstr "Введите общий бюджет кампании в Points (целое число):"
+
+msgid "advertise.auto.wizard.gross"
+msgstr "Введите стоимость одного выполнения в Points (целое число):"
+
+msgid "advertise.auto.wizard.amount_invalid"
+msgstr "Введите корректное целое число больше нуля (и не больше бюджета):"
+
+msgid "advertise.auto.preview.title"
+msgstr "Проверка автокампании"
+
+msgid "advertise.auto.preview.source"
+msgstr "Канал: @{username}"
+
+msgid "advertise.auto.preview.name"
+msgstr "Название: {title}"
+
+msgid "advertise.auto.preview.budget"
+msgstr "Бюджет: {budget} Points"
+
+msgid "advertise.auto.preview.gross"
+msgstr "Стоимость выполнения: {gross} Points"
+
+msgid "advertise.auto.preview.completions"
+msgstr "Выполнений: {completions}"
+
+msgid "advertise.auto.preview.hint"
+msgstr "После подтверждения кампания сразу станет активной."
+
+msgid "advertise.auto.created"
+msgstr "Автокампания #{campaign_id} создана и активна."
+
+msgid "advertise.auto.error.unavailable"
+msgstr "Не удалось выполнить действие."
+
+msgid "advertise.auto.error.source_not_found"
+msgstr "Канал не найден."
+
+msgid "advertise.auto.error.source_not_active"
+msgstr "Канал недоступен."
+
+msgid "advertise.auto.error.source_unavailable"
+msgstr "Бот не состоит в канале."
+
+msgid "advertise.auto.error.source_disabled"
+msgstr "Канал отключён."
+
+msgid "advertise.auto.error.active_auto_exists"
+msgstr "Для канала уже есть активная автокампания."
+
+msgid "advertise.auto.error.insufficient_balance"
+msgstr "Недостаточно Points на балансе."
+
+msgid "advertise.auto.error.invalid_budget"
+msgstr "Некорректный бюджет."
+
+msgid "advertise.auto.error.invalid_gross"
+msgstr "Некорректная стоимость выполнения."
+
+msgid "advertise.auto.error.invalid_title"
+msgstr "Некорректное название."
+
+msgid "advertise.auto.error.invalid_instructions"
+msgstr "Некорректное описание."
+
+msgid "advertise.auto.error.owner_not_active"
+msgstr "Аккаунт недоступен."
+
+msgid "advertise.auto.error.auto_source_busy"
+msgstr "Для канала уже есть активная автокампания."
+
+msgid "advertise.auto.error.campaign_not_found"
+msgstr "Кампания не найдена."
+
+msgid "notify.auto_source.connected"
+msgstr "Канал @{username} подключён к автопостингу."
+
+msgid "notify.auto_source.unavailable"
+msgstr "Канал для автокампании #{campaign_id} недоступен (статус: {status}). Приём постов остановлен."
+
+msgid "notify.auto_campaign.queue_full"
+msgstr "Очередь автокампании #{campaign_id} заполнена. Пропущено постов: {dropped}. Кампания не остановлена."
+
+msgid "notify.auto_post.edited"
+msgstr "Пост в автокампании #{campaign_id} изменён; новые старты по нему заблокированы."

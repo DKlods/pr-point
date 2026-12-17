@@ -15,6 +15,12 @@ from aiogram.utils.i18n.middleware import I18nMiddleware
 
 from pr_point.bot.handlers import setup_routers
 from pr_point.bot.middlewares import UserContextMiddleware, UserLocaleI18nMiddleware
+from pr_point.bot.polling import (
+    PollingLockLostError,
+    PollingSingletonError,
+    acquire_polling_singleton,
+    run_polling_runner,
+)
 from pr_point.core.health import HealthServer
 from pr_point.core.i18n import i18n
 from pr_point.core.locales import LocaleResolver, TelegramLocaleResolver
@@ -116,6 +122,8 @@ async def run_bot(settings: Settings, token: str) -> None:
     restore_handlers = install_stop_handlers(stop_event)
     polling: asyncio.Task[None] | None = None
     stopper: asyncio.Task[bool] | None = None
+    lock_engine = None
+    lock_connection = None
 
     try:
         try:
@@ -146,13 +154,25 @@ async def run_bot(settings: Settings, token: str) -> None:
         )
 
         await health.start()
+        try:
+            lock_engine, lock_connection = await acquire_polling_singleton(
+                settings.database_url.get_secret_value(), token
+            )
+        except PollingSingletonError as exc:
+            raise StartupDependencyError(
+                "Another bot process already polls this token. Refusing to start "
+                "a second polling instance."
+            ) from exc
         polling = asyncio.create_task(
-            dispatcher.start_polling(
+            run_polling_runner(
                 bot,
-                polling_timeout=settings.polling_timeout_seconds,
-                handle_signals=False,
-                close_bot_session=False,
-                allowed_updates=settings.allowed_updates_list,
+                dispatcher,
+                settings,
+                token=token,
+                session_factory=database.session_factory,
+                stop_event=stop_event,
+                lock_engine=lock_engine,
+                lock_connection=lock_connection,
             ),
             name="bot-polling",
         )
@@ -164,11 +184,15 @@ async def run_bot(settings: Settings, token: str) -> None:
         )
         if stopper in done and not polling.done():
             logger.info("bot.shutdown_requested")
-            await dispatcher.stop_polling()
+            stop_event.set()
 
         stopper.cancel()
         await asyncio.gather(stopper, return_exceptions=True)
-        await polling
+        try:
+            await polling
+        except PollingLockLostError:
+            logger.error("bot.polling_lock_lost stopping_without_reconnect")
+            raise
     finally:
         restore_handlers()
         await health.stop()

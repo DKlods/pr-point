@@ -423,6 +423,7 @@ def test_dispatcher_registers_phase3_wiring() -> None:
         "start",
         "earn",
         "advertise",
+        "auto_channels",
         "cheques",
         "payments",
         "mandatory",

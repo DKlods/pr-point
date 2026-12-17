@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -27,6 +28,7 @@ from pr_point.application.users import ProfileView
 from pr_point.bot.callbacks import (
     LocaleCallback,
     advertise_callback,
+    auto_callback,
     cheque_callback,
     cheque_claim_callback,
     cheque_wizard_callback,
@@ -1373,6 +1375,12 @@ def advertise_home_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMark
             ],
             [
                 InlineKeyboardButton(
+                    text=translate("advertise.button.auto", locale=locale),
+                    callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=translate("earn.button.menu", locale=locale),
                     callback_data=nav_callback("menu", telegram_id, issued=issued).pack(),
                 )
@@ -1957,6 +1965,205 @@ def cancel_confirm_keyboard(
                     ).pack(),
                 )
             ],
+        ]
+    )
+
+
+# ------------------------------------------------------------- auto channels
+
+
+@dataclass(frozen=True, slots=True)
+class AutoSourceRow:
+    connection_id: int
+    username: str
+    title: str | None
+    status: str
+    ingestion_enabled: bool
+    bot_is_member: bool
+    campaign_id: int | None
+    campaign_status: str | None
+    campaign_active: bool
+
+
+def _auto_source_status_label(row: AutoSourceRow, locale: str) -> str:
+    if row.status == "disabled":
+        key = "advertise.auto.status.disabled"
+    elif not row.bot_is_member:
+        key = "advertise.auto.status.unavailable"
+    elif not row.ingestion_enabled:
+        key = "advertise.auto.status.reception_off"
+    elif row.status == "active":
+        key = "advertise.auto.status.active"
+    else:
+        key = "advertise.auto.status.pending"
+    return translate(key, locale=locale)
+
+
+def render_auto_home(rows: list[AutoSourceRow], locale: str) -> str:
+    lines = [
+        translate("advertise.auto.title", locale=locale),
+        translate("advertise.auto.hint", locale=locale),
+    ]
+    if not rows:
+        lines.append(translate("advertise.auto.empty", locale=locale))
+    for row in rows:
+        label = f"@{row.username}"
+        if row.title:
+            label = f"{row.title} ({label})"
+        lines.append(translate("advertise.auto.source", locale=locale, source=label))
+        lines.append(
+            translate(
+                "advertise.auto.source_status",
+                locale=locale,
+                status=_auto_source_status_label(row, locale),
+            )
+        )
+        if row.campaign_id is not None:
+            lines.append(
+                translate(
+                    "advertise.auto.campaign_line",
+                    locale=locale,
+                    campaign_id=row.campaign_id,
+                    status=row.campaign_status or "",
+                    active=translate(
+                        "advertise.auto.campaign_active"
+                        if row.campaign_active
+                        else "advertise.auto.campaign_inactive",
+                        locale=locale,
+                    ),
+                )
+            )
+    return "\n".join(lines)
+
+
+def auto_home_keyboard(
+    rows: list[AutoSourceRow], locale: str, telegram_id: int
+) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    keyboard: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.auto.button.connect", locale=locale),
+                callback_data=auto_callback("connect", telegram_id, issued=issued).pack(),
+            )
+        ]
+    ]
+    for row in rows:
+        if row.campaign_id is not None:
+            button = InlineKeyboardButton(
+                text=translate(
+                    "advertise.auto.button.open",
+                    locale=locale,
+                    campaign_id=row.campaign_id,
+                ),
+                callback_data=auto_callback(
+                    "open",
+                    telegram_id,
+                    source_id=row.campaign_id,
+                    issued=issued,
+                ).pack(),
+            )
+        elif row.status == "active" and row.ingestion_enabled:
+            button = InlineKeyboardButton(
+                text=translate(
+                    "advertise.auto.button.create",
+                    locale=locale,
+                    username=row.username,
+                ),
+                callback_data=auto_callback(
+                    "create", telegram_id, source_id=row.connection_id, issued=issued
+                ).pack(),
+            )
+        else:
+            continue
+        keyboard.append([button])
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                text=translate("advertise.auto.button.back", locale=locale),
+                callback_data=advertise_callback("home", telegram_id, issued=issued).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def render_auto_connect(locale: str) -> str:
+    return translate("advertise.auto.connect_prompt", locale=locale)
+
+
+def render_auto_wizard_text(step: str, locale: str) -> str:
+    return translate(f"advertise.auto.wizard.{step}", locale=locale)
+
+
+def auto_wizard_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.auto.button.back", locale=locale),
+                    callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=advertise_callback("home", telegram_id, issued=issued).pack(),
+                ),
+            ]
+        ]
+    )
+
+
+def render_auto_preview(
+    *,
+    username: str,
+    title: str,
+    budget_total: int,
+    gross_cost_per_completion: int,
+    locale: str,
+) -> str:
+    completions = budget_total // gross_cost_per_completion
+    return "\n".join(
+        [
+            translate("advertise.auto.preview.title", locale=locale),
+            translate("advertise.auto.preview.source", locale=locale, username=username),
+            translate("advertise.auto.preview.name", locale=locale, title=title),
+            translate(
+                "advertise.auto.preview.budget",
+                locale=locale,
+                budget=budget_total,
+            ),
+            translate(
+                "advertise.auto.preview.gross",
+                locale=locale,
+                gross=gross_cost_per_completion,
+            ),
+            translate(
+                "advertise.auto.preview.completions",
+                locale=locale,
+                completions=completions,
+            ),
+            translate("advertise.auto.preview.hint", locale=locale),
+        ]
+    )
+
+
+def auto_preview_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+    issued = issued_now()
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.button.confirm", locale=locale),
+                    callback_data=auto_callback(
+                        "confirm", telegram_id, source_id=0, issued=issued
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text=translate("common.cancel", locale=locale),
+                    callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
+                ),
+            ]
         ]
     )
 

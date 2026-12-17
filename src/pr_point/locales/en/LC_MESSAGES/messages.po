@@ -2266,3 +2266,156 @@ msgstr "the bot was removed from the chat"
 
 msgid "mandatory.access_reason.unknown"
 msgstr "access could not be confirmed"
+
+msgid "advertise.button.auto"
+msgstr "Auto posting"
+
+msgid "advertise.auto.title"
+msgstr "Auto posting from a channel"
+
+msgid "advertise.auto.hint"
+msgstr "Connect a public channel where the bot is already a member and create an auto campaign. New posts become tasks automatically."
+
+msgid "advertise.auto.empty"
+msgstr "No channels connected yet."
+
+msgid "advertise.auto.source"
+msgstr "Channel: {source}"
+
+msgid "advertise.auto.source_status"
+msgstr "Status: {status}"
+
+msgid "advertise.auto.campaign_line"
+msgstr "Campaign #{campaign_id}: {status} ({active})"
+
+msgid "advertise.auto.campaign_active"
+msgstr "auto active"
+
+msgid "advertise.auto.campaign_inactive"
+msgstr "auto inactive"
+
+msgid "advertise.auto.status.active"
+msgstr "active"
+
+msgid "advertise.auto.status.pending"
+msgstr "pending"
+
+msgid "advertise.auto.status.disabled"
+msgstr "disabled"
+
+msgid "advertise.auto.status.unavailable"
+msgstr "bot is not in the channel"
+
+msgid "advertise.auto.status.reception_off"
+msgstr "reception stopped"
+
+msgid "advertise.auto.button.connect"
+msgstr "Add channel"
+
+msgid "advertise.auto.button.create"
+msgstr "Create auto campaign for @{username}"
+
+msgid "advertise.auto.button.open"
+msgstr "Open campaign #{campaign_id}"
+
+msgid "advertise.auto.button.back"
+msgstr "Back"
+
+msgid "advertise.auto.connect_prompt"
+msgstr "Press the button below and choose a channel you created and where the bot is a member."
+
+msgid "advertise.auto.connect_button"
+msgstr "Choose channel"
+
+msgid "advertise.auto.wizard.title"
+msgstr "Enter the auto campaign name:"
+
+msgid "advertise.auto.wizard.title_invalid"
+msgstr "The name must be 1 to 128 characters. Try again:"
+
+msgid "advertise.auto.wizard.budget"
+msgstr "Enter the total campaign budget in Points (integer):"
+
+msgid "advertise.auto.wizard.gross"
+msgstr "Enter the cost per completion in Points (integer):"
+
+msgid "advertise.auto.wizard.amount_invalid"
+msgstr "Enter a valid integer greater than zero (and not greater than the budget):"
+
+msgid "advertise.auto.preview.title"
+msgstr "Auto campaign preview"
+
+msgid "advertise.auto.preview.source"
+msgstr "Channel: @{username}"
+
+msgid "advertise.auto.preview.name"
+msgstr "Name: {title}"
+
+msgid "advertise.auto.preview.budget"
+msgstr "Budget: {budget} Points"
+
+msgid "advertise.auto.preview.gross"
+msgstr "Cost per completion: {gross} Points"
+
+msgid "advertise.auto.preview.completions"
+msgstr "Completions: {completions}"
+
+msgid "advertise.auto.preview.hint"
+msgstr "After confirmation the campaign becomes active immediately."
+
+msgid "advertise.auto.created"
+msgstr "Auto campaign #{campaign_id} created and active."
+
+msgid "advertise.auto.error.unavailable"
+msgstr "The action could not be completed."
+
+msgid "advertise.auto.error.source_not_found"
+msgstr "Channel not found."
+
+msgid "advertise.auto.error.source_not_active"
+msgstr "Channel is unavailable."
+
+msgid "advertise.auto.error.source_unavailable"
+msgstr "The bot is not a member of the channel."
+
+msgid "advertise.auto.error.source_disabled"
+msgstr "The channel is disabled."
+
+msgid "advertise.auto.error.active_auto_exists"
+msgstr "This channel already has an active auto campaign."
+
+msgid "advertise.auto.error.insufficient_balance"
+msgstr "Not enough Points on the balance."
+
+msgid "advertise.auto.error.invalid_budget"
+msgstr "Invalid budget."
+
+msgid "advertise.auto.error.invalid_gross"
+msgstr "Invalid cost per completion."
+
+msgid "advertise.auto.error.invalid_title"
+msgstr "Invalid name."
+
+msgid "advertise.auto.error.invalid_instructions"
+msgstr "Invalid description."
+
+msgid "advertise.auto.error.owner_not_active"
+msgstr "Account is unavailable."
+
+msgid "advertise.auto.error.auto_source_busy"
+msgstr "This channel already has an active auto campaign."
+
+msgid "advertise.auto.error.campaign_not_found"
+msgstr "Campaign not found."
+
+msgid "notify.auto_source.connected"
+msgstr "Channel @{username} is connected to auto posting."
+
+msgid "notify.auto_source.unavailable"
+msgstr "The channel for auto campaign #{campaign_id} is unavailable (status: {status}). Post reception stopped."
+
+msgid "notify.auto_campaign.queue_full"
+msgstr "The auto campaign #{campaign_id} queue is full. Skipped posts: {dropped}. The campaign was not paused."
+
+msgid "notify.auto_post.edited"
+msgstr "A post in auto campaign #{campaign_id} was edited; new starts for it are blocked."

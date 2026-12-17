@@ -5,6 +5,7 @@ from aiogram.filters import Command, CommandStart, StateFilter
 
 from pr_point.bot.callbacks import (
     AdvertiseCallback,
+    AutoCallback,
     ChequeCallback,
     ChequeClaimCallback,
     ChequeWizardCallback,
@@ -28,6 +29,7 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     """Create fresh routers per dispatcher so tests can build several safely."""
     from pr_point.bot.handlers import (
         advertise,
+        auto_channels,
         cheques,
         earn,
         mandatory,
@@ -78,6 +80,13 @@ def setup_routers(dispatcher: Dispatcher) -> None:
         advertise.handle_wizard_text, StateFilter(advertise.AdvertiseStates.waiting_value)
     )
 
+    auto_router = Router(name="auto_channels")
+    auto_router.callback_query.register(auto_channels.handle_auto_callback, AutoCallback.filter())
+    auto_router.message.register(
+        auto_channels.handle_auto_text,
+        StateFilter(auto_channels.AutoStates.waiting_value),
+    )
+
     cheque_router = Router(name="cheques")
     cheque_router.callback_query.register(cheques.handle_cheque_callback, ChequeCallback.filter())
     cheque_router.callback_query.register(
@@ -112,6 +121,7 @@ def setup_routers(dispatcher: Dispatcher) -> None:
     dispatcher.include_router(start_router)
     dispatcher.include_router(earn_router)
     dispatcher.include_router(advertise_router)
+    dispatcher.include_router(auto_router)
     dispatcher.include_router(cheque_router)
     dispatcher.include_router(payments_router)
     dispatcher.include_router(mandatory_router)

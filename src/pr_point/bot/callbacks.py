@@ -86,6 +86,7 @@ ADVERTISE_ACTIONS: frozenset[str] = frozenset(
         "back",
     }
 )
+AUTO_ACTIONS: frozenset[str] = frozenset({"home", "connect", "create", "confirm", "open", "back"})
 WIZARD_ACTIONS: frozenset[str] = frozenset(
     {"type", "premium", "verification", "skip", "back", "cancel", "confirm"}
 )
@@ -206,6 +207,13 @@ class AdvertiseCallback(CallbackData, prefix="adv"):
 class WizardCallback(CallbackData, prefix="wz"):
     action: str
     value: str
+    owner: int
+    issued: int
+
+
+class AutoCallback(CallbackData, prefix="autoui"):
+    action: str
+    source_id: int
     owner: int
     issued: int
 
@@ -452,6 +460,25 @@ def advertise_callback(
     )
 
 
+def auto_callback(
+    action: str,
+    telegram_id: int,
+    *,
+    source_id: int = 0,
+    issued: int | None = None,
+) -> AutoCallback:
+    if action not in AUTO_ACTIONS:
+        raise ValueError(f"unknown auto action: {action}")
+    if source_id < 0:
+        raise ValueError("invalid source id")
+    return AutoCallback(
+        action=action,
+        source_id=source_id,
+        owner=telegram_id,
+        issued=issued_now() if issued is None else issued,
+    )
+
+
 def cheque_callback(
     action: str,
     telegram_id: int,
@@ -662,6 +689,18 @@ def is_valid_advertise(
         callback.action in ADVERTISE_ACTIONS
         and callback.campaign_id >= 0
         and callback.page >= 1
+        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
+    )
+
+
+def is_valid_auto(
+    callback: AutoCallback,
+    actor_telegram_id: int,
+    now: int | None = None,
+) -> bool:
+    return (
+        callback.action in AUTO_ACTIONS
+        and callback.source_id >= 0
         and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
     )
 
