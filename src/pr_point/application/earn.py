@@ -20,6 +20,8 @@ from pr_point.application.reactions import (
 )
 from pr_point.domain.enums import (
     AttemptStatus,
+    AutoSourceStatus,
+    AutoWorkStatus,
     CampaignStatus,
     CampaignTargetType,
     LedgerOperationType,
@@ -40,7 +42,15 @@ from pr_point.domain.policies import (
     MIN_VIEW_CONFIRM_DELAY_SECONDS,
 )
 from pr_point.infrastructure.db.ledger import WalletLedgerService
-from pr_point.infrastructure.db.models.campaign import Campaign, CampaignCountry, Task
+from pr_point.infrastructure.db.models.campaign import (
+    AutoCampaign,
+    AutoCampaignWork,
+    AutoSourceConnection,
+    AutoSourcePost,
+    Campaign,
+    CampaignCountry,
+    Task,
+)
 from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.models.task_execution import (
     TaskAttempt,
@@ -394,7 +404,10 @@ def safe_web_app_url(value: str | None) -> str | None:
 
 def category_target_url(task: Task, campaign: Campaign, category: str) -> str | None:
     if category == "view_post":
-        return safe_post_url(campaign.target_url)
+        # Auto-post tasks snapshot the URL on the task; manual post tasks keep it
+        # on the campaign. The task snapshot wins so a renamed/unlinked source
+        # never changes an already published task.
+        return safe_post_url(task.target_url or campaign.target_url)
     if category == "bot_action":
         username = (task.target_bot_username or "").strip().lstrip("@")
         if re.fullmatch(r"[A-Za-z0-9_]{4,32}", username):
@@ -519,13 +532,27 @@ class EarnService:
             Task.completed_count + active_attempt_count < Task.max_completions,
             escrow_balance >= Campaign.gross_cost_per_completion,
             or_(~has_countries, country_matches),
+            # An edited source post must disappear from the catalogue immediately,
+            # even while already-started attempts are still allowed to settle.
+            or_(
+                Task.source_post_id.is_(None),
+                select(AutoSourcePost.id)
+                .where(
+                    AutoSourcePost.id == Task.source_post_id,
+                    AutoSourcePost.revision == Task.source_revision,
+                )
+                .exists(),
+            ),
         ]
         if category == "view_post":
             # A timed-confirmation target must be a public post link. Malformed
-            # or private targets are not shown as functional tasks.
+            # or private targets are not shown as functional tasks. Auto-post
+            # tasks carry the snapshot on the task row.
             conditions.extend(
                 [
-                    func.lower(Campaign.target_url).op("~")(_POST_URL_SQL_PATTERN),
+                    func.lower(func.coalesce(Task.target_url, Campaign.target_url)).op("~")(
+                        _POST_URL_SQL_PATTERN
+                    ),
                     Campaign.verification_mode == VerifierMode.TIMED_CONFIRMATION,
                     Task.verifier_mode == VerifierMode.TIMED_CONFIRMATION,
                 ]
@@ -906,6 +933,8 @@ class EarnService:
             ).scalar_one()
             if task.completed_count + active >= task.max_completions:
                 raise CampaignExhaustedError("task capacity reached")
+            if task.source_post_id is not None and await self._auto_capacity_reached(campaign):
+                raise CampaignExhaustedError("campaign capacity reached")
             escrow_balance = (
                 await self.session.execute(
                     select(func.coalesce(WalletAccount.balance, 0)).where(
@@ -937,13 +966,13 @@ class EarnService:
         if campaign.target_type is not CATEGORY_TARGET_TYPES[category]:
             raise TaskNotAvailableError("target type mismatch")
         if category == "view_post":
-            if safe_post_url(campaign.target_url) is None:
+            if safe_post_url(task.target_url or campaign.target_url) is None:
                 raise TaskNotAvailableError("post url is invalid")
             if campaign.verification_mode is not VerifierMode.TIMED_CONFIRMATION:
                 raise TaskNotAvailableError("post task is not timed confirmation")
             if task.verifier_mode is not VerifierMode.TIMED_CONFIRMATION:
                 raise TaskNotAvailableError("post task is not timed confirmation")
-            expected = post_message_id(campaign.target_url)
+            expected = post_message_id(task.target_url or campaign.target_url)
             declared = campaign.target_message_id or task.target_message_id
             if declared is not None and expected is not None and declared != expected:
                 raise TaskNotAvailableError("post url and message id disagree")
@@ -1018,7 +1047,7 @@ class EarnService:
         )
         message_id = campaign.target_message_id or task.target_message_id
         if category in {"view_post", "reaction"} and message_id is None:
-            message_id = post_message_id(campaign.target_url)
+            message_id = post_message_id(task.target_url or campaign.target_url)
         return StartContext(
             task_id=task.id,
             campaign_id=campaign.id,
@@ -1131,6 +1160,123 @@ class EarnService:
         await self.session.flush()
         return escrow
 
+    async def _auto_capacity_reached(self, campaign: Campaign) -> bool:
+        """Campaign-wide capacity check for auto campaigns.
+
+        Auto campaigns create one task per source post with ``per_post_limit=1``,
+        so task-level capacity is not the campaign limit. The bound is the total
+        completions plus live reservations across all tasks.
+        """
+        used = (
+            await self.session.execute(
+                select(
+                    func.coalesce(func.sum(Task.completed_count), 0) + func.count(TaskAttempt.id)
+                )
+                .select_from(Task)
+                .outerjoin(
+                    TaskAttempt,
+                    and_(
+                        TaskAttempt.task_id == Task.id,
+                        TaskAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+                    ),
+                )
+                .where(Task.campaign_id == campaign.id)
+            )
+        ).scalar_one()
+        return int(used) >= campaign.max_completions
+
+    async def _lock_auto_start_context(
+        self, task_id: int, campaign_id: int
+    ) -> tuple[Task, Campaign]:
+        """Lock an auto task in the global lock order before validation.
+
+        Order: ``AutoSourceConnection -> AutoCampaign -> AutoSourcePost ->
+        AutoCampaignWork -> Campaign -> Task``. A start that arrived just before
+        a pause, edit, capacity change, or membership loss observes the latest
+        committed state after the locks are acquired and fails closed.
+        """
+        auto_campaign = (
+            await self.session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one_or_none()
+        if auto_campaign is None:
+            raise TaskNotAvailableError("auto campaign is missing")
+        if auto_campaign.source_connection_id is not None:
+            await self.session.execute(
+                select(AutoSourceConnection.id)
+                .where(AutoSourceConnection.id == auto_campaign.source_connection_id)
+                .with_for_update()
+            )
+        locked_auto = (
+            await self.session.execute(
+                select(AutoCampaign)
+                .where(AutoCampaign.id == auto_campaign.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        source_post_id = (
+            await self.session.execute(select(Task.source_post_id).where(Task.id == task_id))
+        ).scalar_one_or_none()
+        post = (
+            await self.session.execute(
+                select(AutoSourcePost).where(AutoSourcePost.id == source_post_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        work = (
+            await self.session.execute(
+                select(AutoCampaignWork)
+                .where(
+                    AutoCampaignWork.auto_campaign_id == locked_auto.id,
+                    AutoCampaignWork.source_post_id == source_post_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        campaign = (
+            await self.session.execute(
+                select(Campaign)
+                .where(Campaign.id == campaign_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        task = (
+            await self.session.execute(
+                select(Task)
+                .where(Task.id == task_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+        if not locked_auto.is_active:
+            raise TaskNotAvailableError("auto campaign is not active")
+        if (
+            work is None
+            or work.task_id != task.id
+            or work.status is not AutoWorkStatus.TASK_CREATED
+            or work.queue_epoch != locked_auto.queue_epoch
+        ):
+            raise TaskNotAvailableError("auto work is no longer current")
+        if post is None or post.revision != task.source_revision:
+            raise TaskNotAvailableError("source post was edited")
+        if task.source_chat_id != post.source_chat_id:
+            raise TaskNotAvailableError("source identity mismatch")
+        if locked_auto.source_connection_id is not None:
+            source = await self.session.get(AutoSourceConnection, locked_auto.source_connection_id)
+            if (
+                source is None
+                or source.status is not AutoSourceStatus.ACTIVE
+                or not source.ingestion_enabled
+                or not source.bot_is_member
+            ):
+                raise TaskNotAvailableError("source is unavailable")
+        if campaign.status is not CampaignStatus.ACTIVE:
+            raise TaskNotAvailableError("campaign is not active")
+        return task, campaign
+
     async def create_attempt(
         self,
         user_id: int,
@@ -1152,12 +1298,24 @@ class EarnService:
                 select(Task, Campaign)
                 .join(Campaign, Campaign.id == Task.campaign_id)
                 .where(Task.id == task_id)
-                .with_for_update(of=[Task, Campaign])
             )
         ).one_or_none()
         if row is None:
             raise TaskNotFoundError()
         task, campaign = row
+        if task.source_post_id is not None:
+            task, campaign = await self._lock_auto_start_context(task.id, campaign.id)
+        else:
+            locked = (
+                await self.session.execute(
+                    select(Campaign, Task)
+                    .join(Task, Task.campaign_id == Campaign.id)
+                    .where(Task.id == task_id)
+                    .with_for_update(of=[Campaign, Task])
+                    .execution_options(populate_existing=True)
+                )
+            ).one()
+            campaign, task = locked
         category = category_for(task.task_type)
         existing = await self.load_active_attempt(user.id, task.id)
         if existing is not None:
@@ -1192,7 +1350,7 @@ class EarnService:
                     "target_message_id": (
                         campaign.target_message_id
                         or task.target_message_id
-                        or post_message_id(campaign.target_url)
+                        or post_message_id(task.target_url or campaign.target_url)
                     ),
                 }
             )
@@ -1208,7 +1366,7 @@ class EarnService:
                     "target_message_id": (
                         campaign.target_message_id
                         or task.target_message_id
-                        or post_message_id(campaign.target_url)
+                        or post_message_id(task.target_url or campaign.target_url)
                     ),
                     "reaction_requirement": requirement.as_payload(),
                 }

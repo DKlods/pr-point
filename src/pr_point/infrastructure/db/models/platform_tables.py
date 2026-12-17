@@ -102,6 +102,36 @@ class NotificationOutbox(Base, CreatedAtMixin):
     )
 
 
+class TelegramUpdateInbox(Base):
+    """Bot-scoped durable inbox for critical Telegram updates.
+
+    The inbox key is ``(bot_id, update_id)`` so the same Telegram update id is
+    never confused with another bot's update. Claiming the row and applying all
+    domain effects happen in one PostgreSQL transaction. Delivery is therefore
+    at-least-once with idempotent effects, never exactly-once.
+    """
+
+    __tablename__ = "telegram_update_inbox"
+
+    bot_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    update_type: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'processing'"))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('processing','processed','failed')", name="status_valid"),
+        Index("ix_telegram_update_inbox_status", "status", "received_at"),
+    )
+
+
 class ProcessedUpdate(Base):
     __tablename__ = "processed_updates"
 

@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pr_point.application.campaign_finance import maybe_finalize_cancellation
+from pr_point.application.campaign_finance import (
+    maybe_finalize_cancellation,
+    refund_unreserved_escrow,
+)
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
 from pr_point.application.economy import load_referral_rates
@@ -26,7 +29,12 @@ from pr_point.domain.enums import (
 )
 from pr_point.domain.ledger import EntrySpec, attempt_release_key, attempt_settlement_key
 from pr_point.infrastructure.db.ledger import WalletLedgerService
-from pr_point.infrastructure.db.models.campaign import Campaign, Task
+from pr_point.infrastructure.db.models.campaign import (
+    AutoCampaign,
+    AutoSourceConnection,
+    Campaign,
+    Task,
+)
 from pr_point.infrastructure.db.models.identity import User
 from pr_point.infrastructure.db.models.payment import FeeWaiver
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt, TaskCompletion
@@ -89,7 +97,7 @@ class SettlementService:
         verifier_result: dict[str, object],
         submission_id: int | None = None,
     ) -> SettlementOutcome:
-        attempt = await self._lock_attempt(attempt_id)
+        attempt, task, campaign, auto_campaign = await self._lock_context(attempt_id)
         if attempt is None:
             raise SettlementError("attempt_not_found")
         if attempt.user_id != user_id:
@@ -104,7 +112,6 @@ class SettlementService:
         if attempt.status not in ACTIVE_ATTEMPT_STATUSES:
             raise SettlementError("attempt_not_active")
 
-        task, campaign = await self._lock_task_and_campaign(attempt)
         current = await self.clock.now(self.session)
 
         # Timed-confirmation tasks share this settlement path. The server-side
@@ -250,25 +257,51 @@ class SettlementService:
         await refresh_user_level(self.session, user)
 
         if campaign.status is CampaignStatus.ACTIVE:
-            capacity_reached = task.completed_count >= task.max_completions
+            capacity_reached = (
+                await self._campaign_completed_total(campaign.id) >= campaign.max_completions
+                if auto_campaign is not None
+                else task.completed_count >= task.max_completions
+            )
             escrow_low = locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion
             expired = campaign.expires_at is not None and campaign.expires_at <= current
             if capacity_reached or escrow_low or expired:
                 campaign.status = CampaignStatus.DRAINING
                 campaign.draining_started_at = current
                 campaign.activated_at = campaign.activated_at or current
-                if not await self._campaign_has_remaining_work(campaign.id):
+                if auto_campaign is not None and auto_campaign.is_active:
+                    # D4/D8: a draining auto campaign never accepts new source
+                    # posts. Bumping the epoch invalidates any old work before the
+                    # asynchronous sweep reaches it.
+                    auto_campaign.is_active = False
+                    auto_campaign.queue_epoch += 1
+                if not await self._campaign_has_remaining_work(
+                    campaign.id, auto=auto_campaign is not None
+                ):
                     campaign.status = CampaignStatus.COMPLETED
                     campaign.draining_started_at = None
                     campaign.closed_at = current
         elif (
             campaign.status is CampaignStatus.DRAINING
             and campaign.cancellation_requested_at is None
-            and not (await self._campaign_has_remaining_work(campaign.id))
+            and not (
+                await self._campaign_has_remaining_work(campaign.id, auto=auto_campaign is not None)
+            )
         ):
             campaign.status = CampaignStatus.COMPLETED
             campaign.draining_started_at = None
             campaign.closed_at = current
+
+        if campaign.status is CampaignStatus.COMPLETED and campaign.funding_seq > 0:
+            # D8: when C reaches M, the integer remainder ``B0 mod G`` is not
+            # spendable and must be refunded exactly once. Active reservations
+            # cannot exist here because the campaign closes only when none
+            # remain; a repeated call refunds zero and creates no ledger row.
+            await refund_unreserved_escrow(
+                self.session,
+                campaign,
+                actor_user_id=campaign.owner_id,
+                reason_code="completion_remainder",
+            )
 
         await maybe_finalize_cancellation(self.session, campaign, now=current)
 
@@ -323,7 +356,7 @@ class SettlementService:
     ) -> ReleaseOutcome:
         if status not in {AttemptStatus.FAILED, AttemptStatus.EXPIRED, AttemptStatus.CANCELLED}:
             raise SettlementError("release_status_invalid")
-        attempt = await self._lock_attempt(attempt_id)
+        attempt, task, campaign, _auto_campaign = await self._lock_context(attempt_id)
         if attempt is None:
             raise SettlementError("attempt_not_found")
         if user_id is not None and attempt.user_id != user_id:
@@ -335,7 +368,6 @@ class SettlementService:
                 status=attempt.status.value,
                 destination="none",
             )
-        task, campaign = await self._lock_task_and_campaign(attempt)
         current = await self.clock.now(self.session)
         return await self._release_locked(
             attempt,
@@ -346,8 +378,64 @@ class SettlementService:
             now=current,
         )
 
-    async def _lock_attempt(self, attempt_id: int) -> TaskAttempt | None:
+    async def _read_attempt(self, attempt_id: int) -> TaskAttempt | None:
         return (
+            await self.session.execute(select(TaskAttempt).where(TaskAttempt.id == attempt_id))
+        ).scalar_one_or_none()
+
+    async def _lock_context(
+        self, attempt_id: int
+    ) -> tuple[TaskAttempt | None, Task | None, Campaign | None, AutoCampaign | None]:
+        """Lock in the global order: source -> auto campaign -> campaign -> task -> attempt.
+
+        Discovery is deliberately non-locking. A settlement may race an auto
+        campaign pause or edit; after locks are acquired the state is re-read and
+        the normal availability rules decide whether the attempt settles or is
+        released. No earlier-tier lock is taken after a later-tier lock.
+        """
+        initial = await self._read_attempt(attempt_id)
+        if initial is None:
+            return None, None, None, None
+        initial_task = (
+            await self.session.execute(select(Task).where(Task.id == initial.task_id))
+        ).scalar_one()
+        auto_campaign = (
+            await self.session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == initial_task.campaign_id)
+            )
+        ).scalar_one_or_none()
+        if auto_campaign is not None and auto_campaign.source_connection_id is not None:
+            await self.session.execute(
+                select(AutoSourceConnection.id)
+                .where(AutoSourceConnection.id == auto_campaign.source_connection_id)
+                .with_for_update()
+            )
+        if auto_campaign is not None:
+            auto_campaign = (
+                await self.session.execute(
+                    select(AutoCampaign)
+                    .where(AutoCampaign.id == auto_campaign.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one()
+        campaign = (
+            await self.session.execute(
+                select(Campaign)
+                .where(Campaign.id == initial_task.campaign_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        task = (
+            await self.session.execute(
+                select(Task)
+                .where(Task.id == initial.task_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        attempt = (
             await self.session.execute(
                 select(TaskAttempt)
                 .where(TaskAttempt.id == attempt_id)
@@ -355,25 +443,9 @@ class SettlementService:
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-
-    async def _lock_task_and_campaign(self, attempt: TaskAttempt) -> tuple[Task, Campaign]:
-        task = (
-            await self.session.execute(
-                select(Task)
-                .where(Task.id == attempt.task_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one()
-        campaign = (
-            await self.session.execute(
-                select(Campaign)
-                .where(Campaign.id == task.campaign_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one()
-        return task, campaign
+        if attempt is not None and attempt.task_id != task.id:
+            raise SettlementError("attempt_task_changed")
+        return attempt, task, campaign, auto_campaign
 
     async def _release_locked(
         self,
@@ -463,11 +535,23 @@ class SettlementService:
             )
         ).scalar_one_or_none()
 
-    async def _campaign_has_remaining_work(self, campaign_id: int) -> bool:
+    async def _campaign_completed_total(self, campaign_id: int) -> int:
+        await self.session.flush()
+        return (
+            await self.session.execute(
+                select(func.coalesce(func.sum(Task.completed_count), 0)).where(
+                    Task.campaign_id == campaign_id
+                )
+            )
+        ).scalar_one()
+
+    async def _campaign_has_remaining_work(self, campaign_id: int, *, auto: bool = False) -> bool:
         """True while any reservation or usable capacity remains in the campaign.
 
         Sessions run with autoflush disabled, so pending attempt/task changes are
         flushed before the query to avoid reading stale pre-settlement state.
+        An auto campaign is a stream of one-post tasks, so only live reservations
+        keep its drain open; task rows alone never do.
         """
         await self.session.flush()
         active_attempt = (
@@ -483,6 +567,8 @@ class SettlementService:
         ).scalar_one_or_none()
         if active_attempt is not None:
             return True
+        if auto:
+            return False
         remaining_task = (
             await self.session.execute(
                 select(Task.id)

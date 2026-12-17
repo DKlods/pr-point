@@ -147,7 +147,8 @@ class Settings(BaseSettings):
     # automatic reaction tasks; removing it disables that mode instead of
     # silently accepting reaction tasks that can never be verified.
     telegram_allowed_updates: str = (
-        "message,callback_query,my_chat_member,message_reaction,pre_checkout_query"
+        "message,callback_query,my_chat_member,message_reaction,"
+        "pre_checkout_query,channel_post,edited_channel_post"
     )
 
     # Automatic Web App confirmation requires a live server-side integrator that
@@ -168,6 +169,12 @@ class Settings(BaseSettings):
         default=WEB_APP_ATTESTATION_TTL_SECONDS, ge=30, le=900
     )
     manual_caption_max_length: int = Field(default=MAX_MANUAL_CAPTION_LENGTH, ge=0, le=2000)
+
+    # Phase 12 auto-source queue policy (D4). These defaults are conservative
+    # and independent of the number of worker processes.
+    auto_queue_max_rows: int = Field(default=100, ge=1, le=10_000)
+    auto_deferral_max_age_hours: int = Field(default=24, ge=1, le=168)
+    auto_work_lease_seconds: int = Field(default=120, ge=10, le=3600)
 
     @field_validator("log_level")
     @classmethod
@@ -246,6 +253,8 @@ class Settings(BaseSettings):
             "my_chat_member",
             "message_reaction",
             "pre_checkout_query",
+            "channel_post",
+            "edited_channel_post",
         }
         items = [part.strip() for part in value.split(",") if part.strip()]
         if not items:

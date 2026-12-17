@@ -76,6 +76,9 @@ SETTINGS_ENV_VARS = (
     "WEB_APP_ATTESTATION_SECRET",
     "WEB_APP_ATTESTATION_TTL_SECONDS",
     "MANUAL_CAPTION_MAX_LENGTH",
+    "AUTO_QUEUE_MAX_ROWS",
+    "AUTO_DEFERRAL_MAX_AGE_HOURS",
+    "AUTO_WORK_LEASE_SECONDS",
     "TELEGRAM_ALLOWED_UPDATES",
     "WEB_APP_ENABLED",
     "PR_POINT_TEST_DATABASE_URL",
@@ -157,7 +160,9 @@ async def clean_db(db_engine: AsyncEngine) -> None:
                 "task_submissions, user_hidden_tasks, reports, notification_outbox, "
                 "cheques, cheque_claims, "
                 "fee_waivers, managed_chats, processed_updates, "
-                "auto_campaigns, auto_campaign_posts "
+                "auto_campaigns, auto_campaign_posts, "
+                "auto_campaign_work, auto_source_posts, auto_source_requests, "
+                "auto_source_connections, telegram_update_inbox "
                 "RESTART IDENTITY CASCADE"
             )
         )

@@ -134,9 +134,12 @@ async def maybe_finalize_cancellation(
         session,
         campaign,
         actor_user_id=campaign.owner_id,
-        reason_code="cancellation_finalized",
+        reason_code=(
+            "expired" if campaign.pause_detail == "expiry_pending" else "cancellation_finalized"
+        ),
     )
-    campaign.status = CampaignStatus.CANCELLED
+    expired = campaign.pause_detail == "expiry_pending"
+    campaign.status = CampaignStatus.EXPIRED if expired else CampaignStatus.CANCELLED
     campaign.closed_at = now
     campaign.draining_started_at = None
     campaign.pause_reason = None
@@ -146,9 +149,13 @@ async def maybe_finalize_cancellation(
     if owner is not None:
         await enqueue_notification(
             session,
-            event_type="campaign.cancelled",
-            template_key="notify.campaign.cancelled",
-            idempotency_key=f"campaign_cancelled:{campaign.id}",
+            event_type="campaign.expired" if expired else "campaign.cancelled",
+            template_key=("notify.campaign.expired" if expired else "notify.campaign.cancelled"),
+            idempotency_key=(
+                f"campaign_expired:{campaign.id}"
+                if expired
+                else f"campaign_cancelled:{campaign.id}"
+            ),
             locale=owner.locale,
             recipient_user_id=owner.id,
             telegram_chat_id=owner.telegram_id,

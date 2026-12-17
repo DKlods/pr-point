@@ -3,6 +3,10 @@
 from pr_point.infrastructure.db.models.campaign import (
     AutoCampaign,
     AutoCampaignPost,
+    AutoCampaignWork,
+    AutoSourceConnection,
+    AutoSourcePost,
+    AutoSourceRequest,
     Campaign,
     CampaignCountry,
     CampaignFundingOperation,
@@ -29,6 +33,7 @@ from pr_point.infrastructure.db.models.platform_tables import (
     ProcessedUpdate,
     Setting,
     SettingHistory,
+    TelegramUpdateInbox,
 )
 from pr_point.infrastructure.db.models.referral import ReferralCarry, ReferralReward
 from pr_point.infrastructure.db.models.task_execution import (
@@ -54,6 +59,10 @@ __all__ = [
     "AdminOperation",
     "AutoCampaign",
     "AutoCampaignPost",
+    "AutoCampaignWork",
+    "AutoSourceConnection",
+    "AutoSourcePost",
+    "AutoSourceRequest",
     "Campaign",
     "CampaignCountry",
     "CampaignFundingOperation",
@@ -84,6 +93,7 @@ __all__ = [
     "TaskAttempt",
     "TaskCompletion",
     "TaskSubmission",
+    "TelegramUpdateInbox",
     "User",
     "UserHiddenTask",
     "UserPreference",

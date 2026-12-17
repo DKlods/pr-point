@@ -7,6 +7,7 @@ access metadata but never resumes a paused campaign automatically.
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -65,7 +66,10 @@ def access_state_for(member_status: str) -> ManagedChatAccessState:
 
 
 async def handle_bot_access_change(
-    session: AsyncSession, update: BotAccessUpdate
+    session: AsyncSession,
+    update: BotAccessUpdate,
+    *,
+    auto_source_hook: Callable[[], Awaitable[None]] | None = None,
 ) -> BotAccessSummary:
     now = update.occurred_at or datetime.now(UTC)
     state = access_state_for(update.member_status)
@@ -111,6 +115,12 @@ async def handle_bot_access_change(
             occurred_at=now,
         )
 
+    if auto_source_hook is not None:
+        # Auto-source rows are locked between ManagedChat and Campaign tiers so
+        # the global lock order (ManagedChat -> AutoSourceConnection ->
+        # AutoCampaign -> work -> Campaign -> Task) is preserved.
+        await auto_source_hook()
+
     if update.access_ok:
         await session.flush()
         logger.info(
@@ -130,6 +140,9 @@ async def handle_bot_access_change(
                 .where(
                     Campaign.target_chat_id == update.chat_id,
                     Campaign.status.in_([CampaignStatus.ACTIVE, CampaignStatus.DRAINING]),
+                    # Auto campaigns are paused by the auto-source hook with the
+                    # membership (not administrator) semantics.
+                    Campaign.auto_enabled.is_(False),
                 )
                 .with_for_update()
             )

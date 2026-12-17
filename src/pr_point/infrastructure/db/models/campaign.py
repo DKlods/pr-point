@@ -26,6 +26,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from pr_point.domain.enums import (
     AutoPostStatus,
+    AutoSourceStatus,
+    AutoWorkStatus,
     CampaignStatus,
     CampaignTargetType,
     PauseReason,
@@ -229,6 +231,18 @@ class Task(Base, TimestampMixin):
     target_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     target_bot_username: Mapped[str | None] = mapped_column(Text, nullable=True)
     web_app_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Auto-post tasks keep an immutable URL snapshot on the task. A source
+    # channel may later be renamed or disconnected; the task must still point
+    # at the verified public post it was created from.
+    target_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_post_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_source_posts.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     verifier_mode: Mapped[VerifierMode] = mapped_column(
         enum_type(VerifierMode, "verifier_mode"), nullable=False
     )
@@ -274,6 +288,146 @@ class Task(Base, TimestampMixin):
         Index("ix_tasks_campaign_status", "campaign_id", "status"),
         Index("ix_tasks_status_type_created", "status", "task_type", "created_at"),
         Index("ix_tasks_target", "target_chat_id", "target_message_id"),
+        Index("ix_tasks_source_post", "source_post_id"),
+    )
+
+
+class AutoSourceConnection(Base, TimestampMixin):
+    """An owner-verified public channel the bot may receive posts from.
+
+    This table deliberately does not reuse ``ManagedChat``. ``ManagedChat``
+    describes administrator-verifier capability for subscription/reaction
+    tasks. Receiving channel posts only requires bot membership, and an admin
+    demotion to ``member`` must not disable auto ingestion.
+    """
+
+    __tablename__ = "auto_source_connections"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    username: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[AutoSourceStatus] = mapped_column(
+        enum_type(AutoSourceStatus, "auto_source_status"),
+        nullable=False,
+        server_default=text("'pending'"),
+        default=AutoSourceStatus.PENDING,
+    )
+    ingestion_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    bot_member_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'unknown'")
+    )
+    bot_is_member: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    membership_observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_membership_update_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("username ~ '^[A-Za-z0-9_]{4,32}$'", name="username_format"),
+        CheckConstraint("telegram_chat_id < 0", name="chat_id_negative"),
+        Index("ix_auto_sources_owner_status", "owner_id", "status"),
+        Index("ix_auto_sources_ingestion", "ingestion_enabled", "status"),
+    )
+
+
+class AutoSourceRequest(Base):
+    """A single-use ``KeyboardButtonRequestChat`` selection request.
+
+    The request is bound to the bot and the Telegram user who pressed the
+    button. A stale ``ChatShared`` may never overwrite a newer membership loss,
+    so the request's issue time is compared with the connection observation
+    time before a source is activated.
+    """
+
+    __tablename__ = "auto_source_requests"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    request_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    bot_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    owner_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    requested_by_telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    request_chat_is_created: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    request_bot_is_member: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    request_chat_is_channel: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    selected_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    connection_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_source_connections.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("bot_id", "request_id", name="uq_auto_source_request_bot"),
+        CheckConstraint("request_chat_is_created", name="request_creation_only"),
+        CheckConstraint("request_bot_is_member", name="request_membership_only"),
+        CheckConstraint("request_chat_is_channel", name="request_channel_only"),
+        Index("ix_auto_source_requests_owner_issued", "owner_id", "issued_at"),
+    )
+
+
+class AutoSourcePost(Base, CreatedAtMixin):
+    """Permanent compact identity for one channel post.
+
+    ``(source_chat_id, source_message_id)`` is never recycled. Even when a post
+    is skipped, deferred, or edited, this row retains the identity needed for
+    deduplication. Verbose payloads are not stored here.
+    """
+
+    __tablename__ = "auto_source_posts"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    source_connection_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_source_connections.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_username: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    status: Mapped[AutoPostStatus] = mapped_column(
+        enum_type(AutoPostStatus, "auto_post_status"),
+        nullable=False,
+        server_default=text("'discovered'"),
+        default=AutoPostStatus.DISCOVERED,
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_edit_update_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("source_chat_id", "source_message_id", name="uq_auto_source_post"),
+        CheckConstraint("revision >= 1", name="revision_positive"),
+        Index("ix_auto_source_posts_connection_seen", "source_connection_id", "first_seen_at"),
+        Index("ix_auto_source_posts_status_seen", "status", "first_seen_at"),
     )
 
 
@@ -287,10 +441,97 @@ class AutoCampaign(Base, TimestampMixin):
         nullable=False,
         unique=True,
     )
+    source_connection_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_source_connections.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     source_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    # Invalidates all work created before a disable/pause/resume boundary. Old
+    # work rows are swept asynchronously and never processed after resume.
+    queue_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    capacity_notice_last_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    capacity_dropped_total: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0"), default=0
+    )
 
-    __table_args__ = (Index("ix_auto_campaigns_source_active", "source_chat_id", "is_active"),)
+    __table_args__ = (
+        CheckConstraint("queue_epoch >= 0", name="queue_epoch_non_negative"),
+        CheckConstraint("capacity_dropped_total >= 0", name="capacity_dropped_non_negative"),
+        Index("ix_auto_campaigns_source_active", "source_chat_id", "is_active"),
+        Index("ix_auto_campaigns_connection_active", "source_connection_id", "is_active"),
+        Index(
+            "auto_campaigns_one_active_per_source",
+            "source_chat_id",
+            unique=True,
+            postgresql_where=text("is_active"),
+        ),
+    )
+
+
+class AutoCampaignWork(Base, TimestampMixin):
+    """Bounded per-campaign work queue row.
+
+    A source post may produce one work row per campaign. The source identity is
+    retained in :class:`AutoSourcePost`; this row adds deferral, retry, lease,
+    and epoch state.
+    """
+
+    __tablename__ = "auto_campaign_work"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    auto_campaign_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_campaigns.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source_post_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("auto_source_posts.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    task_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("tasks.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+    )
+    status: Mapped[AutoWorkStatus] = mapped_column(
+        enum_type(AutoWorkStatus, "auto_work_status"),
+        nullable=False,
+        server_default=text("'pending'"),
+        default=AutoWorkStatus.PENDING,
+    )
+    queue_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    # Earlier of the source post timestamp and first discovery. Deferral age is
+    # measured from this immutable value.
+    deferral_origin_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    failure_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("auto_campaign_id", "source_post_id", name="uq_auto_work_source"),
+        CheckConstraint("queue_epoch >= 0", name="queue_epoch_non_negative"),
+        CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
+        Index("ix_auto_work_due", "status", "next_attempt_at"),
+        Index("ix_auto_work_campaign_status", "auto_campaign_id", "status"),
+        Index("ix_auto_work_lease", "status", "lease_expires_at"),
+    )
 
 
 class AutoCampaignPost(Base, CreatedAtMixin):

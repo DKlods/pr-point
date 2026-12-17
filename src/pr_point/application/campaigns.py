@@ -41,6 +41,7 @@ from pr_point.application.target_preflight import (
 )
 from pr_point.domain.enums import (
     AttemptStatus,
+    AutoSourceStatus,
     CampaignStatus,
     CampaignTargetType,
     CompletionStatus,
@@ -69,6 +70,8 @@ from pr_point.domain.policies import (
 )
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.campaign import (
+    AutoCampaign,
+    AutoSourceConnection,
     Campaign,
     CampaignCountry,
     CampaignFundingOperation,
@@ -118,6 +121,7 @@ TERMINAL_CAMPAIGN_STATUSES = frozenset(
         CampaignStatus.EXPIRED,
     }
 )
+EXPIRY_PENDING = "expiry_pending"
 _ACTIVE_ATTEMPT_STATUSES = ACTIVE_ATTEMPT_STATUSES
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{4,32}$")
 _NUMERIC_RE = re.compile(r"^-?[0-9]{4,20}$")
@@ -714,8 +718,7 @@ class CampaignService:
         preflight: TargetPreflightApproval | None = None,
     ) -> Campaign:
         """Fund a draft atomically and publish its task."""
-        await self._lock_tasks(campaign_id)
-        campaign = await self._lock_campaign(campaign_id)
+        campaign = await self._lock_campaign_scope(campaign_id)
         if campaign.owner_id != owner_id:
             raise CampaignError("campaign_not_found")
         if campaign.status is CampaignStatus.ACTIVE:
@@ -815,6 +818,30 @@ class CampaignService:
             ).scalars()
         )
 
+    async def _lock_campaign_scope(self, campaign_id: int) -> Campaign:
+        """Lock campaign-adjacent auto rows before the campaign itself.
+
+        Manual campaigns skip the auto tiers. Auto campaigns lock the source
+        connection first, then the AutoCampaign row, then the Campaign row, as
+        required by the global lock order. Discovery itself is non-locking.
+        """
+        auto_campaign = (
+            await self.session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one_or_none()
+        if auto_campaign is not None and auto_campaign.source_connection_id is not None:
+            await self.session.execute(
+                select(AutoSourceConnection.id)
+                .where(AutoSourceConnection.id == auto_campaign.source_connection_id)
+                .with_for_update()
+            )
+        if auto_campaign is not None:
+            await self.session.execute(
+                select(AutoCampaign.id).where(AutoCampaign.id == auto_campaign.id).with_for_update()
+            )
+        return await self._lock_campaign(campaign_id)
+
     async def _lock_campaign(self, campaign_id: int) -> Campaign:
         campaign = (
             await self.session.execute(
@@ -851,8 +878,8 @@ class CampaignService:
         )
 
     async def pause(self, owner_id: int, campaign_id: int) -> CampaignActionResult:
-        await self._lock_tasks(campaign_id)
-        campaign = await self._lock_campaign(campaign_id)
+        campaign = await self._lock_campaign_scope(campaign_id)
+        tasks = await self._lock_tasks(campaign.id)
         if campaign.owner_id != owner_id:
             raise CampaignError("campaign_not_found")
         if campaign.status is CampaignStatus.PAUSED:
@@ -863,10 +890,11 @@ class CampaignService:
         campaign.status = CampaignStatus.PAUSED
         campaign.pause_reason = PauseReason.OWNER_PAUSED
         campaign.pause_detail = None
-        for task in await self._tasks(campaign.id):
+        for task in tasks:
             if task.status is TaskStatus.ACTIVE:
                 task.status = TaskStatus.PAUSED
                 task.pause_reason = PauseReason.OWNER_PAUSED
+        await self._disable_auto_campaign(campaign.id)
         owner = await self.session.get(User, owner_id)
         if owner is not None:
             await enqueue_notification(
@@ -883,8 +911,7 @@ class CampaignService:
         return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
 
     async def resume(self, owner_id: int, campaign_id: int) -> CampaignActionResult:
-        await self._lock_tasks(campaign_id)
-        campaign = await self._lock_campaign(campaign_id)
+        campaign = await self._lock_campaign_scope(campaign_id)
         if campaign.owner_id != owner_id:
             raise CampaignError("campaign_not_found")
         if campaign.status is CampaignStatus.ACTIVE:
@@ -893,11 +920,49 @@ class CampaignService:
             raise CampaignError("campaign_not_resumable")
         # Only an owner pause can be lifted by the owner. Admin, policy, report,
         # bot-permission, and cancellation pauses need the relevant subsystem.
-        if campaign.pause_reason is not PauseReason.OWNER_PAUSED:
+        # A source-loss pause is the one exception: once the owner has
+        # reconnected the same source explicitly, they may resume the paused
+        # auto campaign. Nothing here resumes automatically.
+        if campaign.pause_reason is not PauseReason.OWNER_PAUSED and not (
+            campaign.pause_reason is PauseReason.TARGET_UNAVAILABLE
+            and await self._auto_source_reconnected(campaign.id)
+        ):
             raise CampaignError("campaign_not_resumable")
         now = await self.clock.now(self.session)
         if campaign.expires_at is not None and campaign.expires_at <= now:
             raise CampaignError("campaign_expired")
+        tasks = await self._lock_tasks(campaign.id)
+        if not tasks:
+            # An auto campaign may have no task yet. It is still resumable when
+            # the source is active and a valid target URL can be produced for
+            # future posts, but no wallet lock is needed to prove that.
+            auto_campaign = await self._auto_campaign(campaign.id)
+            if auto_campaign is None:
+                raise CampaignError("campaign_not_resumable")
+            source = await self.session.get(
+                AutoSourceConnection, auto_campaign.source_connection_id
+            )
+            if (
+                source is None
+                or not source.ingestion_enabled
+                or source.status is not AutoSourceStatus.ACTIVE
+            ):
+                raise CampaignError("campaign_not_resumable")
+            escrow = await self.ledger.get_or_create_account(
+                owner_type=WalletOwnerType.CAMPAIGN,
+                owner_id=campaign.id,
+                account_type=WalletAccountType.CAMPAIGN_ESCROW,
+            )
+            locked = await self.ledger.lock_accounts([escrow.id])
+            if locked[escrow.id].balance < campaign.gross_cost_per_completion:
+                raise CampaignError("insufficient_budget")
+            await self._enable_auto_campaign(campaign.id)
+            campaign.status = CampaignStatus.ACTIVE
+            campaign.pause_reason = None
+            campaign.pause_detail = None
+            campaign.activated_at = campaign.activated_at or now
+            await self.session.flush()
+            return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
         escrow = await self.ledger.get_or_create_account(
             owner_type=WalletOwnerType.CAMPAIGN,
             owner_id=campaign.id,
@@ -906,9 +971,6 @@ class CampaignService:
         locked = await self.ledger.lock_accounts([escrow.id])
         if locked[escrow.id].balance < campaign.gross_cost_per_completion:
             raise CampaignError("insufficient_budget")
-        tasks = await self._tasks(campaign.id)
-        if not tasks:
-            raise CampaignError("campaign_not_resumable")
         for task in tasks:
             if task.status is TaskStatus.CANCELLED:
                 raise CampaignError("campaign_not_resumable")
@@ -919,9 +981,10 @@ class CampaignService:
         campaign.pause_detail = None
         campaign.activated_at = campaign.activated_at or now
         for task in tasks:
-            if task.status is TaskStatus.PAUSED:
+            if task.status is TaskStatus.PAUSED and task.pause_reason is PauseReason.OWNER_PAUSED:
                 task.status = TaskStatus.ACTIVE
                 task.pause_reason = None
+        await self._enable_auto_campaign(campaign.id)
         owner = await self.session.get(User, owner_id)
         if owner is not None:
             await enqueue_notification(
@@ -937,6 +1000,55 @@ class CampaignService:
         await self.session.flush()
         return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
 
+    async def _auto_campaign(self, campaign_id: int) -> AutoCampaign | None:
+        return (
+            await self.session.execute(
+                select(AutoCampaign)
+                .where(AutoCampaign.campaign_id == campaign_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+
+    async def _disable_auto_campaign(self, campaign_id: int) -> None:
+        auto_campaign = await self._auto_campaign(campaign_id)
+        if auto_campaign is None:
+            return
+        if auto_campaign.is_active:
+            auto_campaign.is_active = False
+            auto_campaign.queue_epoch += 1
+
+    async def _auto_source_reconnected(self, campaign_id: int) -> bool:
+        auto_campaign = await self._auto_campaign(campaign_id)
+        if auto_campaign is None or auto_campaign.source_connection_id is None:
+            return False
+        source = await self.session.get(AutoSourceConnection, auto_campaign.source_connection_id)
+        return bool(
+            source is not None
+            and source.status is AutoSourceStatus.ACTIVE
+            and source.ingestion_enabled
+            and source.bot_is_member
+        )
+
+    async def _enable_auto_campaign(self, campaign_id: int) -> None:
+        auto_campaign = await self._auto_campaign(campaign_id)
+        if auto_campaign is None:
+            return
+        if not auto_campaign.is_active:
+            competing = (
+                await self.session.execute(
+                    select(AutoCampaign.id).where(
+                        AutoCampaign.source_connection_id == auto_campaign.source_connection_id,
+                        AutoCampaign.is_active.is_(True),
+                        AutoCampaign.id != auto_campaign.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if competing is not None:
+                raise CampaignError("auto_source_busy")
+            auto_campaign.is_active = True
+            auto_campaign.queue_epoch += 1
+
     def _target_ready(self, task: Task, campaign: Campaign) -> bool:
         category = category_for(task.task_type)
         if (
@@ -945,9 +1057,9 @@ class CampaignService:
         ):
             return False
         if category == "reaction":
-            return safe_post_url(campaign.target_url) is not None
+            return safe_post_url(task.target_url or campaign.target_url) is not None
         if category == "view_post":
-            return safe_post_url(campaign.target_url) is not None
+            return safe_post_url(task.target_url or campaign.target_url) is not None
         if category == "bot_action":
             return task.target_bot_username is not None
         if category == "web_app":
@@ -955,9 +1067,9 @@ class CampaignService:
         return True
 
     async def cancel(self, owner_id: int, campaign_id: int) -> CampaignActionResult:
-        await self._lock_active_attempts(campaign_id)
-        await self._lock_tasks(campaign_id)
-        campaign = await self._lock_campaign(campaign_id)
+        campaign = await self._lock_campaign_scope(campaign_id)
+        tasks = await self._lock_tasks(campaign.id)
+        await self._lock_active_attempts(campaign.id)
         if campaign.owner_id != owner_id:
             raise CampaignError("campaign_not_found")
         if campaign.status is CampaignStatus.CANCELLED:
@@ -969,7 +1081,6 @@ class CampaignService:
         }:
             raise CampaignError("campaign_not_cancellable")
         now = await self.clock.now(self.session)
-        tasks = await self._tasks(campaign.id)
         if campaign.status is CampaignStatus.DRAFT:
             campaign.status = CampaignStatus.CANCELLED
             campaign.closed_at = now
@@ -977,6 +1088,7 @@ class CampaignService:
                 if task.status is TaskStatus.DRAFT:
                     task.status = TaskStatus.CANCELLED
                     task.closed_at = now
+            await self._disable_auto_campaign(campaign.id)
             await self.session.flush()
             return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
 
@@ -991,6 +1103,7 @@ class CampaignService:
                 task.status = TaskStatus.CANCELLED
                 task.pause_reason = None
                 task.closed_at = now
+        await self._disable_auto_campaign(campaign.id)
         refunded = await refund_unreserved_escrow(
             self.session,
             campaign,
@@ -1036,13 +1149,67 @@ class CampaignService:
         )
 
     async def finalize_cancellation(self, owner_id: int, campaign_id: int) -> int:
-        await self._lock_active_attempts(campaign_id)
-        await self._lock_tasks(campaign_id)
-        campaign = await self._lock_campaign(campaign_id)
+        campaign = await self._lock_campaign_scope(campaign_id)
+        await self._lock_tasks(campaign.id)
+        await self._lock_active_attempts(campaign.id)
         if campaign.owner_id != owner_id:
             raise CampaignError("campaign_not_found")
         now = await self.clock.now(self.session)
         return await maybe_finalize_cancellation(self.session, campaign, now=now)
+
+    async def expire(self, owner_id: int, campaign_id: int) -> CampaignActionResult:
+        """Drain a campaign whose expiry has passed.
+
+        The unreserved escrow is refunded immediately; live reservations keep
+        the normal settlement/release rules and the campaign finalizes once the
+        last reservation resolves.
+        """
+        campaign = await self._lock_campaign_scope(campaign_id)
+        if campaign.owner_id != owner_id:
+            raise CampaignError("campaign_not_found")
+        if campaign.status is CampaignStatus.EXPIRED:
+            return CampaignActionResult(campaign.id, campaign.status.value, changed=False)
+        if campaign.status is not CampaignStatus.ACTIVE:
+            return CampaignActionResult(campaign.id, campaign.status.value, changed=False)
+        tasks = await self._lock_tasks(campaign.id)
+        await self._lock_active_attempts(campaign.id)
+        now = await self.clock.now(self.session)
+        campaign.cancellation_requested_at = campaign.cancellation_requested_at or now
+        campaign.pause_reason = None
+        campaign.pause_detail = EXPIRY_PENDING
+        for task in tasks:
+            if task.status not in {
+                TaskStatus.COMPLETED,
+                TaskStatus.CANCELLED,
+                TaskStatus.REJECTED,
+            }:
+                task.status = TaskStatus.CANCELLED
+                task.pause_reason = None
+                task.closed_at = now
+        await self._disable_auto_campaign(campaign.id)
+        refunded = await refund_unreserved_escrow(
+            self.session,
+            campaign,
+            actor_user_id=owner_id,
+            reason_code="expired",
+        )
+        active = await active_attempt_count(self.session, campaign.id)
+        if active > 0:
+            campaign.status = CampaignStatus.DRAINING
+            campaign.draining_started_at = now
+        else:
+            campaign.status = CampaignStatus.EXPIRED
+            campaign.closed_at = now
+            campaign.draining_started_at = None
+            campaign.pause_detail = None
+        await self.session.flush()
+        return CampaignActionResult(
+            campaign.id,
+            campaign.status.value,
+            changed=True,
+            refunded=refunded,
+            pending=active > 0,
+        )
 
     # ------------------------------------------------------------- statistics
 

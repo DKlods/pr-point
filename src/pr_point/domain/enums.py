@@ -244,6 +244,40 @@ class AutoPostStatus(StrEnum):
     SUPPORT_REVIEW = "support_review"
 
 
+class AutoSourceStatus(StrEnum):
+    """Lifecycle of an owner-verified channel connection.
+
+    ``pending`` means a request was issued but the owner has not selected the
+    channel yet. ``active`` means the connection was authenticated through a
+    ``ChatShared`` update. Membership loss is tracked separately by
+    ``ingestion_enabled`` and the bot member status, so a restored membership
+    never silently reactivates ingestion. ``disabled`` is a permanent owner
+    action; it keeps the source identity so post ids are never recycled.
+    """
+
+    PENDING = "pending"
+    ACTIVE = "active"
+    DISABLED = "disabled"
+
+
+class AutoWorkStatus(StrEnum):
+    """Per-campaign work item state.
+
+    ``deferred_queue_full`` is terminal: the compact source identity is kept as
+    a tombstone, but the item never becomes a task. ``pending`` with a future
+    ``next_attempt_at`` is the bounded deferral state.
+    """
+
+    PENDING = "pending"
+    PROCESSING = "processing"
+    TASK_CREATED = "task_created"
+    DEFERRED_QUEUE_FULL = "deferred_queue_full"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
 class OutboxStatus(StrEnum):
     PENDING = "pending"
     SENDING = "sending"

@@ -7,6 +7,12 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from pr_point.application.auto_campaigns import expire_auto_campaigns
+from pr_point.application.auto_worker import (
+    expire_deferred_work,
+    process_due_auto_work,
+    sweep_auto_work,
+)
 from pr_point.application.campaigns import finalize_pending_cancellations
 from pr_point.application.cheques import expire_due_cheques
 from pr_point.application.outbox import process_due_notifications
@@ -78,6 +84,25 @@ async def _run(settings: Settings, stop_event: asyncio.Event) -> None:
                 finalized = await finalize_pending_cancellations(database.session_factory)
                 if finalized:
                     logger.info("worker.campaigns_cancelled count=%s", finalized)
+                auto_expired = await expire_auto_campaigns(database.session_factory)
+                if auto_expired:
+                    logger.info("worker.auto_campaigns_expired count=%s", auto_expired)
+                auto_created = await process_due_auto_work(
+                    database.session_factory,
+                    max_deferral_hours=settings.auto_deferral_max_age_hours,
+                    lease_seconds=settings.auto_work_lease_seconds,
+                )
+                if auto_created:
+                    logger.info("worker.auto_tasks_created count=%s", auto_created)
+                deferred_expired = await expire_deferred_work(
+                    database.session_factory,
+                    max_deferral_hours=settings.auto_deferral_max_age_hours,
+                )
+                if deferred_expired:
+                    logger.info("worker.auto_deferred_expired count=%s", deferred_expired)
+                auto_swept = await sweep_auto_work(database.session_factory)
+                if auto_swept:
+                    logger.info("worker.auto_work_swept count=%s", auto_swept)
                 cheques_expired = await expire_due_cheques(database.session_factory)
                 if cheques_expired:
                     logger.info("worker.cheques_expired count=%s", cheques_expired)
