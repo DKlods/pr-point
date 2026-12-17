@@ -406,6 +406,8 @@ sequenceDiagram
 
 - Local development: long polling, exactly one poller per token.
 - Initial production: long polling on one bot instance is acceptable.
+- Phase 12 uses a custom polling runner (`bot/polling.py`) with a PostgreSQL session-level advisory lock per bot token acquired before `getUpdates`. Critical updates are committed durably through the `(bot_id, update_id)` inbox before the offset advances; a failed transaction stops the batch and never advances the offset. Workers never acquire the polling lock.
+- Global lock order: non-locking discovery → `User` → policy anchor → `ManagedChat` → `AutoSourceConnection` → `AutoCampaign` → source/work records → `Campaign` → `Task` → `TaskAttempt`/child evidence → `WalletAccount` ascending id → outbox/audit/ledger insertions. The inbox claim is a pre-lock idempotency gate and is not a domain lock. Manual campaigns skip the auto tiers.
 - Webhook only after HTTPS/TLS is configured; if multiple webhook replicas exist, deduplicate `update_id` and keep handlers idempotent.
 - Configure `allowed_updates` explicitly. At minimum: `message`, `callback_query`, `my_chat_member`, `chat_join_request`, `message_reaction`, `channel_post`, `pre_checkout_query`, `successful_payment` (and `edited_channel_post` for auto-task policy if enabled).
 - Do not enable update types the bot does not need; they increase load and failure surface.

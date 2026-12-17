@@ -838,6 +838,34 @@ A concurrent mismatch persists the check run as `error` with reason `policy_chan
 
 **Consequences:** `aggregate_result()` is unchanged, so only required items determine the aggregate. A configuration with at least one required item can pass while an optional item is recorded as paused, blocked, or failed; optional results remain visible per item. Snapshot-consistency protection for policy identity and required-resource availability is unchanged. ADR-118 remains in force except where this decision narrows its per-resource availability checks to required items. No migration is required.
 
+### ADR-120 — Auto sources use membership, not administrator rights
+
+**Decision (D6):** Phase 12 channel connections live in a dedicated `AutoSourceConnection` table separate from administrator-verifier `ManagedChat` rows. Only public channels with a public username are accepted. The owner selects the channel via `KeyboardButtonRequestChat` (`chat_is_created=true`, `bot_is_member=true`); the authenticated `ChatShared` update consumes the single-use request bound to the bot and pressing Telegram user. Receiving `channel_post` requires bot membership only, so demotion from administrator to member does not disable ingestion. `left`/`kicked` disables ingestion, deactivates the active auto campaign, bumps `queue_epoch`, invalidates pending work, and pauses the campaign/tasks with `target_unavailable`. Restoration only updates observations; a stale `ChatShared` never overwrites a newer loss. Reconnection through a new selection is required before the owner may explicitly resume the paused campaign.
+
+**Consequences:** Auto source lifecycle cannot borrow administrator-rights assumptions or mandatory-subscription verification. The bootstrap path accepts an already-member bot when no prior `my_chat_member` exists because `request_bot_is_member=true` proves membership at selection time.
+
+### ADR-121 — Durable critical-update inbox and polling singleton
+
+**Decision:** The custom polling runner owns `getUpdates`/offset. `channel_post`, `edited_channel_post`, `my_chat_member`, and `message` carrying `chat_shared` are critical: each is applied in one PostgreSQL transaction whose first statement is the `(bot_id, update_id)` inbox claim (`INSERT ... ON CONFLICT DO NOTHING RETURNING`). The offset advances only after commit; a failed transaction leaves the claim rolled back, keeps the offset unchanged, and stops processing later updates in that batch. Unrelated updates keep the best-effort dispatcher path. A dedicated non-pooled PostgreSQL connection holds a session-level advisory lock derived from the bot token before the first `getUpdates`; a second poller fails closed, and loss of the lock connection stops the runner without silent reconnect. Workers never acquire the polling lock.
+
+**Consequences:** Critical effects are at-least-once with idempotent domain effects; the inbox claim is a pre-lock idempotency gate, never a domain lock. Domain locks are acquired afterward in the global order: non-locking discovery → `User` → policy anchor → `ManagedChat` → `AutoSourceConnection` → `AutoCampaign` → source/work records → `Campaign` → `Task` → `TaskAttempt`/child evidence → `WalletAccount` ascending id → outbox/audit/ledger insertions.
+
+### ADR-122 — Auto campaign limits, queue bounds, and Option B cleanup
+
+**Decision (D1–D5, D7):** Auto campaigns activate immediately after confirmed funding; each new `channel_post` while the source/campaign is enabled is eligible for one `view_post` task (`per_post_limit=1`). At most one active `AutoCampaign` per source channel is enforced by a partial unique index; replacing it requires an explicit owner action. Queue policy defaults: at most 100 non-terminal work rows per campaign, 24h maximum deferral age from `min(source post timestamp, first discovery)`, exponential backoff base 30s/max 1h/max 8 attempts, lease expiry/reclaim. At capacity new work is retained as a compact terminal `deferred_queue_full` tombstone plus a rate-limited owner notice; the campaign is not paused solely for queue fullness. Source-post identities are retained permanently and never recycled; verbose payloads are not stored permanently.
+
+Option B only: settlement, release, Start, cancellation, expiry, pause, and access-loss flows never lock work rows for queue cleanup. Terminalization atomically disables the `AutoCampaign` and bumps `queue_epoch`, making the campaign state authoritative. A bounded, idempotent, lease-aware Worker sweep cancels residual work for inactive campaigns. The Worker revalidates AutoCampaign, Campaign, epoch, source capability, lease, source revision, and capacity under ordered locks before task creation.
+
+### ADR-123 — Auto campaign finance and staged refunds (D8)
+
+**Decision:** Preserve `R + E + F + C*G = B0`, `M = floor(B0/G)`. At `C >= M`, refund the completion remainder once including `B0 mod G`. On cancellation/expiry refund currently unreserved `R` immediately without touching active-attempt escrow `E`; active attempts resolve under existing rules and newly unreserved escrow is refunded exactly once as they settle/release, finalizing the drain at zero active attempts. Partial/staged refunds use distinct idempotency keys (`CampaignRefundOperation` sequence + campaign refund key) and go through `WalletLedgerService`; no direct wallet mutation, top-ups, funding-sequence reuse, or re-activation after completion. An invariant discrepancy is support review, not `BUDGET_EXHAUSTED`.
+
+**Consequences:** Campaign-level completion accounting (`sum(Task.completed_count) >= Campaign.max_completions`) is used for auto campaigns because per-post tasks have `max_completions=1`; a single task completion never closes the campaign. PRODUCT_SPEC AUTO-04's earlier "budget exhaustion pauses" wording was corrected to match this decision.
+
+### ADR-124 — Edits block new Starts without penalizing live attempts (D2)
+
+**Decision:** `edited_channel_post` increments the persisted source-post revision (guarded against duplicate/out-of-order updates), cancels pending/processing work and closes the task when no live reservation exists, and blocks new Starts through the catalogue and Start-time revision check. Already-started attempts remain eligible under existing verification, timer, expiry, and settlement rules and are not penalized solely because of an edit.
+
 ---
 
 ## 2. Open owner decisions and safe defaults

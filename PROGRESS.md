@@ -1576,3 +1576,43 @@ Added 11 deterministic test cases covering paused optional resource, optional `c
 - The host application-control policy blocks unsigned SQLAlchemy C-extension modules, so tests used SQLAlchemy's supported pure-Python fallback. PostgreSQL and Redis were real.
 - Optional resources still appear in verification screens and check-run details; their failures are visible but non-gating. Configuration identity changes for optional items still fail closed.
 - Phase 12 has not started and requires separate review and explicit authorization.
+
+## 28. Phase 12 — Auto Tasks from Channels (16–17 December 2026)
+
+**Status:** implemented locally and verified against real PostgreSQL and Redis; live Telegram staging not executed; Phase 13 and Phase 14 not started.
+
+**Baseline commit:** `8212721` (`fix: keep optional mandatory resources non-blocking`).
+
+### 28.1 Delivered
+
+- **Schema/models/migration** `f1a2b3c4d5e6` (revises `b3f6a1c9d2e4`): `auto_source_status`/`auto_work_status` enums, `auto_source_connections`, `auto_source_requests`, `auto_source_posts`, `auto_campaigns` extensions (`source_connection_id`, `queue_epoch`, capacity fields, partial unique index one-active-per-source), `auto_campaign_work`, `telegram_update_inbox` with PK `(bot_id, update_id)`, and `Task` source snapshot columns (`target_url`, source chat/message/revision/post id). Downgrade drops only Phase 12 objects.
+- **Auto sources (`application/auto_sources.py`)** D6: public channel + username required, owner-bound single-use `ChatShared`, stale-vs-`left`/`kicked` guard, membership-only reception, loss disables ingestion/pauses campaign/tasks/invalidates work/bumps epoch, restoration observational only, explicit reconnect then explicit resume.
+- **Ingestion (`application/ingestion.py`)** D2/D4/D7: pre-lock inbox claim as first statement, channel post discovery with permanent unique source identity, capacity cap (default 100) terminal `deferred_queue_full` tombstone with rate-limited owner notice, edit revision bump with duplicate/out-of-order guard and immediate pending-work cancellation; active attempts preserved.
+- **Auto campaigns (`application/auto_campaigns.py`)** D1/D3/D5: immediate activation after funding, minimal config, derived `max_completions`, one-active-per-source enforcement, expire-through-drain job.
+- **Worker (`application/auto_worker.py`, `workers/runtime.py`)** Option B: lease claim, revalidation under ordered locks (`source → AutoCampaign → post → work → Campaign`), task+URL snapshot creation, stale-epoch/inactive/source-unavailable/edited/capacity/deferral terminalization, exponential backoff 30s base/1h max/8 attempts, bounded lease-aware sweep, deferral expiry.
+- **Finance/settlement** D8: campaign-level completion accounting for auto campaigns, draining/epoch bump on capacity/expiry, completion remainder refunded once including `B0 mod G`, staged cancellation/expiry refunds via existing `CampaignRefundOperation` + `WalletLedgerService` helpers only.
+- **Custom polling runner (`bot/polling.py`, `bot/app.py`)** durable critical-update transactions, offset advances only after commit, failed tx stops batch without advancing, rejected selections consumed to avoid blocking offset, dedicated non-pooled PostgreSQL advisory-lock singleton per bot token, lock-connection loss stops without silent reconnect. `allowed_updates` includes channel post types.
+- **UI/localization** owner "Auto posting" screen, channel selection via `KeyboardButtonRequestChat`, minimal title/budget/gross wizard and immediate-funded campaign creation; RU/EN catalogs compiled (`.po` + `.mo`).
+- **Docs** `PRODUCT_SPEC.md` AUTO-01..06 corrected (including AUTO-04 budget-exhaustion wording), `TELEGRAM_LIMITATIONS.md`, `ARCHITECTURE.md`, `DECISIONS.md` ADR-120..124.
+
+### 28.2 Validation (17 December 2026, Python 3.14.10, pinned dependencies)
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with real PostgreSQL 18.x / Redis 8.x | **578 passed** in 240.75 s |
+| Phase 12 focused suite (`tests/test_phase12_auto.py`) | **21 passed** in 13.24 s |
+| Repeated Phase 12 concurrency/polling subset (3 runs) | **5 passed** each run (3.59 s / 3.13 s / 3.15 s) |
+| Repeated existing campaign concurrency tests (3 runs) | **4 passed** each run (3.63 s / 3.54 s / 3.76 s) |
+| `tests/test_migration_postgres.py` (upgrade head, table set, `alembic check`, clean downgrade to zero enums) | **1 passed** |
+| `alembic check` | No new upgrade operations detected (head `f1a2b3c4d5e6`) |
+| `ruff check src tests migrations` | passed |
+| `ruff format --check src tests migrations` | passed (128 files) |
+| Localization parity (`tests/test_locales.py`) | **17 passed**; RU/EN compiled with Babel |
+| Type checker | not configured in repository |
+
+### 28.3 Known limitations
+
+- Live Telegram staging (real bot receiving `channel_post`, `edited_channel_post`, `my_chat_member`, `ChatShared`, `getUpdates` against Telegram) was **not executed**; no controlled bot/channel environment was available. All Telegram inputs were simulated in tests while PostgreSQL/Redis locking, constraints, inbox concurrency, advisory locks, and rollback were real.
+- The owner UI exposes the minimal title/budget/gross flow; country/Premium/retention/expiry fields are supported by the service layer but not yet exposed in the Phase 12 screens.
+- No proactive campaign-expiry worker existed before Phase 12; auto expiry drains through a worker job and the existing settlement/release paths.
+- Phase 13 and Phase 14 have not been started.

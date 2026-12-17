@@ -95,7 +95,10 @@ Official update field description:
 - `channel_post` delivers a new incoming channel post.
 - `edited_channel_post` delivers edits for posts known to the bot.
 - Telegram does **not** provide a general `getChatHistory` method for arbitrary historical chat messages. Do not invent one.
-- A bot must be connected to the channel (as an administrator) before the post arrives to receive it. Existing posts require a manual post-link flow that validates the target and permissions.
+- A bot must be a member of the channel before the post arrives to receive it; administrator rights are not required for `channel_post` receipt (Phase 12 auto sources are separate from admin-verifier `ManagedChat` rows). Existing posts require a manual post-link flow that validates the target and permissions.
+- Phase 12 owner confirmation uses `KeyboardButtonRequestChat` with `chat_is_created=true` and `bot_is_member=true`, consumed once from the authenticated `ChatShared` update bound to the pressing Telegram user. A stale selection never overwrites a newer `left`/`kicked` observation.
+- `channel_post` and `edited_channel_post` are critical updates applied in one PostgreSQL transaction with a durable `(bot_id, update_id)` inbox claim before any domain lock; the polling runner never advances the offset past an uncommitted critical update.
+- An `edited_channel_post` blocks new Starts for the affected post/task immediately; attempts already in progress keep the existing verification/settlement rules.
 - Telegram does not reliably deliver a "channel post deleted" update, and no universal deletion update exists for this workflow. PR Point therefore does **not** promise instant detection. Treatment:
   - `edited_channel_post` is handled where it is delivered;
   - active tasks are validated periodically (best effort) by `getChat`/`getChatMessage`-style checks that exist for the target; if the target is unavailable, the API returns an error and the task is paused, not silently settled;
@@ -160,7 +163,8 @@ Official rules:
 - `update_id` increases sequentially, but **if there are no new updates for at least a week, the next identifier may be chosen randomly** (official docs). Do not build security on monotonicity.
 - `update_id` is a **delivery** identifier, not a financial identity. It is used in `processed_updates` for short-term duplicate detection and purged after 30 days. Financial idempotency uses stable domain keys (`stars_payment:{charge_id}`, `cheque_claim:{cheque_id}:{user_id}`, `task_attempt_settlement:{attempt_id}`).
 - A duplicate delivery after an `update_id` reset is absorbed by the domain key, not by the update table.
-- Long polling: exactly one poller per bot token. Multiple pollers compete and lose updates.
+- Long polling: exactly one poller per bot token. Multiple pollers compete and lose updates. PR Point enforces this with a PostgreSQL session-level advisory lock per bot token on a dedicated non-pooled connection acquired before the first `getUpdates`; a second instance fails closed, and losing the lock connection stops the runner without silent reacquire.
+- Critical updates (`channel_post`, `edited_channel_post`, `my_chat_member`, `message` with `chat_shared`) are never passed through aiogram `_process_update` or detached tasks. Each is applied in one transaction whose first statement is the inbox claim `(bot_id, update_id)`; a failed transaction rolls back the claim and leaves the offset unchanged. Duplicate deliveries are absorbed by the inbox and domain idempotency. Unrelated updates keep the best-effort dispatcher path.
 - Webhook: if multiple replicas, deduplicate `update_id` and make handlers idempotent.
 - Set a webhook `secret_token` and verify `X-Telegram-Bot-Api-Secret-Token` if webhook is used.
 - Configure `allowed_updates` explicitly; omitting needed types means silent non-delivery.

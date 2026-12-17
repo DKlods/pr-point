@@ -524,11 +524,11 @@ Initial configurable defaults:
 
 | ID | Requirement |
 |---|---|
-| AUTO-01 | Advertiser connects a channel and grants required admin access. |
-| AUTO-02 | Each new `channel_post` can create one `view_post` task under the campaign's rules. |
-| AUTO-03 | `(chat_id, source_message_id)` is unique. |
-| AUTO-04 | Budget exhaustion pauses the auto campaign and notifies the owner. |
-| AUTO-05 | Post deletion/unavailability follows a documented close/pause policy. |
+| AUTO-01 | Owner connects a public channel (public username required) where the bot is a member. Selection uses `KeyboardButtonRequestChat` (`chat_is_created=true`, `bot_is_member=true`) and authenticated `ChatShared`. A bot already in the channel may bootstrap without a prior `my_chat_member`. Membership loss disables ingestion, pauses affected auto campaigns/tasks, and never auto-resumes; the owner must reconnect and explicitly resume. |
+| AUTO-02 | Each new `channel_post` while the source and an active auto campaign are enabled is eligible for exactly one `view_post` task (`per_post_limit=1`) after durable ingestion and worker revalidation. Campaigns activate immediately after owner confirmation/funding; no schedules, intervals, or historical scanning. |
+| AUTO-03 | `(source_chat_id, source_message_id)` is unique and retained permanently; identities are never recycled. At most one active auto campaign per source channel is enforced by PostgreSQL; replacing it requires explicit owner action. |
+| AUTO-04 | Budget exhaustion does not pause the auto campaign. When completions reach the derived maximum, the campaign drains, closes, and refunds any spendable remainder once. Queue size (default 100 non-terminal rows per campaign) and deferral age (default 24h) bound work; at capacity new work is terminal `deferred_queue_full` with a compact tombstone and a rate-limited owner notice. Old-epoch work never processes after resume. |
+| AUTO-05 | `edited_channel_post` immediately blocks new Starts for the affected post/task and persists the edit revision; already-started attempts remain eligible under existing verification/expiry/settlement rules. Post deletion/unavailability follows the documented close/pause policy. |
 | AUTO-06 | No `getChatHistory`; historical posts use a manual link flow. |
 
 ---
