@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.auto_sources import source_username_is_safe
 from pr_point.application.campaign_finance import (
     CANCELLATION_PENDING,
     active_attempt_count,
@@ -865,7 +866,8 @@ class CampaignService:
         )
 
     async def _lock_active_attempts(self, campaign_id: int) -> None:
-        # Lock order matches settlement: attempt -> task -> campaign.
+        # Global lock order: Campaign -> Task -> TaskAttempt (tasks are locked
+        # before this call by ``_lock_tasks``).
         await self.session.execute(
             select(TaskAttempt.id)
             .join(Task, Task.id == TaskAttempt.task_id)
@@ -946,6 +948,7 @@ class CampaignService:
                 source is None
                 or not source.ingestion_enabled
                 or source.status is not AutoSourceStatus.ACTIVE
+                or not source_username_is_safe(source)
             ):
                 raise CampaignError("campaign_not_resumable")
             escrow = await self.ledger.get_or_create_account(
@@ -954,7 +957,10 @@ class CampaignService:
                 account_type=WalletAccountType.CAMPAIGN_ESCROW,
             )
             locked = await self.ledger.lock_accounts([escrow.id])
-            if locked[escrow.id].balance < campaign.gross_cost_per_completion:
+            if (
+                locked[escrow.id].balance < campaign.gross_cost_per_completion
+                and not await self._auto_reservation_pressure(campaign)
+            ):
                 raise CampaignError("insufficient_budget")
             await self._enable_auto_campaign(campaign.id)
             campaign.status = CampaignStatus.ACTIVE
@@ -963,13 +969,21 @@ class CampaignService:
             campaign.activated_at = campaign.activated_at or now
             await self.session.flush()
             return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
+        auto_campaign = await self._auto_campaign(campaign.id)
+        if auto_campaign is not None and not await self._auto_source_reconnected(campaign.id):
+            # An explicitly owner-paused auto campaign must still fail closed
+            # when its source became stale or lost membership while paused.
+            raise CampaignError("campaign_not_resumable")
         escrow = await self.ledger.get_or_create_account(
             owner_type=WalletOwnerType.CAMPAIGN,
             owner_id=campaign.id,
             account_type=WalletAccountType.CAMPAIGN_ESCROW,
         )
         locked = await self.ledger.lock_accounts([escrow.id])
-        if locked[escrow.id].balance < campaign.gross_cost_per_completion:
+        if locked[escrow.id].balance < campaign.gross_cost_per_completion and (
+            auto_campaign is None
+            or not await self._auto_reservation_pressure(campaign, auto_campaign)
+        ):
             raise CampaignError("insufficient_budget")
         for task in tasks:
             if task.status is TaskStatus.CANCELLED:
@@ -1028,6 +1042,27 @@ class CampaignService:
             and source.status is AutoSourceStatus.ACTIVE
             and source.ingestion_enabled
             and source.bot_is_member
+            and source_username_is_safe(source)
+        )
+
+    async def _auto_reservation_pressure(
+        self, campaign: Campaign, auto_campaign: AutoCampaign | None = None
+    ) -> bool:
+        """True when C < M and every remaining slot is already reserved."""
+        if auto_campaign is None:
+            auto_campaign = await self._auto_campaign(campaign.id)
+        if auto_campaign is None:
+            return False
+        completed = (
+            await self.session.execute(
+                select(func.coalesce(func.sum(Task.completed_count), 0)).where(
+                    Task.campaign_id == campaign.id
+                )
+            )
+        ).scalar_one()
+        active = await active_attempt_count(self.session, campaign.id)
+        return int(completed) < campaign.max_completions and (
+            int(completed) + int(active) >= campaign.max_completions
         )
 
     async def _enable_auto_campaign(self, campaign_id: int) -> None:
@@ -1102,6 +1137,7 @@ class CampaignService:
             }:
                 task.status = TaskStatus.CANCELLED
                 task.pause_reason = None
+                task.pause_detail = None
                 task.closed_at = now
         await self._disable_auto_campaign(campaign.id)
         refunded = await refund_unreserved_escrow(
@@ -1185,6 +1221,7 @@ class CampaignService:
             }:
                 task.status = TaskStatus.CANCELLED
                 task.pause_reason = None
+                task.pause_detail = None
                 task.closed_at = now
         await self._disable_auto_campaign(campaign.id)
         refunded = await refund_unreserved_escrow(

@@ -97,7 +97,7 @@ class SettlementService:
         verifier_result: dict[str, object],
         submission_id: int | None = None,
     ) -> SettlementOutcome:
-        attempt, task, campaign, auto_campaign = await self._lock_context(attempt_id)
+        user, attempt, task, campaign, auto_campaign = await self._lock_context(attempt_id)
         if attempt is None:
             raise SettlementError("attempt_not_found")
         if attempt.user_id != user_id:
@@ -129,6 +129,7 @@ class SettlementService:
                 attempt,
                 task=task,
                 campaign=campaign,
+                auto_campaign=auto_campaign,
                 status=AttemptStatus.EXPIRED,
                 failure_code="expired",
                 now=current,
@@ -151,6 +152,7 @@ class SettlementService:
                 attempt,
                 task=task,
                 campaign=campaign,
+                auto_campaign=auto_campaign,
                 status=AttemptStatus.FAILED,
                 failure_code="task_unavailable",
                 now=current,
@@ -162,19 +164,18 @@ class SettlementService:
                 attempt,
                 task=task,
                 campaign=campaign,
+                auto_campaign=auto_campaign,
                 status=AttemptStatus.FAILED,
                 failure_code="capacity_reached",
                 now=current,
             )
             return self._released_outcome(attempt)
 
-        # Lock the performer row so concurrent settlements cannot lose the
-        # completed-task increment or interleave the derived level update.
-        user = (
-            await self.session.execute(
-                select(User).where(User.id == attempt.user_id).with_for_update()
-            )
-        ).scalar_one_or_none()
+        # The performer row was already locked first by ``_lock_context`` in
+        # the documented global order, before the auto/campaign/task tiers, so
+        # concurrent settlements cannot lose the completed-task increment or
+        # interleave the derived level update and cannot deadlock with other
+        # User-locking flows.
         if user is None:
             raise SettlementError("attempt_owner_missing")
 
@@ -252,56 +253,83 @@ class SettlementService:
         task.completed_count += 1
         if task.completed_count >= task.max_completions:
             task.status = TaskStatus.COMPLETED
+            task.pause_reason = None
+            task.pause_detail = None
             task.closed_at = current
         user.completed_tasks_count += 1
         await refresh_user_level(self.session, user)
 
         if campaign.status is CampaignStatus.ACTIVE:
-            capacity_reached = (
-                await self._campaign_completed_total(campaign.id) >= campaign.max_completions
-                if auto_campaign is not None
-                else task.completed_count >= task.max_completions
-            )
-            escrow_low = locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion
             expired = campaign.expires_at is not None and campaign.expires_at <= current
-            if capacity_reached or escrow_low or expired:
-                campaign.status = CampaignStatus.DRAINING
-                campaign.draining_started_at = current
-                campaign.activated_at = campaign.activated_at or current
-                if auto_campaign is not None and auto_campaign.is_active:
-                    # D4/D8: a draining auto campaign never accepts new source
-                    # posts. Bumping the epoch invalidates any old work before the
-                    # asynchronous sweep reaches it.
-                    auto_campaign.is_active = False
-                    auto_campaign.queue_epoch += 1
-                if not await self._campaign_has_remaining_work(
-                    campaign.id, auto=auto_campaign is not None
-                ):
-                    campaign.status = CampaignStatus.COMPLETED
-                    campaign.draining_started_at = None
-                    campaign.closed_at = current
+            if auto_campaign is not None:
+                completed_total = await self._campaign_completed_total(campaign.id)
+                active_reservations = await self._campaign_active_reservation_count(campaign.id)
+                capacity_reached = completed_total >= campaign.max_completions
+                # C < M and C + A >= M: every remaining completion slot is
+                # already reserved by a live attempt. The low escrow balance is
+                # temporary reservation pressure, never permanent exhaustion:
+                # keep the campaign and AutoCampaign active and never advance
+                # the epoch. New Starts are already rejected by capacity checks
+                # and posts may defer under queue policy until a release.
+                reservation_pressure = (
+                    completed_total < campaign.max_completions
+                    and completed_total + active_reservations >= campaign.max_completions
+                )
+                escrow_short = (
+                    locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion
+                )
+                budget_exhausted = escrow_short and not reservation_pressure
+                if expired:
+                    # Preserve the explicit staged expiry drain: refund the
+                    # unreserved escrow now and finalize as EXPIRED once no
+                    # live reservation remains (never as COMPLETED unless the
+                    # normal capacity rule allows it).
+                    campaign.status = CampaignStatus.DRAINING
+                    campaign.draining_started_at = current
+                    campaign.activated_at = campaign.activated_at or current
+                    campaign.cancellation_requested_at = (
+                        campaign.cancellation_requested_at or current
+                    )
+                    campaign.pause_reason = None
+                    campaign.pause_detail = "expiry_pending"
+                    if auto_campaign.is_active:
+                        auto_campaign.is_active = False
+                        auto_campaign.queue_epoch += 1
+                    await self.session.flush()
+                    if await self._campaign_active_reservation_count(campaign.id) > 0:
+                        # Staged drain: unreserved escrow returns now while
+                        # live reservations keep their normal resolution rules;
+                        # the last release finalizes and refunds the remainder.
+                        await refund_unreserved_escrow(
+                            self.session,
+                            campaign,
+                            actor_user_id=campaign.owner_id,
+                            reason_code="expired",
+                        )
+                elif capacity_reached or budget_exhausted:
+                    campaign.status = CampaignStatus.DRAINING
+                    campaign.draining_started_at = current
+                    campaign.activated_at = campaign.activated_at or current
+                    if auto_campaign.is_active:
+                        # D4/D8: a capacity-draining auto campaign never
+                        # accepts new source posts. Bumping the epoch
+                        # invalidates old work before the async sweep.
+                        auto_campaign.is_active = False
+                        auto_campaign.queue_epoch += 1
+                    await self._maybe_finalize_capacity_drain(campaign, auto_campaign, current)
+            else:
+                capacity_reached = task.completed_count >= task.max_completions
+                escrow_low = locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion
+                if capacity_reached or escrow_low or expired:
+                    campaign.status = CampaignStatus.DRAINING
+                    campaign.draining_started_at = current
+                    campaign.activated_at = campaign.activated_at or current
+                    await self._maybe_finalize_capacity_drain(campaign, auto_campaign, current)
         elif (
             campaign.status is CampaignStatus.DRAINING
             and campaign.cancellation_requested_at is None
-            and not (
-                await self._campaign_has_remaining_work(campaign.id, auto=auto_campaign is not None)
-            )
         ):
-            campaign.status = CampaignStatus.COMPLETED
-            campaign.draining_started_at = None
-            campaign.closed_at = current
-
-        if campaign.status is CampaignStatus.COMPLETED and campaign.funding_seq > 0:
-            # D8: when C reaches M, the integer remainder ``B0 mod G`` is not
-            # spendable and must be refunded exactly once. Active reservations
-            # cannot exist here because the campaign closes only when none
-            # remain; a repeated call refunds zero and creates no ledger row.
-            await refund_unreserved_escrow(
-                self.session,
-                campaign,
-                actor_user_id=campaign.owner_id,
-                reason_code="completion_remainder",
-            )
+            await self._maybe_finalize_capacity_drain(campaign, auto_campaign, current)
 
         await maybe_finalize_cancellation(self.session, campaign, now=current)
 
@@ -356,7 +384,7 @@ class SettlementService:
     ) -> ReleaseOutcome:
         if status not in {AttemptStatus.FAILED, AttemptStatus.EXPIRED, AttemptStatus.CANCELLED}:
             raise SettlementError("release_status_invalid")
-        attempt, task, campaign, _auto_campaign = await self._lock_context(attempt_id)
+        _user, attempt, task, campaign, auto_campaign = await self._lock_context(attempt_id)
         if attempt is None:
             raise SettlementError("attempt_not_found")
         if user_id is not None and attempt.user_id != user_id:
@@ -373,10 +401,29 @@ class SettlementService:
             attempt,
             task=task,
             campaign=campaign,
+            auto_campaign=auto_campaign,
             status=status,
             failure_code=failure_code,
             now=current,
         )
+
+    async def lock_attempt_context(
+        self, attempt_id: int
+    ) -> tuple[
+        User | None,
+        TaskAttempt | None,
+        Task | None,
+        Campaign | None,
+        AutoCampaign | None,
+    ]:
+        """Acquire the full global lock order for an attempt before validation.
+
+        Public entry point for callers that must mutate or inspect an attempt
+        (nonce, reaction watermark, submission state) and later settle/release
+        in the same transaction. Locking the performer ``User`` first avoids
+        the reverse-order deadlock created by pre-locking ``TaskAttempt``.
+        """
+        return await self._lock_context(attempt_id)
 
     async def _read_attempt(self, attempt_id: int) -> TaskAttempt | None:
         return (
@@ -385,23 +432,43 @@ class SettlementService:
 
     async def _lock_context(
         self, attempt_id: int
-    ) -> tuple[TaskAttempt | None, Task | None, Campaign | None, AutoCampaign | None]:
-        """Lock in the global order: source -> auto campaign -> campaign -> task -> attempt.
+    ) -> tuple[
+        User | None,
+        TaskAttempt | None,
+        Task | None,
+        Campaign | None,
+        AutoCampaign | None,
+    ]:
+        """Lock in the global order: User -> source -> auto -> campaign -> task -> attempt.
 
-        Discovery is deliberately non-locking. A settlement may race an auto
-        campaign pause or edit; after locks are acquired the state is re-read and
-        the normal availability rules decide whether the attempt settles or is
-        released. No earlier-tier lock is taken after a later-tier lock.
+        Discovery is deliberately non-locking. The performer ``User`` row is
+        locked before any auto or campaign tier, matching the documented
+        global lock order. A settlement may race an auto campaign pause, edit,
+        or another User-locking flow; after locks are acquired the state is
+        re-read and the normal availability rules decide whether the attempt
+        settles or is released. No earlier-tier lock is taken after a later-tier
+        lock and attempt ownership/task linkage is revalidated after locking.
         """
         initial = await self._read_attempt(attempt_id)
         if initial is None:
-            return None, None, None, None
+            return None, None, None, None, None
         initial_task = (
             await self.session.execute(select(Task).where(Task.id == initial.task_id))
-        ).scalar_one()
+        ).scalar_one_or_none()
+        if initial_task is None:
+            raise SettlementError("attempt_task_changed")
         auto_campaign = (
             await self.session.execute(
                 select(AutoCampaign).where(AutoCampaign.campaign_id == initial_task.campaign_id)
+            )
+        ).scalar_one_or_none()
+        # Highest tier first: lock the performer row before any lower tier.
+        user = (
+            await self.session.execute(
+                select(User)
+                .where(User.id == initial.user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if auto_campaign is not None and auto_campaign.source_connection_id is not None:
@@ -430,7 +497,7 @@ class SettlementService:
         task = (
             await self.session.execute(
                 select(Task)
-                .where(Task.id == initial.task_id)
+                .where(Task.id == initial_task.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
@@ -443,9 +510,12 @@ class SettlementService:
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-        if attempt is not None and attempt.task_id != task.id:
-            raise SettlementError("attempt_task_changed")
-        return attempt, task, campaign, auto_campaign
+        if attempt is not None:
+            if attempt.task_id != task.id:
+                raise SettlementError("attempt_task_changed")
+            if attempt.user_id != initial.user_id:
+                raise SettlementError("attempt_owner_changed")
+        return user, attempt, task, campaign, auto_campaign
 
     async def _release_locked(
         self,
@@ -453,6 +523,7 @@ class SettlementService:
         *,
         task: Task,
         campaign: Campaign,
+        auto_campaign: AutoCampaign | None,
         status: AttemptStatus,
         failure_code: str,
         now: datetime,
@@ -490,6 +561,15 @@ class SettlementService:
         attempt.status = status
         attempt.failure_code = failure_code
         attempt.closed_at = now
+
+        # A capacity-related drain (manual or auto) must reopen/finalize as
+        # soon as the last reservation resolves instead of remaining stuck in
+        # DRAINING. Explicit cancellation/expiry drains finalize below.
+        if (
+            campaign.status is CampaignStatus.DRAINING
+            and campaign.cancellation_requested_at is None
+        ):
+            await self._maybe_finalize_capacity_drain(campaign, auto_campaign, now)
 
         await maybe_finalize_cancellation(self.session, campaign, now=now)
 
@@ -544,6 +624,61 @@ class SettlementService:
                 )
             )
         ).scalar_one()
+
+    async def _campaign_active_reservation_count(self, campaign_id: int) -> int:
+        await self.session.flush()
+        return int(
+            (
+                await self.session.execute(
+                    select(func.count(TaskAttempt.id))
+                    .join(Task, Task.id == TaskAttempt.task_id)
+                    .where(
+                        Task.campaign_id == campaign_id,
+                        TaskAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+                    )
+                )
+            ).scalar_one()
+        )
+
+    async def _maybe_finalize_capacity_drain(
+        self,
+        campaign: Campaign,
+        auto_campaign: AutoCampaign | None,
+        now: datetime,
+    ) -> bool:
+        """Complete a non-cancellation drain once no live reservation remains.
+
+        A capacity-drained auto campaign only completes when ``C >= M``; a
+        temporary reservation-pressure campaign stays ACTIVE and never reaches
+        this helper. The integer remainder refund happens at most once.
+        """
+        if (
+            campaign.status is not CampaignStatus.DRAINING
+            or campaign.cancellation_requested_at is not None
+        ):
+            return False
+        await self.session.flush()
+        if auto_campaign is not None:
+            completed_total = await self._campaign_completed_total(campaign.id)
+            if completed_total < campaign.max_completions:
+                return False
+        if await self._campaign_has_remaining_work(campaign.id, auto=auto_campaign is not None):
+            return False
+        campaign.status = CampaignStatus.COMPLETED
+        campaign.draining_started_at = None
+        campaign.closed_at = now
+        if campaign.funding_seq > 0:
+            # D8: when C reaches M, the integer remainder ``B0 mod G`` is not
+            # spendable and is refunded exactly once. A repeated call refunds
+            # zero because the campaign is no longer DRAINING.
+            await refund_unreserved_escrow(
+                self.session,
+                campaign,
+                actor_user_id=campaign.owner_id,
+                reason_code="completion_remainder",
+            )
+        await self.session.flush()
+        return True
 
     async def _campaign_has_remaining_work(self, campaign_id: int, *, auto: bool = False) -> bool:
         """True while any reservation or usable capacity remains in the campaign.

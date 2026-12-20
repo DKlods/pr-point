@@ -27,7 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pr_point.application.auto_sources import (
     AutoSourceService,
     lock_source_for_update,
+    mark_source_username_stale,
     valid_public_username,
+    verified_source_username,
 )
 from pr_point.application.chat_access import BotAccessUpdate, handle_bot_access_change
 from pr_point.application.outbox import enqueue_notification
@@ -161,6 +163,12 @@ async def ingest_channel_post(
     connection = await lock_source_for_update(session, event.chat_id)
     if connection is None:
         return None
+    if connection.username_stale:
+        # New work stays blocked until the owner explicitly re-verifies the
+        # canonical chat id through a fresh ChatShared selection. Retain the
+        # canonical (chat_id, message_id) identity so a redelivery after
+        # re-verification can never turn this post into a task.
+        return await _retain_skipped_tombstone(session, connection, event)
     if (
         connection.status is not AutoSourceStatus.ACTIVE
         or not connection.ingestion_enabled
@@ -168,7 +176,31 @@ async def ingest_channel_post(
     ):
         return None
 
-    username = valid_public_username(event.chat_username) or connection.username
+    # Never fall back to the stored username. The post's public username must
+    # still match the owner-verified snapshot; a missing or changed username is
+    # an identity change, not a harmless omission.
+    observed_username = valid_public_username(event.chat_username)
+    verified_username = verified_source_username(connection)
+    if (
+        observed_username is None
+        or verified_username is None
+        or observed_username.lower() != verified_username.lower()
+    ):
+        await mark_source_username_stale(
+            session,
+            connection,
+            observed_username=observed_username,
+        )
+        # Retain the canonical (chat_id, message_id) identity as a tombstone so
+        # a later redelivery can never turn this post into a task.
+        return await _retain_skipped_tombstone(
+            session,
+            connection,
+            event,
+            source_username=observed_username,
+        )
+
+    username = observed_username
     auto_campaign = (
         await session.execute(
             select(AutoCampaign)
@@ -265,6 +297,52 @@ async def ingest_channel_post(
     return post
 
 
+async def _retain_skipped_tombstone(
+    session: AsyncSession,
+    connection: AutoSourceConnection,
+    event: ChannelPostEvent,
+    *,
+    source_username: str | None = None,
+) -> AutoSourcePost:
+    """Store the canonical post identity without creating any work.
+
+    Used for missing/changed usernames and for posts observed while the source
+    is stale. A redelivery after later re-verification therefore observes the
+    existing identity and cannot become a fresh task.
+    """
+    moment = datetime.now(UTC)
+    observed = (
+        source_username
+        if source_username is not None
+        else valid_public_username(event.chat_username)
+    )
+    await session.execute(
+        pg_insert(AutoSourcePost)
+        .values(
+            source_connection_id=connection.id,
+            source_chat_id=event.chat_id,
+            source_message_id=event.message_id,
+            source_username=observed,
+            source_url=None,
+            revision=1,
+            status=AutoPostStatus.SKIPPED,
+            first_seen_at=moment,
+            last_seen_at=moment,
+        )
+        .on_conflict_do_nothing(index_elements=["source_chat_id", "source_message_id"])
+    )
+    post = (
+        await session.execute(
+            select(AutoSourcePost).where(
+                AutoSourcePost.source_chat_id == event.chat_id,
+                AutoSourcePost.source_message_id == event.message_id,
+            )
+        )
+    ).scalar_one()
+    post.last_seen_at = moment
+    return post
+
+
 async def self_notice_capacity(
     session: AsyncSession, auto_campaign: AutoCampaign, moment: datetime
 ) -> None:
@@ -311,6 +389,20 @@ async def ingest_edited_channel_post(
     connection = await lock_source_for_update(session, event.chat_id)
     if connection is None:
         return None
+    observed_username = valid_public_username(event.chat_username)
+    verified_username = verified_source_username(connection)
+    if (
+        observed_username is None
+        or verified_username is None
+        or observed_username.lower() != verified_username.lower()
+    ):
+        # An edit carrying a missing or changed channel username marks the
+        # source stale and stops new work. Existing attempts remain settleable.
+        await mark_source_username_stale(
+            session,
+            connection,
+            observed_username=observed_username,
+        )
     post_initial = (
         await session.execute(
             select(AutoSourcePost.id).where(
@@ -431,6 +523,8 @@ async def ingest_edited_channel_post(
             # the post revision check in the Start path and catalogue.
             continue
         task.status = TaskStatus.CANCELLED
+        task.pause_reason = None
+        task.pause_detail = None
         task.closed_at = moment
         owner = await session.get(User, campaign.owner_id)
         if owner is not None:

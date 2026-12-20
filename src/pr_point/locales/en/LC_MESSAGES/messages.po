@@ -2419,3 +2419,72 @@ msgstr "The auto campaign #{campaign_id} queue is full. Skipped posts: {dropped}
 
 msgid "notify.auto_post.edited"
 msgstr "A post in auto campaign #{campaign_id} was edited; new starts for it are blocked."
+
+msgid "advertise.auto.status.username_stale"
+msgstr "channel needs re-verification"
+
+msgid "advertise.auto.source_stale_hint"
+msgstr "The channel username changed or is missing. New posts are not accepted, and new tasks and Starts are blocked. Press ?Add channel? and select the same channel again to confirm its current username."
+
+msgid "advertise.auto.wizard.expiry"
+msgstr "Enter the campaign expiry in days (1 to 365), or press Skip:"
+
+msgid "advertise.auto.wizard.expiry_invalid"
+msgstr "Enter a whole number of days from 1 to 365, or press Skip:"
+
+msgid "advertise.auto.wizard.premium"
+msgstr "Show this campaign's tasks to Premium users only?"
+
+msgid "advertise.auto.premium.yes"
+msgstr "Premium only"
+
+msgid "advertise.auto.premium.no"
+msgstr "All users"
+
+msgid "advertise.auto.wizard.countries"
+msgstr "Enter country codes separated by commas or spaces (for example, RU, KZ), or press Skip for all countries:"
+
+msgid "advertise.auto.wizard.countries_invalid"
+msgstr "Enter valid country codes (at most 20), or press Skip:"
+
+msgid "advertise.auto.preview.expires"
+msgstr "Expires: {expires}"
+
+msgid "advertise.auto.preview.expires_value"
+msgstr "in {days} days"
+
+msgid "advertise.auto.preview.expires_none"
+msgstr "no expiry"
+
+msgid "advertise.auto.preview.countries"
+msgstr "Countries: {countries}"
+
+msgid "advertise.auto.preview.premium"
+msgstr "Premium only: {value}"
+
+msgid "advertise.auto.error.source_username_stale"
+msgstr "The channel username is not verified. Reconnect the channel to confirm its current username."
+
+msgid "advertise.auto.error.invalid_expiry"
+msgstr "Invalid campaign expiry."
+
+msgid "advertise.auto.error.countries_invalid"
+msgstr "Invalid country targeting."
+
+msgid "advertise.auto.error.invalid_locale"
+msgstr "Invalid content locale."
+
+msgid "advertise.auto.error.retention_invalid"
+msgstr "Invalid retention period."
+
+msgid "advertise.auto.error.invalid_creation_key"
+msgstr "Invalid campaign creation key."
+
+msgid "advertise.auto.error.campaign_conflict"
+msgstr "A campaign with this creation key already exists."
+
+msgid "notify.auto_source.username_changed"
+msgstr "The auto-posting channel username changed or is unavailable (observed: @{username}, chat {chat_id}). New post reception and new tasks are stopped; already-started attempts can still finish. Press ?Add channel? and select the same channel to confirm its current username."
+
+msgid "notify.auto_source.reverified"
+msgstr "Channel @{username} (chat {chat_id}) is verified again. New posts and tasks are available again after an explicit campaign resume."

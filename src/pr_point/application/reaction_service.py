@@ -326,15 +326,16 @@ class ReactionService:
         )
 
     async def _lock_attempt(self, task_id: int, telegram_user_id: int) -> TaskAttempt | None:
-        """Row-lock the newest active attempt for this task and user.
+        """Lock the newest active attempt for this task and user in global order.
 
-        ``populate_existing`` refreshes the in-session instance after the lock is
-        granted, so a concurrent handler sees the ordering watermark written by
-        the transaction that held the row before it.
+        Discovery is non-locking; ``lock_attempt_context`` then acquires the
+        documented order (``User -> source -> auto campaign -> campaign ->
+        task -> attempt``) and refreshes the instance so the ordering watermark
+        written by the previous lock holder is visible before it is mutated.
         """
-        return (
+        attempt_id = (
             await self.session.execute(
-                select(TaskAttempt)
+                select(TaskAttempt.id)
                 .join(User, User.id == TaskAttempt.user_id)
                 .where(
                     TaskAttempt.task_id == task_id,
@@ -343,10 +344,22 @@ class ReactionService:
                 )
                 .order_by(TaskAttempt.id.desc())
                 .limit(1)
-                .with_for_update(of=TaskAttempt)
-                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
+        if attempt_id is None:
+            return None
+        settlement = SettlementService(self.session, clock=self.clock)
+        user, attempt, task, _campaign, _auto = await settlement.lock_attempt_context(attempt_id)
+        if attempt is None or user is None or task is None:
+            return None
+        if (
+            attempt.task_id != task_id
+            or attempt.user_id != user.id
+            or user.telegram_id != telegram_user_id
+            or attempt.status not in ACTIVE_ATTEMPT_STATUSES
+        ):
+            return None
+        return attempt
 
 
 __all__ = ["ReactionEvent", "ReactionHandleResult", "ReactionService"]

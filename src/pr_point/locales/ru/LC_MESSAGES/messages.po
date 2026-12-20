@@ -2419,3 +2419,72 @@ msgstr "Очередь автокампании #{campaign_id} заполнен�
 
 msgid "notify.auto_post.edited"
 msgstr "Пост в автокампании #{campaign_id} изменён; новые старты по нему заблокированы."
+
+msgid "advertise.auto.status.username_stale"
+msgstr "канал нужно проверить заново"
+
+msgid "advertise.auto.source_stale_hint"
+msgstr "Имя пользователя канала изменилось или отсутствует. Новые посты не принимаются, а новые задачи и старты заблокированы. Нажмите «Добавить канал» и выберите тот же канал снова, чтобы подтвердить его текущее имя пользователя."
+
+msgid "advertise.auto.wizard.expiry"
+msgstr "Введите срок действия кампании в днях (от 1 до 365) или нажмите «Пропустить»:"
+
+msgid "advertise.auto.wizard.expiry_invalid"
+msgstr "Введите целое число дней от 1 до 365 или нажмите «Пропустить»:"
+
+msgid "advertise.auto.wizard.premium"
+msgstr "Показывать задачи этой кампании только Premium-пользователям?"
+
+msgid "advertise.auto.premium.yes"
+msgstr "Только Premium"
+
+msgid "advertise.auto.premium.no"
+msgstr "Все пользователи"
+
+msgid "advertise.auto.wizard.countries"
+msgstr "Введите коды стран через запятую или пробел (например, RU, KZ) или нажмите «Пропустить» для всех стран:"
+
+msgid "advertise.auto.wizard.countries_invalid"
+msgstr "Введите корректные коды стран (не более 20) или нажмите «Пропустить»:"
+
+msgid "advertise.auto.preview.expires"
+msgstr "Срок действия: {expires}"
+
+msgid "advertise.auto.preview.expires_value"
+msgstr "через {days} дн."
+
+msgid "advertise.auto.preview.expires_none"
+msgstr "без срока действия"
+
+msgid "advertise.auto.preview.countries"
+msgstr "Страны: {countries}"
+
+msgid "advertise.auto.preview.premium"
+msgstr "Только Premium: {value}"
+
+msgid "advertise.auto.error.source_username_stale"
+msgstr "Имя пользователя канала не подтверждено. Подключите канал заново, чтобы подтвердить его текущее имя пользователя."
+
+msgid "advertise.auto.error.invalid_expiry"
+msgstr "Некорректный срок действия кампании."
+
+msgid "advertise.auto.error.countries_invalid"
+msgstr "Некорректные страны таргетинга."
+
+msgid "advertise.auto.error.invalid_locale"
+msgstr "Некорректный язык контента."
+
+msgid "advertise.auto.error.retention_invalid"
+msgstr "Некорректный срок удержания."
+
+msgid "advertise.auto.error.invalid_creation_key"
+msgstr "Некорректный ключ создания кампании."
+
+msgid "advertise.auto.error.campaign_conflict"
+msgstr "Кампания с таким ключом создания уже существует."
+
+msgid "notify.auto_source.username_changed"
+msgstr "Имя пользователя канала автопостинга изменилось или недоступно (наблюдается: @{username}, чат {chat_id}). Приём новых постов и создание новых задач остановлены; уже начатые попытки можно завершить. Нажмите «Добавить канал» и выберите тот же канал, чтобы подтвердить его текущее имя пользователя."
+
+msgid "notify.auto_source.reverified"
+msgstr "Канал @{username} (чат {chat_id}) снова подтверждён. Новые посты и задачи снова доступны после явного возобновления кампании."

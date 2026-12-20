@@ -309,6 +309,18 @@ class AutoSourceConnection(Base, TimestampMixin):
     )
     telegram_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
     username: Mapped[str] = mapped_column(Text, nullable=False)
+    # The public username that was last explicitly verified by the owner for
+    # this canonical ``telegram_chat_id``. ``username`` is kept for the current
+    # displayed value, while ``verified_username`` is the identity snapshot new
+    # task URLs may be built from. A missing or changed observed username marks
+    # ``username_stale`` and blocks new ingestion until re-verification.
+    verified_username: Mapped[str | None] = mapped_column(Text, nullable=True)
+    username_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    username_stale: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[AutoSourceStatus] = mapped_column(
         enum_type(AutoSourceStatus, "auto_source_status"),
@@ -333,6 +345,10 @@ class AutoSourceConnection(Base, TimestampMixin):
 
     __table_args__ = (
         CheckConstraint("username ~ '^[A-Za-z0-9_]{4,32}$'", name="username_format"),
+        CheckConstraint(
+            "verified_username IS NULL OR verified_username ~ '^[A-Za-z0-9_]{4,32}$'",
+            name="verified_username_format",
+        ),
         CheckConstraint("telegram_chat_id < 0", name="chat_id_negative"),
         Index("ix_auto_sources_owner_status", "owner_id", "status"),
         Index("ix_auto_sources_ingestion", "ingestion_enabled", "status"),

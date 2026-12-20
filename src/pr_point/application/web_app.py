@@ -550,14 +550,16 @@ class WebAppService:
         return WebAppConfirmationResult(attempt.id, task.id, settlement, user.id)
 
     async def _lock_attempt(self, attempt_id: int) -> TaskAttempt | None:
-        return (
-            await self.session.execute(
-                select(TaskAttempt)
-                .where(TaskAttempt.id == attempt_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        """Lock the attempt in the documented global lock order.
+
+        The helper locks the performer ``User`` before the source/auto/campaign/
+        task/attempt tiers, so nonce validation and ``verifier_payload`` mutation
+        never invert the order later used by settlement or release.
+        """
+        _user, attempt, _task, _campaign, _auto = await SettlementService(
+            self.session, clock=self.clock
+        ).lock_attempt_context(attempt_id)
+        return attempt
 
 
 def _expired_outcome(attempt: TaskAttempt) -> SettlementOutcome:

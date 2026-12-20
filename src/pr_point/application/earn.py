@@ -12,6 +12,7 @@ from sqlalchemy import and_, false, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.auto_sources import source_username_is_safe
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.nonces import new_web_app_nonce
 from pr_point.application.reactions import (
@@ -366,6 +367,15 @@ def post_message_id(value: str | None) -> int | None:
     return int(match.group(2)) if match is not None else None
 
 
+def post_url_username(value: str | None) -> str | None:
+    """Extract the public username embedded in a validated post URL."""
+    safe = safe_post_url(value)
+    if safe is None:
+        return None
+    match = _POST_PATH_RE.match(urlsplit(safe).path)
+    return match.group(1) if match is not None else None
+
+
 def category_for(task_type: TaskType) -> str:
     if task_type is TaskType.SUBSCRIBE_CHANNEL:
         return "channel"
@@ -521,6 +531,36 @@ class EarnService:
             if user.country_code
             else false()
         )
+        auto_identity_safe = or_(
+            Task.source_post_id.is_(None),
+            select(AutoSourceConnection.id)
+            .join(
+                AutoCampaign,
+                AutoCampaign.source_connection_id == AutoSourceConnection.id,
+            )
+            .where(
+                AutoCampaign.campaign_id == Campaign.id,
+                AutoSourceConnection.username_stale.is_(False),
+                AutoSourceConnection.status == AutoSourceStatus.ACTIVE,
+                AutoSourceConnection.ingestion_enabled.is_(True),
+                AutoSourceConnection.bot_is_member.is_(True),
+                AutoSourceConnection.verified_username.is_not(None),
+                func.lower(AutoSourceConnection.username)
+                == func.lower(AutoSourceConnection.verified_username),
+                # A task URL snapshot must still match the owner-verified
+                # username; a rename never silently rewrites old task URLs.
+                func.lower(func.coalesce(Task.target_url, ""))
+                == func.lower(
+                    func.concat(
+                        "https://t.me/",
+                        AutoSourceConnection.verified_username,
+                        "/",
+                        Task.source_message_id,
+                    )
+                ),
+            )
+            .exists(),
+        )
         conditions = [
             Task.task_type == task_type,
             Task.status == TaskStatus.ACTIVE,
@@ -532,6 +572,7 @@ class EarnService:
             Task.completed_count + active_attempt_count < Task.max_completions,
             escrow_balance >= Campaign.gross_cost_per_completion,
             or_(~has_countries, country_matches),
+            auto_identity_safe,
             # An edited source post must disappear from the catalogue immediately,
             # even while already-started attempts are still allowed to settle.
             or_(
@@ -677,6 +718,7 @@ class EarnService:
         ).all()
         campaign_ids = [campaign.id for _, campaign in rows]
         task_ids = [task.id for task, _ in rows]
+        sources = await self._auto_sources_for_campaigns(campaign_ids)
         countries: dict[int, list[str]] = {}
         if campaign_ids:
             for campaign_id, code in (
@@ -713,6 +755,10 @@ class EarnService:
                 attempts.get(task.id),
                 current,
                 submissions.get(attempts[task.id].id) if task.id in attempts else None,
+                source_safe=self._auto_task_identity_safe(task, sources.get(campaign.id)),
+                source_ready=(
+                    task.source_post_id is None or self._auto_source_ready(sources.get(campaign.id))
+                ),
             )
             for task, campaign in rows
         )
@@ -739,15 +785,19 @@ class EarnService:
         attempt: TaskAttempt | None,
         now: datetime,
         submission_status: str | None = None,
+        *,
+        source_safe: bool = True,
+        source_ready: bool = True,
     ) -> EarnTaskCard:
         category = category_for(task.task_type)
         reward = reward_for(campaign.gross_cost_per_completion, campaign.fee_rate_bps)
         is_view_post = category == "view_post"
-        target_url = category_target_url(task, campaign, category)
-        target_ready = True
+        target_url = category_target_url(task, campaign, category) if source_safe else None
+        target_ready = source_safe
         if is_view_post:
             target_ready = (
-                target_url is not None
+                target_ready
+                and target_url is not None
                 and campaign.verification_mode is VerifierMode.TIMED_CONFIRMATION
                 and task.verifier_mode is VerifierMode.TIMED_CONFIRMATION
             )
@@ -765,12 +815,21 @@ class EarnService:
             ) is None:
                 target_ready = False
         elif category == "bot_action":
-            target_ready = task.verifier_mode is VerifierMode.MANUAL and target_url is not None
+            target_ready = (
+                target_ready
+                and task.verifier_mode is VerifierMode.MANUAL
+                and target_url is not None
+            )
         elif category == "web_app":
-            target_ready = target_url is not None and task.verifier_mode in {
-                VerifierMode.MANUAL,
-                VerifierMode.WEB_APP,
-            }
+            target_ready = (
+                target_ready
+                and target_url is not None
+                and task.verifier_mode
+                in {
+                    VerifierMode.MANUAL,
+                    VerifierMode.WEB_APP,
+                }
+            )
             if task.verifier_mode is VerifierMode.WEB_APP:
                 target_ready = (
                     target_ready
@@ -779,9 +838,10 @@ class EarnService:
                     and self.web_app_attestation_configured
                 )
         elif category == "premium_boost":
-            target_ready = (
-                campaign.target_chat_id or task.target_chat_id
-            ) is not None and task.verifier_mode in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}
+            target_ready = target_ready and (
+                (campaign.target_chat_id or task.target_chat_id) is not None
+                and task.verifier_mode in {VerifierMode.AUTOMATIC, VerifierMode.MANUAL}
+            )
         view_delay = None
         view_remaining = None
         if is_view_post:
@@ -807,7 +867,9 @@ class EarnService:
             if attempt is not None and attempt.confirm_after is not None:
                 view_remaining = max(0, math.ceil((attempt.confirm_after - now).total_seconds()))
         can_start = (
-            task.status is TaskStatus.ACTIVE
+            source_safe
+            and source_ready
+            and task.status is TaskStatus.ACTIVE
             and campaign.status is CampaignStatus.ACTIVE
             and attempt is None
             and target_ready
@@ -893,6 +955,11 @@ class EarnService:
             [attempt.id] if attempt is not None else []
         )
         current = await self.clock.now(self.session)
+        source = (
+            await self._auto_source_for_campaign(campaign.id)
+            if task.source_post_id is not None
+            else None
+        )
         return self._card(
             task,
             campaign,
@@ -900,6 +967,8 @@ class EarnService:
             attempt,
             current,
             submissions.get(attempt.id) if attempt is not None else None,
+            source_safe=self._auto_task_identity_safe(task, source),
+            source_ready=(task.source_post_id is None or self._auto_source_ready(source)),
         )
 
     async def _validate_common(
@@ -922,6 +991,13 @@ class EarnService:
             raise UserNotEligibleError("owner cannot perform own task")
         if campaign.expires_at is not None and campaign.expires_at <= now:
             raise TaskNotAvailableError("campaign expired")
+        source: AutoSourceConnection | None = None
+        if task.source_post_id is not None:
+            source = await self._auto_source_for_campaign(campaign.id)
+            if not self._auto_source_ready(source):
+                raise TaskNotAvailableError("source is unavailable")
+            if not self._auto_task_identity_safe(task, source):
+                raise TaskNotAvailableError("source username is not verified")
         if check_capacity:
             active = (
                 await self.session.execute(
@@ -933,8 +1009,18 @@ class EarnService:
             ).scalar_one()
             if task.completed_count + active >= task.max_completions:
                 raise CampaignExhaustedError("task capacity reached")
-            if task.source_post_id is not None and await self._auto_capacity_reached(campaign):
-                raise CampaignExhaustedError("campaign capacity reached")
+            if task.source_post_id is not None:
+                completed_total, active_reservations = await self._auto_campaign_usage(campaign)
+                if completed_total >= campaign.max_completions:
+                    raise CampaignExhaustedError("campaign capacity reached")
+                if (
+                    completed_total < campaign.max_completions
+                    and completed_total + active_reservations >= campaign.max_completions
+                ):
+                    # Temporary reservation pressure: every remaining slot is
+                    # already reserved by a live attempt. Reject this new Start
+                    # without declaring permanent exhaustion or mutating state.
+                    raise TaskNotAvailableError("reservation pressure")
             escrow_balance = (
                 await self.session.execute(
                     select(func.coalesce(WalletAccount.balance, 0)).where(
@@ -1123,6 +1209,12 @@ class EarnService:
             state = (attempt.verifier_payload or {}).get("web_app")
             if isinstance(state, dict) and isinstance(state.get("nonce"), str):
                 web_app_nonce = state["nonce"]
+        source = (
+            await self._auto_source_for_campaign(campaign.id)
+            if task.source_post_id is not None
+            else None
+        )
+        identity_safe = self._auto_task_identity_safe(task, source)
         return AttemptContext(
             attempt_id=attempt.id,
             task_id=task.id,
@@ -1131,7 +1223,7 @@ class EarnService:
             category=category,
             chat_id=chat_id,
             title=_target_label(task, campaign),
-            target_url=category_target_url(task, campaign, category),
+            target_url=(category_target_url(task, campaign, category) if identity_safe else None),
             expires_at=attempt.expires_at,
             status=attempt.status.value,
             confirm_after=attempt.confirm_after,
@@ -1161,29 +1253,81 @@ class EarnService:
         return escrow
 
     async def _auto_capacity_reached(self, campaign: Campaign) -> bool:
-        """Campaign-wide capacity check for auto campaigns.
+        """Permanent auto-campaign exhaustion: ``C >= M``.
 
-        Auto campaigns create one task per source post with ``per_post_limit=1``,
-        so task-level capacity is not the campaign limit. The bound is the total
-        completions plus live reservations across all tasks.
+        Temporary reservation pressure (``C < M`` and ``C + A >= M``) is not
+        exhaustion; callers use ``_auto_campaign_usage`` to distinguish them.
         """
-        used = (
+        completed_total, _active = await self._auto_campaign_usage(campaign)
+        return completed_total >= campaign.max_completions
+
+    async def _auto_campaign_usage(self, campaign: Campaign) -> tuple[int, int]:
+        """Return campaign-wide ``(C, A)``: completions and live reservations."""
+        completed_total = (
             await self.session.execute(
-                select(
-                    func.coalesce(func.sum(Task.completed_count), 0) + func.count(TaskAttempt.id)
+                select(func.coalesce(func.sum(Task.completed_count), 0)).where(
+                    Task.campaign_id == campaign.id
                 )
-                .select_from(Task)
-                .outerjoin(
-                    TaskAttempt,
-                    and_(
-                        TaskAttempt.task_id == Task.id,
-                        TaskAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
-                    ),
-                )
-                .where(Task.campaign_id == campaign.id)
             )
         ).scalar_one()
-        return int(used) >= campaign.max_completions
+        active_reservations = (
+            await self.session.execute(
+                select(func.count(TaskAttempt.id))
+                .join(Task, Task.id == TaskAttempt.task_id)
+                .where(
+                    Task.campaign_id == campaign.id,
+                    TaskAttempt.status.in_(ACTIVE_ATTEMPT_STATUSES),
+                )
+            )
+        ).scalar_one()
+        return int(completed_total), int(active_reservations)
+
+    async def _auto_sources_for_campaigns(
+        self, campaign_ids: list[int]
+    ) -> dict[int, AutoSourceConnection]:
+        if not campaign_ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(AutoCampaign.campaign_id, AutoSourceConnection)
+                .join(
+                    AutoSourceConnection,
+                    AutoSourceConnection.id == AutoCampaign.source_connection_id,
+                )
+                .where(AutoCampaign.campaign_id.in_(campaign_ids))
+            )
+        ).all()
+        return {int(campaign_id): source for campaign_id, source in rows}
+
+    async def _auto_source_for_campaign(self, campaign_id: int) -> AutoSourceConnection | None:
+        return (await self._auto_sources_for_campaigns([campaign_id])).get(campaign_id)
+
+    @staticmethod
+    def _auto_source_ready(source: AutoSourceConnection | None) -> bool:
+        return bool(
+            source is not None
+            and source.status is AutoSourceStatus.ACTIVE
+            and source.ingestion_enabled
+            and source.bot_is_member
+            and not source.username_stale
+        )
+
+    @staticmethod
+    def _auto_task_identity_safe(task: Task, source: AutoSourceConnection | None) -> bool:
+        """True when a task URL still matches the verified source identity.
+
+        Manual tasks have no source identity. For auto tasks the URL snapshot's
+        username must equal the owner-verified snapshot and the current stored
+        username; a rename never silently rewrites or reuses an old task URL.
+        """
+        if task.source_post_id is None:
+            return True
+        if source is None:
+            return False
+        task_username = post_url_username(task.target_url)
+        if task_username is None:
+            return False
+        return source_username_is_safe(source, task_username=task_username)
 
     async def _lock_auto_start_context(
         self, task_id: int, campaign_id: int
@@ -1202,12 +1346,16 @@ class EarnService:
         ).scalar_one_or_none()
         if auto_campaign is None:
             raise TaskNotAvailableError("auto campaign is missing")
+        source: AutoSourceConnection | None = None
         if auto_campaign.source_connection_id is not None:
-            await self.session.execute(
-                select(AutoSourceConnection.id)
-                .where(AutoSourceConnection.id == auto_campaign.source_connection_id)
-                .with_for_update()
-            )
+            source = (
+                await self.session.execute(
+                    select(AutoSourceConnection)
+                    .where(AutoSourceConnection.id == auto_campaign.source_connection_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
         locked_auto = (
             await self.session.execute(
                 select(AutoCampaign)
@@ -1265,14 +1413,12 @@ class EarnService:
         if task.source_chat_id != post.source_chat_id:
             raise TaskNotAvailableError("source identity mismatch")
         if locked_auto.source_connection_id is not None:
-            source = await self.session.get(AutoSourceConnection, locked_auto.source_connection_id)
-            if (
-                source is None
-                or source.status is not AutoSourceStatus.ACTIVE
-                or not source.ingestion_enabled
-                or not source.bot_is_member
-            ):
+            if not self._auto_source_ready(source):
                 raise TaskNotAvailableError("source is unavailable")
+            if not self._auto_task_identity_safe(task, source):
+                raise TaskNotAvailableError("source username is not verified")
+        elif task.source_post_id is not None:
+            raise TaskNotAvailableError("source is unavailable")
         if campaign.status is not CampaignStatus.ACTIVE:
             raise TaskNotAvailableError("campaign is not active")
         return task, campaign

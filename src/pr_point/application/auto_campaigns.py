@@ -19,6 +19,7 @@ from datetime import datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.auto_sources import source_username_is_safe
 from pr_point.application.campaigns import (
     CampaignActionResult,
     CampaignService,
@@ -181,6 +182,8 @@ class AutoCampaignService:
             raise AutoCampaignError("source_not_found")
         if source.status is not AutoSourceStatus.ACTIVE:
             raise AutoCampaignError("source_not_active")
+        if not source_username_is_safe(source):
+            raise AutoCampaignError("source_username_stale")
         if not source.ingestion_enabled or not source.bot_is_member:
             raise AutoCampaignError("source_unavailable")
 

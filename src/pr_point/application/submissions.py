@@ -148,9 +148,9 @@ class SubmissionService:
             # Never silently switch an automatically declared task to manual.
             raise SubmissionNotAllowedError("task_is_not_manual")
 
-        attempt = (
+        attempt_id = (
             await self.session.execute(
-                select(TaskAttempt)
+                select(TaskAttempt.id)
                 .where(
                     TaskAttempt.task_id == task.id,
                     TaskAttempt.user_id == user_id,
@@ -158,11 +158,18 @@ class SubmissionService:
                 )
                 .order_by(TaskAttempt.id.desc())
                 .limit(1)
-                .with_for_update()
-                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-        if attempt is None:
+        if attempt_id is None:
+            raise SubmissionError("attempt_not_found")
+        settlement = SettlementService(self.session, clock=self.clock)
+        user, attempt, locked_task, locked_campaign, _auto = await settlement.lock_attempt_context(
+            attempt_id
+        )
+        if attempt is None or user is None or locked_task is None or locked_campaign is None:
+            raise SubmissionError("attempt_not_found")
+        task, campaign = locked_task, locked_campaign
+        if task.id != task_id or attempt.task_id != task.id or attempt.user_id != user_id:
             raise SubmissionError("attempt_not_found")
 
         current = await self.clock.now(self.session)
@@ -187,7 +194,7 @@ class SubmissionService:
             raise SubmissionNotAllowedError("attempt_is_already_submitted")
 
         if attempt.expires_at <= current:
-            released = await SettlementService(self.session, clock=self.clock).release_attempt(
+            released = await settlement.release_attempt(
                 attempt.id,
                 status=AttemptStatus.EXPIRED,
                 failure_code="expired",
@@ -266,6 +273,21 @@ class SubmissionService:
         note: str | None = None,
         max_note_length: int = 500,
     ) -> ReviewOutcome:
+        initial_attempt_id = (
+            await self.session.execute(
+                select(TaskSubmission.attempt_id).where(TaskSubmission.id == submission_id)
+            )
+        ).scalar_one_or_none()
+        if initial_attempt_id is None:
+            raise SubmissionNotFoundError()
+        settlement = SettlementService(self.session, clock=self.clock)
+        _user, attempt, task, campaign, _auto = await settlement.lock_attempt_context(
+            initial_attempt_id
+        )
+        if attempt is None or task is None or campaign is None:
+            raise SubmissionError("submission_graph_missing")
+        # Child evidence is locked after the attempt, matching the documented
+        # User -> source -> auto -> campaign -> task -> attempt/evidence order.
         submission = (
             await self.session.execute(
                 select(TaskSubmission)
@@ -276,12 +298,7 @@ class SubmissionService:
         ).scalar_one_or_none()
         if submission is None:
             raise SubmissionNotFoundError()
-        attempt = await self.session.get(TaskAttempt, submission.attempt_id)
-        task = await self.session.get(Task, submission.task_id)
-        if attempt is None or task is None:
-            raise SubmissionError("submission_graph_missing")
-        campaign = await self.session.get(Campaign, task.campaign_id)
-        if campaign is None:
+        if submission.attempt_id != attempt.id or submission.task_id != task.id:
             raise SubmissionError("submission_graph_missing")
 
         reviewer = await self.session.get(User, reviewer_user_id)
@@ -317,7 +334,7 @@ class SubmissionService:
         submission.decision_note = clean_note
 
         if approve:
-            settlement = await SettlementService(self.session, clock=self.clock).settle_attempt(
+            settlement = await settlement.settle_attempt(
                 attempt.id,
                 user_id=attempt.user_id,
                 verifier_result={
@@ -345,7 +362,7 @@ class SubmissionService:
                 settlement=settlement,
             )
 
-        release = await SettlementService(self.session, clock=self.clock).release_attempt(
+        release = await settlement.release_attempt(
             attempt.id,
             status=AttemptStatus.FAILED,
             failure_code=f"manual_reject:{reason_code}",

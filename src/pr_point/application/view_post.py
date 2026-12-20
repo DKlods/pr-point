@@ -249,8 +249,9 @@ class ViewPostService:
 
     async def _lock_attempt(self, attempt_id: int) -> TaskAttempt | None:
         # Non-locking snapshot: authorization runs before the settlement service
-        # acquires the global source -> auto campaign -> campaign -> task ->
-        # attempt lock order. Settlement re-reads everything under those locks.
+        # acquires the global User -> source -> auto campaign -> campaign ->
+        # task -> attempt lock order. Settlement re-reads everything under
+        # those locks.
         return (
             await self.session.execute(select(TaskAttempt).where(TaskAttempt.id == attempt_id))
         ).scalar_one_or_none()

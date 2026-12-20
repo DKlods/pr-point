@@ -20,8 +20,10 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.auto_sources import source_username_is_safe
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.domain.enums import (
+    AttemptStatus,
     AutoPostStatus,
     AutoSourceStatus,
     AutoWorkStatus,
@@ -41,6 +43,7 @@ from pr_point.infrastructure.db.models.campaign import (
     Campaign,
     Task,
 )
+from pr_point.infrastructure.db.models.task_execution import TaskAttempt
 from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 
@@ -51,6 +54,12 @@ BACKOFF_BASE_SECONDS = 30
 BACKOFF_MAX_SECONDS = 3600
 DEFAULT_LEASE_SECONDS = 120
 BATCH_LIMIT = 50
+_ACTIVE_ATTEMPT_STATUSES = (
+    AttemptStatus.STARTED,
+    AttemptStatus.WAITING,
+    AttemptStatus.SUBMITTED,
+    AttemptStatus.PENDING_RETENTION,
+)
 
 
 def worker_identity() -> str:
@@ -203,22 +212,49 @@ async def process_work_item(
                 AutoWorkStatus.CANCELLED,
                 "source_unavailable",
             )
+        if source.username_stale or not source_username_is_safe(
+            source, task_username=post.source_username
+        ):
+            return await _terminal(
+                uow.session,
+                work,
+                moment,
+                AutoWorkStatus.CANCELLED,
+                "username_stale",
+            )
         if (moment - work.deferral_origin_at) > timedelta(hours=max_deferral_hours):
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.EXPIRED, "deferral_expired"
             )
 
-        capacity = (
+        completed_total = (
             await session.execute(
                 select(func.coalesce(func.sum(Task.completed_count), 0)).where(
                     Task.campaign_id == campaign.id
                 )
             )
         ).scalar_one()
-        if int(capacity) >= campaign.max_completions:
+        capacity = int(completed_total)
+        if capacity >= campaign.max_completions:
+            if auto.is_active:
+                # Permanent exhaustion: stop new ingestion/task creation and
+                # invalidate remaining queued work; live reservations still
+                # resolve before the campaign finalizes.
+                auto.is_active = False
+                auto.queue_epoch += 1
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.SKIPPED, "capacity_reached"
             )
+        active_reservations = (
+            await session.execute(
+                select(func.count(TaskAttempt.id))
+                .join(Task, Task.id == TaskAttempt.task_id)
+                .where(
+                    Task.campaign_id == campaign.id,
+                    TaskAttempt.status.in_(_ACTIVE_ATTEMPT_STATUSES),
+                )
+            )
+        ).scalar_one()
         escrow = (
             await session.execute(
                 select(WalletAccount).where(
@@ -229,7 +265,16 @@ async def process_work_item(
                 )
             )
         ).scalar_one_or_none()
-        if escrow is None or escrow.balance < campaign.gross_cost_per_completion:
+        escrow_low = escrow is None or escrow.balance < campaign.gross_cost_per_completion
+        if int(active_reservations) and capacity + int(active_reservations) >= (
+            campaign.max_completions
+        ):
+            # C < M and C + A >= M: every remaining completion slot is already
+            # reserved by a live attempt. The low escrow balance is temporary
+            # reservation pressure, not permanent exhaustion. Defer under the
+            # bounded queue policy so capacity reopens after a release.
+            return await _defer(uow.session, work, moment, "reservation_pressure")
+        if escrow_low:
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.SKIPPED, "budget_unavailable"
             )
@@ -276,6 +321,28 @@ async def process_work_item(
             campaign.id,
         )
         return "task_created"
+
+
+async def _defer(
+    session: AsyncSession,
+    work: AutoCampaignWork,
+    moment: datetime,
+    failure_code: str,
+) -> str:
+    """Return a leased work item to the bounded queue under backoff.
+
+    Used for temporary reservation pressure: the campaign is healthy and the
+    post remains eligible once a live reservation is released. Bounded by
+    ``deferral_origin_at`` through the existing expiry sweep.
+    """
+    work.attempt_count += 1
+    work.status = AutoWorkStatus.PENDING
+    work.failure_code = failure_code
+    work.lease_owner = None
+    work.lease_expires_at = None
+    work.next_attempt_at = moment + _backoff(work.attempt_count)
+    await session.flush()
+    return "deferred"
 
 
 async def _terminal(
