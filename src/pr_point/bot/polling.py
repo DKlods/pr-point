@@ -45,6 +45,7 @@ from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 logger = logging.getLogger(__name__)
 
 POLL_ERROR_BACKOFF_SECONDS = 5.0
+LOCK_LIVENESS_INTERVAL_SECONDS = 0.5
 
 
 class PollingSingletonError(RuntimeError):
@@ -96,6 +97,8 @@ async def acquire_polling_singleton(
 
 
 async def _lock_is_alive(connection: AsyncConnection) -> bool:
+    if getattr(connection, "closed", False):
+        return False
     try:
         await connection.execute(text("SELECT 1"))
     except Exception:
@@ -216,6 +219,82 @@ def _payload_for_update(update: Any) -> dict[str, Any]:
     return result
 
 
+async def _lock_is_alive_serialized(connection: AsyncConnection, lock: asyncio.Lock) -> bool:
+    """Run one liveness probe at a time on the dedicated lock connection.
+
+    The monitor and the runner share one non-pooled ``AsyncConnection``; a
+    concurrent ``execute`` on the same connection would fail and look like a
+    spurious lock loss.
+    """
+    async with lock:
+        return await _lock_is_alive(connection)
+
+
+async def _monitor_lock_liveness(
+    connection: AsyncConnection,
+    lost_event: asyncio.Event,
+    *,
+    liveness_lock: asyncio.Lock,
+    interval: float = LOCK_LIVENESS_INTERVAL_SECONDS,
+) -> None:
+    """Signal lock loss even while the runner is blocked in ``getUpdates``."""
+    while not lost_event.is_set():
+        if not await _lock_is_alive_serialized(connection, liveness_lock):
+            lost_event.set()
+            return
+        try:
+            await asyncio.wait_for(lost_event.wait(), timeout=max(0.05, interval))
+        except TimeoutError:
+            continue
+
+
+async def _guarded_get_updates(
+    bot: Bot,
+    *,
+    offset: int | None,
+    settings,
+    lost_event: asyncio.Event,
+) -> list[Any]:
+    """Cancel ``getUpdates`` promptly when the lock-owning connection dies."""
+    update_task = asyncio.create_task(
+        bot.get_updates(
+            offset=offset,
+            timeout=settings.polling_timeout_seconds,
+            allowed_updates=list(settings.allowed_updates_list),
+        )
+    )
+    lost_task = asyncio.create_task(lost_event.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {update_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if lost_task in done and not update_task.done():
+            update_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await update_task
+            raise PollingLockLostError(
+                "polling singleton lock connection was lost during getUpdates"
+            )
+        if update_task not in done:
+            # The task ended concurrently; await its result/raise.
+            return await update_task
+        if lost_task in done:
+            return update_task.result()
+        return update_task.result()
+    finally:
+        lost_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await lost_task
+        if not update_task.done():
+            update_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await update_task
+        elif not update_task.cancelled():
+            # Retrieve any exception to avoid "never retrieved" warnings.
+            with contextlib.suppress(Exception):
+                update_task.exception()
+
+
 async def run_polling_runner(
     bot: Bot,
     dispatcher: Dispatcher,
@@ -230,28 +309,59 @@ async def run_polling_runner(
     """Poll until stopped; never advance the offset past a failed transaction."""
     bot_id = int(bot.id)
     offset: int | None = None
+    lost_event = asyncio.Event()
+    liveness_lock = asyncio.Lock()
+    monitor = asyncio.create_task(
+        _monitor_lock_liveness(lock_connection, lost_event, liveness_lock=liveness_lock)
+    )
     try:
         while not stop_event.is_set():
-            if not await _lock_is_alive(lock_connection):
+            if lost_event.is_set() or not await _lock_is_alive_serialized(
+                lock_connection, liveness_lock
+            ):
                 raise PollingLockLostError("polling singleton lock connection was lost")
             try:
-                updates = await bot.get_updates(
+                updates = await _guarded_get_updates(
+                    bot,
                     offset=offset,
-                    timeout=settings.polling_timeout_seconds,
-                    allowed_updates=list(settings.allowed_updates_list),
+                    settings=settings,
+                    lost_event=lost_event,
                 )
+            except PollingLockLostError:
+                raise
             except TelegramRetryAfter as exc:
                 logger.warning("polling.retry_after seconds=%s", exc.retry_after)
                 await _wait(stop_event, float(exc.retry_after))
+                if lost_event.is_set():
+                    raise PollingLockLostError(
+                        "polling singleton lock connection was lost"
+                    ) from None
                 continue
             except Exception:
                 logger.exception("polling.get_updates_failed")
                 await _wait(stop_event, POLL_ERROR_BACKOFF_SECONDS)
+                if lost_event.is_set():
+                    raise PollingLockLostError(
+                        "polling singleton lock connection was lost"
+                    ) from None
                 continue
+
+            # Revalidate immediately after getUpdates returns and before any
+            # batch member is processed or acknowledged.
+            if lost_event.is_set() or not await _lock_is_alive_serialized(
+                lock_connection, liveness_lock
+            ):
+                raise PollingLockLostError("polling singleton lock lost before processing batch")
 
             for update in updates:
                 update_type = update_type_of(update)
                 if update_type is not None:
+                    if lost_event.is_set() or not await _lock_is_alive_serialized(
+                        lock_connection, liveness_lock
+                    ):
+                        raise PollingLockLostError(
+                            "polling singleton lock lost before critical update"
+                        )
                     committed = await _process_critical_update(
                         session_factory=session_factory,
                         bot_id=bot_id,
@@ -263,6 +373,8 @@ async def run_polling_runner(
                         # Do not advance past an uncommitted critical update and
                         # do not process later updates from this batch.
                         await _wait(stop_event, POLL_ERROR_BACKOFF_SECONDS)
+                        if lost_event.is_set():
+                            raise PollingLockLostError("polling singleton lock connection was lost")
                         break
                 else:
                     # Best-effort path for unrelated updates. A handler failure
@@ -276,6 +388,9 @@ async def run_polling_runner(
                         )
                 offset = int(update.update_id) + 1
     finally:
+        monitor.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await monitor
         with contextlib.suppress(Exception):
             await lock_connection.execute(
                 text("SELECT pg_advisory_unlock(:key)"),
