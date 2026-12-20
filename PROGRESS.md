@@ -1616,3 +1616,40 @@ Added 11 deterministic test cases covering paused optional resource, optional `c
 - The owner UI exposes the minimal title/budget/gross flow; country/Premium/retention/expiry fields are supported by the service layer but not yet exposed in the Phase 12 screens.
 - No proactive campaign-expiry worker existed before Phase 12; auto expiry drains through a worker job and the existing settlement/release paths.
 - Phase 13 and Phase 14 have not been started.
+
+## 29. Phase 12 post-implementation corrective hardening (18–20 December 2026)
+
+**Status:** implemented locally and verified against real PostgreSQL and Redis; live Telegram staging not executed; Phase 13 and Phase 14 not started.
+
+**Baseline commit:** `08f19dbdf02e0e57cb0d51e5416b2c15b5f5a495`. The pass is additive/corrective; no Phase 12 history was rewritten.
+
+### 29.1 Corrections
+
+- **P0 settlement reservation pressure (ADR-123):** replaced bare `escrow_low` draining with reservation-aware states. Auto campaigns keep `ACTIVE` and `AutoCampaign.is_active = true` with no epoch bump while `C < M` and `C + A >= M`; new Starts are rejected temporarily and posts defer under queue policy. Permanent exhaustion `C >= M` deactivates the `AutoCampaign`, increments `queue_epoch`, completes only after all active reservations resolve, and refunds `B0 mod G` once. Expiry/cancellation drains retain explicit reasons and staged refunds. Releasing the final attempt of a capacity drain finalizes the campaign instead of leaving it stuck in `DRAINING`; repeated settlement/finalization never refunds twice. Preserves `R + E + F + C*G = B0`; completion is never inferred from `R < G`.
+- **P1 username identity safety (ADR-125, migration `a7d3e9b1c2f4`):** added `verified_username`, `username_verified_at`, and `username_stale` to `auto_source_connections`, backfilled from `username`. Ingestion never falls back to stored `username`; canonical identity is `(source_chat_id, source_message_id)`. A missing/changed username marks the source stale, disables ingestion, deactivates affected `AutoCampaign` rows with an epoch bump, cancels pending/processing work, pauses active campaigns/tasks, notifies the owner, and retains a skipped tombstone. Started attempts remain settleable; old task URLs are never rewritten, rendered, or accepted by Starts; explicit owner re-verification via `ChatShared` on the same canonical chat id restores the snapshot without auto-resume. Manual `view_post` is unchanged.
+- **P1 complete auto-campaign wizard:** exposes title, budget, gross cost per completion, derived `max_completions = floor(B0/G)`, optional expiry (1–365 days or skip), Premium-only, and countries, with preview and RU/EN localization; all fields flow into `AutoCampaignDraft`; stale/unsafe sources reject creation. Manual wizard preserved; no scheduling/custom text/retention controls.
+- **P1 polling liveness (ADR-121):** dedicated liveness monitor probes the lock-owning connection, serialized with runner probes; losing the lock cancels a blocked `getUpdates`, and the runner revalidates ownership after `getUpdates` returns and before each critical update. Lock loss never processes the returned batch, advances the offset, or silently reconnects; commit-before-ack/inbox dedup preserved.
+- **P1 settlement User lock order (ADR-121):** non-locking discovery, then `User -> source -> AutoCampaign -> Campaign -> Task -> TaskAttempt` with ownership/task revalidation; same order on release and in reaction/manual-submission/Web App callers via `lock_attempt_context`; `view_post` discovery stays non-locking. Owner-paused auto campaign resume now also fails closed when its source is stale/unavailable.
+- **Docs/localization/tests:** updated `PRODUCT_SPEC` (AUTO-01/03/04/07), `ARCHITECTURE`, `DECISIONS` (ADR-121–123, ADR-125), `TELEGRAM_LIMITATIONS`, `DATA_MODEL`, `STATE_FLOWS`; added `tests/test_auto_channels_ui.py` (16 tests) and expanded `tests/test_phase12_auto.py` to 31 tests; RU/EN catalogs recompiled.
+
+### 29.2 Validation (20 December 2026, Python 3.14.10, pinned dependencies)
+
+| Check | Result |
+|---|---|
+| Full `pytest -q` with real PostgreSQL / Redis | **604 passed** in 232.31 s |
+| Focused Phase 12 suite (`test_phase12_auto.py` + `test_auto_channels_ui.py`) repeated 3× | **47 passed** each run (26.85 s / 26.83 s / 27.23 s) |
+| Existing campaign/earn concurrency selection repeated 3× | **16 passed** each run (9.35 s / 9.70 s / 8.78 s) |
+| `tests/test_migration_postgres.py` (empty DB, upgrade head, roundtrip downgrade) | **1 passed** (26.20 s) |
+| Localization parity (`tests/test_locales.py`) | **17 passed** (0.14 s); RU/EN Babel compile (827 messages each) |
+| `alembic current` / `alembic check` | head `a7d3e9b1c2f4`; no new upgrade operations detected |
+| `ruff check src tests migrations` | passed |
+| `ruff format --check src tests migrations` | passed (129 files) |
+| Type checker | not configured in repository |
+
+### 29.3 Known limitations
+
+- Live Telegram staging (real bot receiving `channel_post`, `edited_channel_post`, `my_chat_member`, `ChatShared`, and long-poll `getUpdates` against Telegram) was **not executed**; no controlled bot/channel environment was available. All Telegram inputs and long-poll cancellation were simulated while PostgreSQL advisory locks/locking, constraints, inbox concurrency, and rollback were real.
+- The owner wizard now exposes expiry/countries/Premium-only; scheduling, custom instruction text beyond the campaign title, and retention remain unsupported in Phase 12 by design.
+- After an owner re-verifies a renamed channel and resumes a previously owner-paused campaign, old task rows may remain as paused/active historical rows with their old URL snapshot; the catalogue and Start-time identity gates keep them hidden and unstartable, and new tasks use the new verified username.
+- Budget exhaustion without capacity exhaustion (`C < M`, no active reservation, escrow below one gross cost) still drains/skips new work without a completion-capacity transition; auto completion remains restricted to `C >= M` as required.
+- Phase 13 and Phase 14 have not been started.

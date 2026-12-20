@@ -160,14 +160,14 @@ erDiagram
 |---|---|
 | Identity | `users`, `user_preferences`, `levels` |
 | Wallet/ledger | `wallet_accounts`, `ledger_transactions`, `ledger_entries` |
-| Campaigns | `campaigns`, `campaign_countries`, `tasks`, `auto_campaigns`, `auto_campaign_posts` |
+| Campaigns | `campaigns`, `campaign_countries`, `tasks`, `auto_source_connections`, `auto_source_requests`, `auto_source_posts`, `auto_campaigns`, `auto_campaign_work` |
 | Task execution | `task_attempts`, `task_submissions`, `task_completions`, `user_hidden_tasks` |
 | Cheques | `cheques`, `cheque_claims` |
 | Payments | `star_packages`, `star_orders`, `payment_events`, `fee_waivers` |
 | Referrals | `referral_rewards`, `referral_carries` |
 | ОП | `managed_chats`, `mandatory_subscription_configs`, `mandatory_subscription_items`, `mandatory_subscription_check_runs` |
 | Trust/safety | `reports`, `support_tickets`, `admin_audit_logs` |
-| Platform | `settings`, `setting_history`, `notification_outbox`, `processed_updates` |
+| Platform | `settings`, `setting_history`, `notification_outbox`, `processed_updates`, `telegram_update_inbox` |
 | Deferred | `quests`, `user_quest_progress` (not migrated in v1) |
 
 ---
@@ -667,42 +667,44 @@ INDEX (target_chat_id, target_message_id)
 
 Deletion policy: never delete a task with attempts/completions. Draft tasks with no activity may be deleted with their draft campaign. Otherwise archive via status.
 
-### 7.4 `auto_campaigns`
+### 7.4 `auto_source_connections`
+
+Owner-verified public channel source. This table is separate from `managed_chats` (administrator-verifier capability); reception requires bot membership only.
 
 | Column | Type | Constraints |
 |---|---|---|
 | `id` | `BIGINT` | PK, identity |
-| `campaign_id` | `BIGINT` | NOT NULL, UNIQUE, FK `campaigns(id)` `ON DELETE RESTRICT` |
-| `source_chat_id` | `BIGINT` | NOT NULL |
-| `is_active` | `BOOLEAN` | NOT NULL, default true |
-| `created_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
-| `updated_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
+| `owner_id` | `BIGINT` | NOT NULL, FK `users(id)` `ON DELETE RESTRICT` |
+| `telegram_chat_id` | `BIGINT` | NOT NULL, UNIQUE, `< 0` |
+| `username` | `TEXT` | NOT NULL, `^[A-Za-z0-9_]{4,32}$`; displayed/observed username |
+| `verified_username` | `TEXT` | Nullable, `^[A-Za-z0-9_]{4,32}$`; last owner-verified public username snapshot |
+| `username_verified_at` | `TIMESTAMPTZ` | Nullable; when the snapshot was last confirmed |
+| `username_stale` | `BOOLEAN` | NOT NULL, default false; blocks ingestion/new tasks until explicit re-verification |
+| `title` | `TEXT` | Nullable |
+| `status` | `auto_source_status` | NOT NULL, default `'pending'` (`pending`, `active`, `disabled`) |
+| `ingestion_enabled` | `BOOLEAN` | NOT NULL, default false |
+| `bot_member_status` | `TEXT` | NOT NULL, default `'unknown'` |
+| `bot_is_member` | `BOOLEAN` | NOT NULL, default false |
+| `membership_observed_at` | `TIMESTAMPTZ` | Nullable |
+| `last_membership_update_id` | `BIGINT` | Nullable |
+| `disabled_at` | `TIMESTAMPTZ` | Nullable |
+| `created_at`, `updated_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
 
-Indexes: `UNIQUE (campaign_id)`, `INDEX (source_chat_id, is_active)`.
+Migration `a7d3e9b1c2f4` adds `verified_username`, `username_verified_at`, `username_stale`, and the `verified_username_format` check, and backfills the snapshot from `username` for existing rows. The canonical identity is `telegram_chat_id`; a post identity is `(source_chat_id, source_message_id)`. A missing or changed observed username sets `username_stale` and disables ingestion; `ingestion`, task creation, catalogue rendering, and Starts require a non-stale snapshot whose `username` matches `verified_username` and whose task URL (if any) embeds that same username. Re-selecting the same canonical chat id through a fresh `ChatShared` replaces `verified_username` and clears staleness without auto-resuming campaigns or tasks.
 
-### 7.5 `auto_campaign_posts`
+Indexes: `INDEX (owner_id, status)`, `INDEX (ingestion_enabled, status)`.
 
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | `BIGINT` | PK, identity |
-| `auto_campaign_id` | `BIGINT` | NOT NULL, FK `auto_campaigns(id)` `ON DELETE RESTRICT` |
-| `task_id` | `BIGINT` | Nullable, UNIQUE, FK `tasks(id)` `ON DELETE SET NULL` |
-| `telegram_chat_id` | `BIGINT` | NOT NULL |
-| `source_message_id` | `BIGINT` | NOT NULL |
-| `status` | `auto_post_status` | NOT NULL, default `'discovered'` |
-| `skip_reason_code` | `TEXT` | Nullable |
-| `created_at` | `TIMESTAMPTZ` | NOT NULL, default `now()` |
-| `processed_at` | `TIMESTAMPTZ` | Nullable |
+### 7.5 `auto_source_requests`, `auto_source_posts`, `auto_campaigns`, `auto_campaign_work`
 
-Constraints/indexes:
+`auto_source_requests` stores single-use `KeyboardButtonRequestChat` selections bound to `(bot_id, request_id)` and the pressing Telegram user: `id`, `request_id`, `bot_id`, `owner_id`, `requested_by_telegram_id`, creation/membership/channel flags (all constrained true), `issued_at`, `expires_at`, `consumed_at`, `selected_chat_id`, `connection_id`. `UNIQUE (bot_id, request_id)`, `INDEX (owner_id, issued_at)`.
 
-```sql
-UNIQUE (telegram_chat_id, source_message_id)
-INDEX (auto_campaign_id, status)
-INDEX (status, created_at)
-```
+`auto_source_posts` is the permanent compact post identity: `id`, `source_connection_id`, `source_chat_id`, `source_message_id`, `source_username`, `source_url`, `revision` (`>= 1`), `status` (`auto_post_status`), `first_seen_at`, `last_seen_at`, `edited_at`, `last_edit_update_id`, `created_at`. `UNIQUE (source_chat_id, source_message_id)`. A post observed while the source is stale or whose username is missing/changed is retained as a `skipped` tombstone with `source_url` null and no work, so a later redelivery cannot become a task.
 
-`ON DELETE SET NULL` for `task_id` is used only because tasks are not hard-deleted while referenced; if a draft task is deleted, the discovery record remains for deduplication. The unique `(chat_id, message_id)` is the real duplicate guard.
+`auto_campaigns` links a campaign to its source: `id`, `campaign_id` (NOT NULL, UNIQUE, FK), `source_connection_id` (nullable FK `auto_source_connections`), `source_chat_id`, `is_active`, `queue_epoch` (`>= 0`), `capacity_notice_last_at`, `capacity_dropped_total` (`>= 0`), timestamps. Partial unique index `auto_campaigns_one_active_per_source` on `(source_chat_id)` where `is_active` enforces one active auto campaign per source.
+
+`auto_campaign_work` is the bounded per-campaign queue: `id`, `auto_campaign_id`, `source_post_id`, `task_id` (nullable, UNIQUE), `status` (`auto_work_status`: `pending`, `processing`, `task_created`, `deferred_queue_full`, `cancelled`, `expired`, `skipped`, `failed`), `queue_epoch`, `attempt_count` (`>= 0`), `next_attempt_at`, `deferral_origin_at`, `lease_owner`, `lease_expires_at`, `failure_code`, `terminal_at`, timestamps. `UNIQUE (auto_campaign_id, source_post_id)`. Deferral under temporary reservation pressure returns a leased row to `pending` with `failure_code = 'reservation_pressure'`, incremented `attempt_count`, cleared lease, and backoff `next_attempt_at`; bounded by `deferral_origin_at` and the deferral-expiry sweep.
+
+The legacy `auto_campaign_posts` table remains from the initial schema and is retained; Phase 12 ingestion, task linkage, and deduplication use `auto_source_posts` and `auto_campaign_work`.
 
 ---
 
@@ -1425,6 +1427,10 @@ Primary key: `(source, update_id)`. Index: `INDEX (status, received_at)`.
 
 The composite key prevents a Telegram `update_id` from colliding with an integration/webhook sequence. The table is **delivery-level** dedupe only: it is purged after 30 days and is never referenced by a ledger, settlement, claim, or refund. If Telegram resets the sequence after a long gap, a delivered update may be processed twice, and the domain idempotency key absorbs it. Stale `processing` rows are recoverable after a lease timeout.
 
+### 14.5 `telegram_update_inbox`
+
+Phase 12 critical-update inbox added by migration `f1a2b3c4d5e6`: `bot_id`, `update_id`, `update_type`, `payload` JSONB, `status` (`processing`, `processed`, `failed`), `received_at`, `processed_at`, `error_code`. Primary key `(bot_id, update_id)`, index `(status, received_at)`. The polling runner's first statement in a critical-update transaction is `INSERT ... ON CONFLICT DO NOTHING RETURNING` on this table; the domain transaction and inbox mark commit together, so the offset advances only after commit. It is a pre-lock delivery dedupe gate, never a domain lock.
+
 ---
 
 ## 15. Deferred tables (not migrated in v1)
@@ -1473,6 +1479,8 @@ F = C + R + S + X
 ```
 
 At all times, and `C >= 0`, `R >= 0`.
+
+For auto campaigns use `B0` (initial funded budget), `G` (gross cost per completion), `M = floor(B0 / G)`, `C` (sum of completed counts), and `A` (active reservations); the same invariant holds as `R + E + F + C*G = B0`. Temporary reservation pressure is `C < M and C + A >= M`: the campaign and `AutoCampaign` remain active, the epoch is unchanged, new Starts are rejected temporarily, and posts defer under queue policy until a reservation resolves. Permanent exhaustion is `C >= M`: no new ingestion/task creation, the `AutoCampaign` is deactivated with an epoch bump, completion waits for all active reservations to resolve, and the remainder `B0 mod G` is refunded exactly once. Never infer completion from `R < G` alone. Expiry drains are staged with `pause_detail = expiry_pending` and finalize as `expired`; cancellation drains use `cancellation_requested_at` and finalize as `cancelled`.
 
 The task `completed_count` must equal the number of settled completions for that task, and must never exceed `max_completions`.
 
@@ -1556,6 +1564,8 @@ The initial revision followed this order:
 12. `reports`, `support_tickets`, `admin_audit_logs`, `admin_operations`.
 13. `notification_outbox`, `processed_updates`.
 14. Seed system wallet accounts, default settings, default levels.
+
+Phase 12 migrations: `f1a2b3c4d5e6` adds `auto_source_connections`, `auto_source_requests`, `auto_source_posts`, `auto_campaigns` source/epoch/capacity extensions, `auto_campaign_work`, `tasks` source snapshot columns, and `telegram_update_inbox`. `a7d3e9b1c2f4` (current head) adds `auto_source_connections.verified_username`, `username_verified_at`, and `username_stale` with the verified-username check constraint and backfills the snapshot from `username`; downgrade drops only those additions.
 
 Migrations must be reversible where safe. Destructive down-migrations for financial tables are not acceptable in production; use forward fixes.
 

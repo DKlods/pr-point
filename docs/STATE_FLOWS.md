@@ -91,7 +91,7 @@ stateDiagram-v2
 | `validating` | `rejected` | Validation failed | Reason stored; notify owner; no Points moved |
 | `validating` | `draft` | Owner edits after rejection | Clear validation state |
 | `validating` | `cancelled` | Owner abandons | No financial movement |
-| `active` | `draining` | No new attempt can be accepted: capacity reached, escrow below one gross cost, `expires_at` passed, or owner cancel requested | Stop new attempts; store `draining_started_at`; keep existing attempts |
+| `active` | `draining` | No new attempt can be accepted: permanent exhaustion (auto `C >= M`; manual capacity/capacity-budget exhaustion), escrow below one gross cost without reservation pressure, `expires_at` passed, or owner cancel requested. Temporary auto reservation pressure (`C < M` and `C + A >= M`) does **not** enter `draining` | Stop new attempts; store `draining_started_at`; keep existing attempts. For auto exhaustion, deactivate `AutoCampaign` and increment `queue_epoch` |
 | `active` | `paused` | Owner/admin/bot access loss/report/budget | Hide tasks from Earn; store `pause_reason`; existing attempts follow grace policy |
 | `active` | `cancelled` | Owner/admin; reason | Enter cancellation: stop new attempts; refund unreserved escrow; pending reserves resolved first |
 | `active` | `expired` | `now() >= expires_at` | Stop new attempts; refund unreserved; pending reserves grace/expiry |
@@ -99,7 +99,7 @@ stateDiagram-v2
 | `paused` | `draining` | Resume succeeds but no capacity remains | No new attempts; notify owner |
 | `paused` | `cancelled` | Owner/admin; reason | Refund unreserved; pending reserves resolved |
 | `draining` | `active` | Transition was automatic; capacity/budget available again; no human pause/cancel; not expired | Show tasks; record the trigger in structured logs (no `campaign_status_events` yet, ADR-063) |
-| `draining` | `completed` | Target reached or conclusively exhausted; **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder; close task |
+| `draining` | `completed` | Target reached or conclusively exhausted (auto: `C >= M` only); **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder once; close task. Releasing the final attempt finalizes a capacity drain; repeated finalization is idempotent and never refunds twice |
 | `draining` | `cancelled` | Owner/admin finalizes cancellation | Refund remaining unreserved escrow after reserves resolve |
 | `draining` | `expired` | `now() >= expires_at` and no reservations | Refund unreserved; close |
 | `completed` | `active` | Budget increase; not expired; access valid | Fund additional escrow; recalculate capacity |
@@ -1389,7 +1389,7 @@ A temporary Telegram API failure is not a `my_chat_member` access-loss event and
 
 ### 25.4 Cancellation sequence
 
-1. Lock active attempts (`FOR UPDATE OF task_attempts`, ordered), then tasks, then the campaign. This matches settlement's attempt → task → campaign order.
+1. Lock in the documented global order: source/`AutoCampaign` when present, then the campaign, then tasks ordered by id, then active attempts ordered by id (`FOR UPDATE OF task_attempts`), the same campaign → task → attempt order used by settlement/release.
 2. Verify owner. A `cancelled` campaign is a no-op; terminal `completed`/`rejected`/`expired` campaigns are rejected.
 3. Set `cancellation_requested_at`; cancel all non-terminal tasks so no new attempt can start.
 4. Refund the current unreserved campaign-escrow balance once.
@@ -1517,3 +1517,91 @@ This refines step 4 of 26.6 to match ADR-115 and ADR-119:
 - **Optional items:** paused state, `can_check_members = false`, blocked lifecycle, lost bot access, an erroring access check, and `updated_at` changes from access-state transitions do not block a pass. The optional item's individual outcome is still recorded in the report and check run. Optional resources are never gates.
 
 The required-resource check remains unchanged: a healthy required resource passes even when an optional resource is paused before verification, lacks fresh access confirmation, received a definitive Telegram access error, is already blocked, or is paused while `getChatMember` is in flight.
+
+---
+
+## 27. Phase 12 auto channel flows (corrective hardening)
+
+### 27.1 Verified username identity and staleness
+
+The canonical identities are `auto_source_connections.telegram_chat_id` and `(source_chat_id, source_message_id)`; a username is never a key. `verified_username` is the only username used to build new task URLs.
+
+```text
+source active, clean
+  |-- observed post/edit has no valid public username, or username != verified_username
+  |     -> username_stale = true, ingestion_enabled = false
+  |     -> affected AutoCampaign rows: is_active = false, queue_epoch += 1
+  |     -> pending/processing work: cancelled (failure_code = username_stale)
+  |     -> ACTIVE campaign -> paused (target_unavailable / username_stale), ACTIVE tasks -> paused
+  |     -> owner notified via outbox (notify.auto_source.username_changed)
+  |     -> post retained as skipped tombstone (source_url = null); already-started attempts untouched
+  v
+source stale (new ingestion, task creation, catalogue rendering and Starts blocked;
+              old task URLs never rewritten or reused, even after rename + re-verify)
+  |-- owner explicitly selects the same canonical chat id via fresh ChatShared
+  |     -> verified_username/username replaced, username_stale = false,
+  |        username_verified_at set, ingestion_enabled = true
+  |     -> owner notified (auto_source.reverified + auto_source.connected)
+  |     -> campaigns/tasks are NOT auto-resumed; owner acts explicitly
+  v
+source clean again (new posts produce new tasks with the newly verified URL)
+```
+
+`edited_channel_post` with a missing/changed username marks the source stale before the edit/cancel flow; an edit of an already-known post retains the canonical tombstone/identity. Manual `view_post` tasks have no source identity and are unaffected.
+
+### 27.2 Ingestion, worker queue, reservation pressure and exhaustion
+
+```text
+channel_post
+  |-- source stale -> skipped tombstone, no work
+  |-- source active but observed username missing/changed -> mark stale + skipped tombstone
+  |-- duplicate (source_chat_id, source_message_id) -> no new work
+  |-- active campaign -> bounded work queue (queue_full -> terminal deferred_queue_full + notice)
+  v
+worker leases work and revalidates source/campaign/epoch/post/work/campaign/task
+  |-- username_stale/mismatch -> CANCELLED failure_code=username_stale
+  |-- C >= M -> AutoCampaign deactivated + queue_epoch += 1 -> SKIPPED capacity_reached
+  |-- C < M and C + A >= M -> PENDING failure_code=reservation_pressure, attempt_count += 1,
+  |                             lease cleared, next_attempt_at += backoff (bounded by deferral age)
+  |-- budget unavailable (no pressure) -> SKIPPED budget_unavailable
+  |-- otherwise -> create task with URL from verified_username -> work task_created
+```
+
+- **Temporary reservation pressure** (`C < M` and `C + A >= M`): campaign stays `ACTIVE`, `AutoCampaign.is_active = true`, epoch unchanged; new Starts are rejected with reservation pressure; posting work defers and retries; a released attempt reopens capacity, so deferred/new work proceeds with no refund or completion.
+- **Permanent exhaustion** (`C >= M`): no new ingestion/task creation; `AutoCampaign` deactivated and `queue_epoch` incremented; existing live attempts resolve normally; the campaign transitions to `completed` only at `C >= M` with zero active reservations, and `B0 mod G` is refunded once.
+- **Expiry drain**: `pause_detail = expiry_pending`, `cancellation_requested_at` set, unreserved escrow refunded immediately, live reservations resolve under normal rules, final state `expired` at zero active attempts.
+- **Cancellation drain**: `cancellation_requested_at` set, unreserved escrow refunded immediately, live reservations resolve under normal rules, final state `cancelled` at zero active attempts.
+
+### 27.3 Auto campaign wizard
+
+`title -> budget -> gross cost per completion -> expiry (1–365 days or skip) -> Premium-only (yes/no) -> countries (supported codes or skip) -> preview -> confirm`.
+
+- Validation errors and every new screen/keyboard string exist in RU and EN.
+- Preview shows title, channel, budget, gross cost, derived `max_completions = floor(B0/G)`, expiry, countries, and Premium-only.
+- Confirmation builds `AutoCampaignDraft` with `premium_only`, `countries`, `expires_at`, and `creation_key`; stale/unsafe sources reject campaign creation with `source_username_stale`.
+- No scheduling, custom text, or retention controls are exposed; the manual advertiser wizard is unchanged.
+
+### 27.4 Settlement and release locking/finalization
+
+- Discovery is non-locking. Locks then follow `User -> AutoSourceConnection -> AutoCampaign -> Campaign -> Task -> TaskAttempt` (child evidence after attempt); attempt ownership and task linkage are revalidated after locking.
+- Reaction, manual-submission, and Web App paths use the same `lock_attempt_context`; `view_post` discovery is non-locking before settlement.
+- A capacity-related drain finalizes on the release that leaves zero active reservations and `C >= M` (auto); finalization is idempotent and completion remainder refund is issued at most once.
+- Expiry/cancellation drains keep their explicit reason and are finalized by `maybe_finalize_cancellation` only when no active reservation remains.
+
+### 27.5 Polling singleton liveness and offset safety
+
+```text
+runner holds advisory lock on dedicated connection
+  |-- liveness monitor probes periodically (serialized with runner probes)
+  |     |-- lock/connection lost -> lost_event set
+  |-- getUpdates blocked
+  |     |-- lost_event set -> cancel getUpdates -> PollingLockLostError
+  |-- getUpdates returns
+  |     |-- revalidate lock before processing batch -> loss raises before any update
+  |     |-- before each critical update revalidate lock -> loss raises before processing/ack
+  |     |-- critical update transaction: inbox claim + domain effect + processed mark commit
+  |     |-- only then offset = update_id + 1
+  v
+lock loss terminates runner; batch is not processed, offset not advanced past uncommitted work,
+and the runner never silently reconnects; lock connection is always released/closed in finally.
+```

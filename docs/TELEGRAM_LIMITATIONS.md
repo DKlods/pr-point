@@ -97,6 +97,7 @@ Official update field description:
 - Telegram does **not** provide a general `getChatHistory` method for arbitrary historical chat messages. Do not invent one.
 - A bot must be a member of the channel before the post arrives to receive it; administrator rights are not required for `channel_post` receipt (Phase 12 auto sources are separate from admin-verifier `ManagedChat` rows). Existing posts require a manual post-link flow that validates the target and permissions.
 - Phase 12 owner confirmation uses `KeyboardButtonRequestChat` with `chat_is_created=true` and `bot_is_member=true`, consumed once from the authenticated `ChatShared` update bound to the pressing Telegram user. A stale selection never overwrites a newer `left`/`kicked` observation.
+- The channel's public username can be absent from an update or change between posts. The canonical identity is `(chat_id, source_message_id)`, never the username. The owner-verified username snapshot (`verified_username`) is the only source for new task URLs; a stored username is never used as a fallback. An observed missing or changed username marks the source stale and disables ingestion: affected active `AutoCampaign` rows are deactivated with an epoch bump, pending work is cancelled, active campaigns/tasks are paused, and the owner is notified through the outbox. Already-started attempts are untouched. Old task URL snapshots are never rewritten; stale or mismatched URLs are hidden from the catalogue and rejected by Starts even after re-verification. The owner restores operation only by explicitly re-selecting the same canonical chat id through a fresh `ChatShared`, which replaces the verified snapshot without auto-resuming work.
 - `channel_post` and `edited_channel_post` are critical updates applied in one PostgreSQL transaction with a durable `(bot_id, update_id)` inbox claim before any domain lock; the polling runner never advances the offset past an uncommitted critical update.
 - An `edited_channel_post` blocks new Starts for the affected post/task immediately; attempts already in progress keep the existing verification/settlement rules.
 - Telegram does not reliably deliver a "channel post deleted" update, and no universal deletion update exists for this workflow. PR Point therefore does **not** promise instant detection. Treatment:
@@ -107,6 +108,7 @@ Official update field description:
   - unreserved budget is not refunded while a review is open; it is refunded after the attempt resolves;
   - the owner may close/pause the campaign; the platform never claims real-time deletion detection.
 - Unique `(chat_id, source_message_id)` prevents duplicate task creation.
+- Reservation pressure is distinct from exhaustion: while `C < M` and `C + A >= M`, the campaign and `AutoCampaign` stay active, new Starts are rejected, and posts defer under queue policy until a reservation resolves. Permanent exhaustion (`C >= M`) stops new work and finalizes only after active reservations resolve; the completion remainder is refunded once.
 
 ### 3.6 Web App `initData`
 
@@ -163,7 +165,7 @@ Official rules:
 - `update_id` increases sequentially, but **if there are no new updates for at least a week, the next identifier may be chosen randomly** (official docs). Do not build security on monotonicity.
 - `update_id` is a **delivery** identifier, not a financial identity. It is used in `processed_updates` for short-term duplicate detection and purged after 30 days. Financial idempotency uses stable domain keys (`stars_payment:{charge_id}`, `cheque_claim:{cheque_id}:{user_id}`, `task_attempt_settlement:{attempt_id}`).
 - A duplicate delivery after an `update_id` reset is absorbed by the domain key, not by the update table.
-- Long polling: exactly one poller per bot token. Multiple pollers compete and lose updates. PR Point enforces this with a PostgreSQL session-level advisory lock per bot token on a dedicated non-pooled connection acquired before the first `getUpdates`; a second instance fails closed, and losing the lock connection stops the runner without silent reacquire.
+- Long polling: exactly one poller per bot token. Multiple pollers compete and lose updates. PR Point enforces this with a PostgreSQL session-level advisory lock per bot token on a dedicated non-pooled connection acquired before the first `getUpdates`; a second instance fails closed. A dedicated liveness monitor probes that connection while a long poll is blocked and signals loss; the runner cancels the blocked `getUpdates`, revalidates ownership immediately after any response and before each critical update, never processes or acknowledges a batch after loss, never advances the offset, and stops without silent reacquire.
 - Critical updates (`channel_post`, `edited_channel_post`, `my_chat_member`, `message` with `chat_shared`) are never passed through aiogram `_process_update` or detached tasks. Each is applied in one transaction whose first statement is the inbox claim `(bot_id, update_id)`; a failed transaction rolls back the claim and leaves the offset unchanged. Duplicate deliveries are absorbed by the inbox and domain idempotency. Unrelated updates keep the best-effort dispatcher path.
 - Webhook: if multiple replicas, deduplicate `update_id` and make handlers idempotent.
 - Set a webhook `secret_token` and verify `X-Telegram-Bot-Api-Secret-Token` if webhook is used.
@@ -186,7 +188,7 @@ On `429`, read `retry_after` and reschedule. Do not busy-loop. Use outbox thrott
 - Telegram does not provide a user timezone.
 - `language_code` is optional and may be absent/unsupported.
 - `is_premium` is optional and may change; refresh it from updates and do not treat it as permanent.
-- Usernames can be absent or change; never use username as a primary key.
+- Usernames can be absent or change; never use username as a primary key. Auto sources use the canonical chat/post identity plus an owner-verified username snapshot, and a missing or changed username fails closed to stale until explicit re-verification.
 - Phone numbers are not available unless the user explicitly shares a contact via a keyboard button; PR Point does not need this.
 - The bot cannot read another bot's private chat history or infer actions inside it without that bot's cooperation.
 - The bot cannot read arbitrary private user chats it is not part of.
