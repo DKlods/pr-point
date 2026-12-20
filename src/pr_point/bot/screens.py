@@ -1983,10 +1983,14 @@ class AutoSourceRow:
     campaign_id: int | None
     campaign_status: str | None
     campaign_active: bool
+    username_safe: bool = True
+    username_stale: bool = False
 
 
 def _auto_source_status_label(row: AutoSourceRow, locale: str) -> str:
-    if row.status == "disabled":
+    if row.username_stale or not row.username_safe:
+        key = "advertise.auto.status.username_stale"
+    elif row.status == "disabled":
         key = "advertise.auto.status.disabled"
     elif not row.bot_is_member:
         key = "advertise.auto.status.unavailable"
@@ -2018,6 +2022,8 @@ def render_auto_home(rows: list[AutoSourceRow], locale: str) -> str:
                 status=_auto_source_status_label(row, locale),
             )
         )
+        if row.username_stale or not row.username_safe:
+            lines.append(translate("advertise.auto.source_stale_hint", locale=locale))
         if row.campaign_id is not None:
             lines.append(
                 translate(
@@ -2063,7 +2069,12 @@ def auto_home_keyboard(
                     issued=issued,
                 ).pack(),
             )
-        elif row.status == "active" and row.ingestion_enabled:
+        elif (
+            row.status == "active"
+            and row.ingestion_enabled
+            and row.username_safe
+            and not row.username_stale
+        ):
             button = InlineKeyboardButton(
                 text=translate(
                     "advertise.auto.button.create",
@@ -2096,22 +2107,66 @@ def render_auto_wizard_text(step: str, locale: str) -> str:
     return translate(f"advertise.auto.wizard.{step}", locale=locale)
 
 
-def auto_wizard_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup:
+def render_auto_premium_prompt(locale: str) -> str:
+    return translate("advertise.auto.wizard.premium", locale=locale)
+
+
+def auto_wizard_keyboard(
+    locale: str,
+    telegram_id: int,
+    *,
+    step: str | None = None,
+) -> InlineKeyboardMarkup:
     issued = issued_now()
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    if step == "premium":
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text=translate("advertise.auto.button.back", locale=locale),
-                    callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
+                    text=translate("advertise.auto.premium.yes", locale=locale),
+                    callback_data=auto_callback(
+                        "premium", telegram_id, value="yes", issued=issued
+                    ).pack(),
                 ),
                 InlineKeyboardButton(
-                    text=translate("common.cancel", locale=locale),
-                    callback_data=advertise_callback("home", telegram_id, issued=issued).pack(),
+                    text=translate("advertise.auto.premium.no", locale=locale),
+                    callback_data=auto_callback(
+                        "premium", telegram_id, value="no", issued=issued
+                    ).pack(),
                 ),
             ]
-        ]
+        )
+    elif step in {"expiry", "countries"}:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.skip", locale=locale),
+                    callback_data=auto_callback("skip", telegram_id, issued=issued).pack(),
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if step is not None:
+        nav.append(
+            InlineKeyboardButton(
+                text=translate("advertise.wizard.back", locale=locale),
+                callback_data=auto_callback("wizard_back", telegram_id, issued=issued).pack(),
+            )
+        )
+    nav.append(
+        InlineKeyboardButton(
+            text=translate("common.cancel", locale=locale),
+            callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
+        )
     )
+    rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _auto_countries_label(countries: tuple[str, ...], locale: str) -> str:
+    if not countries:
+        return translate("earn.card.targeting.all", locale=locale)
+    return ", ".join(country_name(code, locale) for code in countries)
 
 
 def render_auto_preview(
@@ -2121,8 +2176,16 @@ def render_auto_preview(
     budget_total: int,
     gross_cost_per_completion: int,
     locale: str,
+    expiry_days: int | None = None,
+    countries: tuple[str, ...] = (),
+    premium_only: bool = False,
 ) -> str:
-    completions = budget_total // gross_cost_per_completion
+    completions = budget_total // gross_cost_per_completion if gross_cost_per_completion > 0 else 0
+    expires = (
+        translate("advertise.auto.preview.expires_value", locale=locale, days=expiry_days)
+        if expiry_days is not None
+        else translate("advertise.auto.preview.expires_none", locale=locale)
+    )
     return "\n".join(
         [
             translate("advertise.auto.preview.title", locale=locale),
@@ -2143,6 +2206,21 @@ def render_auto_preview(
                 locale=locale,
                 completions=completions,
             ),
+            translate(
+                "advertise.auto.preview.expires",
+                locale=locale,
+                expires=expires,
+            ),
+            translate(
+                "advertise.auto.preview.countries",
+                locale=locale,
+                countries=_auto_countries_label(countries, locale),
+            ),
+            translate(
+                "advertise.auto.preview.premium",
+                locale=locale,
+                value=translate("common.yes" if premium_only else "common.no", locale=locale),
+            ),
             translate("advertise.auto.preview.hint", locale=locale),
         ]
     )
@@ -2159,11 +2237,17 @@ def auto_preview_keyboard(locale: str, telegram_id: int) -> InlineKeyboardMarkup
                         "confirm", telegram_id, source_id=0, issued=issued
                     ).pack(),
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=translate("advertise.wizard.back", locale=locale),
+                    callback_data=auto_callback("wizard_back", telegram_id, issued=issued).pack(),
+                ),
                 InlineKeyboardButton(
                     text=translate("common.cancel", locale=locale),
                     callback_data=auto_callback("home", telegram_id, issued=issued).pack(),
                 ),
-            ]
+            ],
         ]
     )
 

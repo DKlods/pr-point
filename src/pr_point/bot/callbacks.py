@@ -86,7 +86,9 @@ ADVERTISE_ACTIONS: frozenset[str] = frozenset(
         "back",
     }
 )
-AUTO_ACTIONS: frozenset[str] = frozenset({"home", "connect", "create", "confirm", "open", "back"})
+AUTO_ACTIONS: frozenset[str] = frozenset(
+    {"home", "connect", "create", "confirm", "open", "back", "premium", "skip", "wizard_back"}
+)
 WIZARD_ACTIONS: frozenset[str] = frozenset(
     {"type", "premium", "verification", "skip", "back", "cancel", "confirm"}
 )
@@ -216,6 +218,7 @@ class AutoCallback(CallbackData, prefix="autoui"):
     source_id: int
     owner: int
     issued: int
+    value: str = ""
 
 
 class ChequeCallback(CallbackData, prefix="chq"):
@@ -465,17 +468,23 @@ def auto_callback(
     telegram_id: int,
     *,
     source_id: int = 0,
+    value: str = "",
     issued: int | None = None,
 ) -> AutoCallback:
     if action not in AUTO_ACTIONS:
         raise ValueError(f"unknown auto action: {action}")
     if source_id < 0:
         raise ValueError("invalid source id")
+    if action == "premium" and value not in {"yes", "no"}:
+        raise ValueError(f"unknown auto premium choice: {value}")
+    if action != "premium" and value:
+        raise ValueError("only premium carries a value")
     return AutoCallback(
         action=action,
         source_id=source_id,
         owner=telegram_id,
         issued=issued_now() if issued is None else issued,
+        value=value,
     )
 
 
@@ -698,11 +707,14 @@ def is_valid_auto(
     actor_telegram_id: int,
     now: int | None = None,
 ) -> bool:
-    return (
-        callback.action in AUTO_ACTIONS
-        and callback.source_id >= 0
-        and _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
-    )
+    if callback.action not in AUTO_ACTIONS or callback.source_id < 0:
+        return False
+    if callback.action == "premium":
+        if callback.value not in {"yes", "no"}:
+            return False
+    elif callback.value:
+        return False
+    return _owned_and_fresh(callback.owner, callback.issued, actor_telegram_id, now)
 
 
 def is_valid_wizard(
