@@ -190,6 +190,7 @@ async def ingest_channel_post(
             session,
             connection,
             observed_username=observed_username,
+            update_id=event.update_id,
         )
         # Retain the canonical (chat_id, message_id) identity as a tombstone so
         # a later redelivery can never turn this post into a task.
@@ -402,6 +403,7 @@ async def ingest_edited_channel_post(
             session,
             connection,
             observed_username=observed_username,
+            update_id=event.update_id,
         )
     post_initial = (
         await session.execute(

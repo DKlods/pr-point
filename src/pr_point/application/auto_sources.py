@@ -151,6 +151,7 @@ async def mark_source_username_stale(
     connection: AutoSourceConnection,
     *,
     observed_username: str | None,
+    update_id: int,
     moment: datetime | None = None,
 ) -> bool:
     """Fail closed when an observed channel username is missing or changed.
@@ -160,7 +161,10 @@ async def mark_source_username_stale(
     active auto campaign is deactivated with an epoch bump, pending work is
     invalidated, and active campaigns are paused. Already-started attempts are
     intentionally left untouched so they can still settle or expire normally.
-    Old task URL snapshots are never rewritten.
+    Old task URL snapshots are never rewritten. The owner notification key uses
+    the canonical source connection and Telegram update identity, so retries of
+    the same update stay idempotent while distinct updates never collide merely
+    by occurring in the same second.
     """
     if connection.username_stale:
         return False
@@ -247,7 +251,7 @@ async def mark_source_username_stale(
             session,
             event_type="auto_source.username_changed",
             template_key="notify.auto_source.username_changed",
-            idempotency_key=(f"auto_source_username_stale:{connection.id}:{int(when.timestamp())}"),
+            idempotency_key=(f"auto_source_username_stale:{connection.id}:{update_id}"),
             locale=owner.locale,
             recipient_user_id=owner.id,
             telegram_chat_id=owner.telegram_id,

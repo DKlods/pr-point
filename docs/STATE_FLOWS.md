@@ -1534,7 +1534,7 @@ source active, clean
   |     -> affected AutoCampaign rows: is_active = false, queue_epoch += 1
   |     -> pending/processing work: cancelled (failure_code = username_stale)
   |     -> ACTIVE campaign -> paused (target_unavailable / username_stale), ACTIVE tasks -> paused
-  |     -> owner notified via outbox (notify.auto_source.username_changed)
+  |     -> owner notified via outbox (notify.auto_source.username_changed; idempotency keyed by source connection + Telegram update id)
   |     -> post retained as skipped tombstone (source_url = null); already-started attempts untouched
   v
 source stale (new ingestion, task creation, catalogue rendering and Starts blocked;

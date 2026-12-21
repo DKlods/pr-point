@@ -20,6 +20,8 @@ from pr_point.application.auto_campaigns import (
 from pr_point.application.auto_sources import (
     AutoSourceError,
     AutoSourceService,
+    lock_source_for_update,
+    mark_source_username_stale,
     source_username_is_safe,
 )
 from pr_point.application.auto_worker import (
@@ -1448,6 +1450,210 @@ async def test_channel_post_without_username_marks_source_stale(clean_db, sessio
         async with UnitOfWork(session_factory) as uow:
             await CampaignService(uow.session).resume(owner_id, campaign_id)
     assert exc.value.code == "campaign_not_resumable"
+
+
+async def test_username_stale_notifications_use_update_identity_within_same_second(
+    clean_db, session_factory
+) -> None:
+    fixed_moment = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    async with UnitOfWork(session_factory) as uow:
+        owner, _ = await funded_owner(uow.session, 30092, amount=500)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session,
+            owner.id,
+            source.id,
+            key="stale-notify-key",
+            budget=200,
+            gross=100,
+        )
+        owner_id, owner_tg = owner.id, owner.telegram_id
+        source_id, campaign_id = source.id, campaign.id
+
+    async with UnitOfWork(session_factory) as uow:
+        connection = await lock_source_for_update(uow.session, SOURCE_CHAT_ID)
+        assert connection is not None
+        assert (
+            await mark_source_username_stale(
+                uow.session,
+                connection,
+                observed_username="first_rename",
+                update_id=9101,
+                moment=fixed_moment,
+            )
+            is True
+        )
+        # Repeated observations during the same stale period are no-ops.
+        assert (
+            await mark_source_username_stale(
+                uow.session,
+                connection,
+                observed_username="second_rename",
+                update_id=9102,
+                moment=fixed_moment,
+            )
+            is False
+        )
+
+    async with UnitOfWork(session_factory) as uow:
+        request = await AutoSourceService(uow.session).create_request(
+            owner_id=owner_id, telegram_user_id=owner_tg, bot_id=777
+        )
+        request_id = request.request_id
+    async with UnitOfWork(session_factory) as uow:
+        reverified = await AutoSourceService(uow.session).consume_chat_shared(
+            bot_id=777,
+            telegram_user_id=owner_tg,
+            request_id=request_id,
+            chat_id=SOURCE_CHAT_ID,
+            username="verified_after_first",
+            title="Auto channel",
+            update_id=9110,
+        )
+        assert reverified.id == source_id
+        assert reverified.username_stale is False
+        assert source_username_is_safe(reverified) is True
+
+    # A second legitimate stale transition at the exact same fixed second but
+    # carrying a different Telegram update must produce its own notification.
+    async with UnitOfWork(session_factory) as uow:
+        connection = await lock_source_for_update(uow.session, SOURCE_CHAT_ID)
+        assert connection is not None
+        assert (
+            await mark_source_username_stale(
+                uow.session,
+                connection,
+                observed_username="third_rename",
+                update_id=9103,
+                moment=fixed_moment,
+            )
+            is True
+        )
+
+    async with session_factory() as session:
+        notices = list(
+            (
+                await session.execute(
+                    select(NotificationOutbox)
+                    .where(NotificationOutbox.event_type == "auto_source.username_changed")
+                    .order_by(NotificationOutbox.id)
+                )
+            ).scalars()
+        )
+        assert len(notices) == 2
+        assert [notice.idempotency_key for notice in notices] == [
+            f"auto_source_username_stale:{source_id}:9101",
+            f"auto_source_username_stale:{source_id}:9103",
+        ]
+        assert all(notice.recipient_user_id == owner_id for notice in notices)
+        source = await session.get(AutoSourceConnection, source_id)
+        assert source is not None and source.username_stale is True
+        assert source.ingestion_enabled is False
+        campaign = await session.get(Campaign, campaign_id)
+        assert campaign is not None and campaign.status is CampaignStatus.PAUSED
+
+
+async def test_redelivered_username_update_and_stale_observations_do_not_duplicate_notice(
+    clean_db, session_factory
+) -> None:
+    fixed_moment = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
+    async with UnitOfWork(session_factory) as uow:
+        owner, _ = await funded_owner(uow.session, 30094, amount=500)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session,
+            owner.id,
+            source.id,
+            key="stale-notify-redelivery",
+            budget=200,
+            gross=100,
+        )
+        owner_id, owner_tg = owner.id, owner.telegram_id
+        source_id, campaign_id = source.id, campaign.id
+
+    original_event = ChannelPostEvent(
+        chat_id=SOURCE_CHAT_ID,
+        message_id=121,
+        chat_username="renamed_once",
+        chat_title="Auto channel",
+        occurred_at=fixed_moment,
+        update_id=9201,
+    )
+    async with UnitOfWork(session_factory) as uow:
+        first = await ingest_channel_post(uow.session, event=original_event, max_queue_rows=100)
+        assert first is not None and first.status is AutoPostStatus.SKIPPED
+        first_post_id = first.id
+
+    async with UnitOfWork(session_factory) as uow:
+        redelivered = await ingest_channel_post(
+            uow.session, event=original_event, max_queue_rows=100
+        )
+        assert redelivered is not None and redelivered.id == first_post_id
+        repeated = await ingest_channel_post(
+            uow.session,
+            event=ChannelPostEvent(
+                chat_id=SOURCE_CHAT_ID,
+                message_id=122,
+                chat_username="renamed_later",
+                chat_title="Auto channel",
+                occurred_at=fixed_moment,
+                update_id=9202,
+            ),
+            max_queue_rows=100,
+        )
+        assert repeated is not None and repeated.status is AutoPostStatus.SKIPPED
+
+    async with session_factory() as session:
+        notices = list(
+            (
+                await session.execute(
+                    select(NotificationOutbox).where(
+                        NotificationOutbox.event_type == "auto_source.username_changed"
+                    )
+                )
+            ).scalars()
+        )
+        assert len(notices) == 1
+        assert notices[0].idempotency_key == f"auto_source_username_stale:{source_id}:9201"
+        assert notices[0].recipient_user_id == owner_id
+
+    # Explicit re-verification clears staleness. A redelivery of the exact same
+    # Telegram update can then re-enter stale state, but its notification key is
+    # unchanged, so it must not enqueue a second owner notice.
+    async with UnitOfWork(session_factory) as uow:
+        request = await AutoSourceService(uow.session).create_request(
+            owner_id=owner_id, telegram_user_id=owner_tg, bot_id=777
+        )
+        request_id = request.request_id
+    async with UnitOfWork(session_factory) as uow:
+        reverified = await AutoSourceService(uow.session).consume_chat_shared(
+            bot_id=777,
+            telegram_user_id=owner_tg,
+            request_id=request_id,
+            chat_id=SOURCE_CHAT_ID,
+            username="verified_current",
+            title="Auto channel",
+            update_id=9210,
+        )
+        assert reverified.username_stale is False
+    async with UnitOfWork(session_factory) as uow:
+        stale_again = await ingest_channel_post(
+            uow.session, event=original_event, max_queue_rows=100
+        )
+        assert stale_again is not None and stale_again.status is AutoPostStatus.SKIPPED
+
+    async with session_factory() as session:
+        source = await session.get(AutoSourceConnection, source_id)
+        assert source is not None and source.username_stale is True
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(NotificationOutbox)
+                .where(NotificationOutbox.event_type == "auto_source.username_changed")
+            )
+        ).scalar_one() == 1
+        campaign = await session.get(Campaign, campaign_id)
+        assert campaign is not None and campaign.status is CampaignStatus.PAUSED
 
 
 async def test_username_change_keeps_inflight_attempt_and_requires_reverification(
