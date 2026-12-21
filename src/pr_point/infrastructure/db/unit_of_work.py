@@ -23,7 +23,11 @@ class UnitOfWork:
         traceback: TracebackType | None,
     ) -> None:
         try:
-            if exc_type is None:
+            if exc_type is None or getattr(exc, "commit_on_raise", False):
+                # A fail-closed validation may persist a durable anomaly/review
+                # transition and still reject the operation by raising. Only
+                # exceptions explicitly marked ``commit_on_raise`` commit; all
+                # other failures keep the normal rollback contract.
                 await self.session.commit()
             else:
                 await self.session.rollback()

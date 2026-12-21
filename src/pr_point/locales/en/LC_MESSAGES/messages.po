@@ -1274,6 +1274,9 @@ msgstr "Campaign #{campaign_id} was resumed."
 msgid "notify.campaign.cancelled"
 msgstr "Campaign #{campaign_id} was cancelled. Refunded: {amount} Points."
 
+msgid "notify.campaign.policy_review"
+msgstr "Campaign #{campaign_id} was paused for policy review."
+
 msgid "advertise.preview.added_costs"
 msgstr "Additional costs: 0 Points (all fees are included in the budget)"
 

@@ -30,7 +30,11 @@ from pr_point.application.auto_worker import (
 )
 from pr_point.application.campaigns import CampaignError, CampaignService
 from pr_point.application.clock import DatabaseClock
-from pr_point.application.earn import EarnService, TaskNotAvailableError
+from pr_point.application.earn import (
+    CampaignExhaustedError,
+    EarnService,
+    TaskNotAvailableError,
+)
 from pr_point.application.ingestion import (
     ChannelPostEvent,
     MembershipEvent,
@@ -70,6 +74,7 @@ from pr_point.infrastructure.db.models.platform_tables import (
     TelegramUpdateInbox,
 )
 from pr_point.infrastructure.db.models.task_execution import TaskAttempt
+from pr_point.infrastructure.db.models.trust import AdminAuditLog, SupportTicket
 from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 
@@ -2373,3 +2378,596 @@ async def test_polling_long_poll_stops_when_singleton_connection_is_lost(
         assert (
             await session.execute(select(func.count()).select_from(AutoSourcePost))
         ).scalar_one() == 0
+
+
+# ------------------------------------------- corrective escrow anomaly tests
+
+ANOMALY_CODE = "escrow_anomaly_policy_review"
+
+
+async def _corrupt_campaign_escrow_balance(
+    session_factory, campaign_id: int, *, balance: int
+) -> None:
+    """Test-only invariant violation: detach escrow balance from its ledger."""
+    async with UnitOfWork(session_factory) as uow:
+        result = await uow.session.execute(
+            text(
+                "UPDATE wallet_accounts SET balance = :balance "
+                "WHERE owner_type = 'campaign' AND owner_id = :campaign_id "
+                "AND account_type = 'campaign_escrow' AND currency = 'PTS'"
+            ),
+            {"balance": balance, "campaign_id": campaign_id},
+        )
+        assert result.rowcount == 1
+
+
+async def _remove_campaign_escrow_account(session_factory, campaign_id: int) -> None:
+    """Test-only invariant violation: delete the campaign escrow account.
+
+    The ledger triggers are disabled only inside this disposable fixture
+    transaction with superuser ``session_replication_role = 'replica'`` so the
+    fixture can create a genuinely missing account; the role resets on commit.
+    """
+    async with UnitOfWork(session_factory) as uow:
+        escrow_id = (
+            await uow.session.execute(
+                text(
+                    "SELECT id FROM wallet_accounts "
+                    "WHERE owner_type = 'campaign' AND owner_id = :campaign_id "
+                    "AND account_type = 'campaign_escrow' AND currency = 'PTS'"
+                ),
+                {"campaign_id": campaign_id},
+            )
+        ).scalar_one()
+        await uow.session.execute(text("SET LOCAL session_replication_role = 'replica'"))
+        entries = await uow.session.execute(
+            text("DELETE FROM ledger_entries WHERE account_id = :account_id"),
+            {"account_id": escrow_id},
+        )
+        assert entries.rowcount >= 1
+        deleted = await uow.session.execute(
+            text("DELETE FROM wallet_accounts WHERE id = :account_id"),
+            {"account_id": escrow_id},
+        )
+        assert deleted.rowcount == 1
+
+
+async def _assert_policy_review_records(
+    session, *, campaign_id: int, owner_id: int, owner_telegram_id: int
+) -> None:
+    audits = list(
+        (
+            await session.execute(
+                select(AdminAuditLog)
+                .where(AdminAuditLog.entity_type == "campaign")
+                .order_by(AdminAuditLog.id)
+            )
+        ).scalars()
+    )
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.entity_id == campaign_id
+    assert audit.action_code == ANOMALY_CODE
+    assert audit.reason == ANOMALY_CODE
+    assert audit.before_state is not None and audit.after_state is not None
+
+    tickets = list((await session.execute(select(SupportTicket))).scalars())
+    assert len(tickets) == 1
+    ticket = tickets[0]
+    assert ticket.user_id == owner_id
+    assert ticket.category == "policy_review"
+    assert ticket.subject == ANOMALY_CODE
+    assert ticket.status.value == "open"
+    assert ticket.related_type == "campaign"
+    assert ticket.related_id == campaign_id
+
+    notices = list(
+        (
+            await session.execute(
+                select(NotificationOutbox).where(
+                    NotificationOutbox.event_type == "campaign.policy_review"
+                )
+            )
+        ).scalars()
+    )
+    assert len(notices) == 1
+    notice = notices[0]
+    assert notice.recipient_user_id == owner_id
+    assert notice.telegram_chat_id == owner_telegram_id
+    assert notice.template_key == "notify.campaign.policy_review"
+    assert notice.idempotency_key == f"campaign_policy_review:{campaign_id}"
+    assert notice.params == {"campaign_id": campaign_id}
+
+
+async def test_auto_escrow_shortfall_settlement_routes_policy_review_once(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        owner, account_id = await funded_owner(uow.session, 30200, amount=500)
+        worker = await make_user(uow.session, 30201)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session, owner.id, source.id, key="anomaly-shortfall", budget=105, gross=50
+        )
+        assert campaign.max_completions == 2
+        campaign_id, owner_id = campaign.id, owner.id
+        owner_telegram_id, worker_id = owner.telegram_id, worker.id
+        await ingest_channel_post(
+            uow.session, event=post_event(201, update_id=2001), max_queue_rows=100
+        )
+        await ingest_channel_post(
+            uow.session, event=post_event(202, update_id=2002), max_queue_rows=100
+        )
+    await process_due_auto_work(session_factory)
+    t0 = datetime.now(UTC)
+    async with session_factory() as session:
+        task_ids = list(
+            (
+                await session.execute(
+                    select(Task.id).where(Task.campaign_id == campaign_id).order_by(Task.id)
+                )
+            ).scalars()
+        )
+        epoch_before = (
+            await session.execute(
+                select(AutoCampaign.queue_epoch).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+    assert len(task_ids) == 2
+    async with UnitOfWork(session_factory) as uow:
+        start = await EarnService(
+            uow.session, view_confirm_secret="secret", clock=FixedClock(t0)
+        ).create_attempt(worker_id, task_ids[0], ttl_minutes=30)
+        attempt_id = start.attempt_id
+    async with UnitOfWork(session_factory) as uow:
+        settled = await SettlementService(
+            uow.session, clock=FixedClock(t0 + timedelta(seconds=11))
+        ).settle_attempt(
+            attempt_id,
+            user_id=worker_id,
+            verifier_result={"method": "timed_confirmation"},
+        )
+        assert settled.status == AttemptStatus.SETTLED.value
+    async with session_factory() as session:
+        # C=1<M=2, A=0, R=55: legitimate state before the fixture discrepancy.
+        assert await _campaign_escrow_balance(session, campaign_id) == 55
+        campaign = await session.get(Campaign, campaign_id)
+        assert campaign is not None and campaign.status is CampaignStatus.ACTIVE
+
+    # Persisted unexplained discrepancy: C<M, A=0, R=5<G under immutable ledger.
+    await _corrupt_campaign_escrow_balance(session_factory, campaign_id, balance=5)
+    async with session_factory() as session:
+        ledger_before = int(
+            (await session.execute(text("SELECT count(*) FROM ledger_transactions"))).scalar_one()
+        )
+        owner_balance_before = int(
+            (
+                await session.execute(
+                    select(WalletAccount.balance).where(WalletAccount.id == account_id)
+                )
+            ).scalar_one()
+        )
+
+    async with UnitOfWork(session_factory) as uow:
+        duplicate = await SettlementService(
+            uow.session, clock=FixedClock(t0 + timedelta(seconds=12))
+        ).settle_attempt(
+            attempt_id,
+            user_id=worker_id,
+            verifier_result={"method": "timed_confirmation"},
+        )
+        assert duplicate.duplicate is True
+        assert duplicate.status == AttemptStatus.SETTLED.value
+
+    async with session_factory() as session:
+        campaign = await session.get(Campaign, campaign_id)
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None
+        assert campaign.status is CampaignStatus.PAUSED
+        assert campaign.pause_reason is PauseReason.POLICY_REVIEW
+        assert campaign.pause_detail == ANOMALY_CODE
+        assert campaign.draining_started_at is None
+        assert campaign.closed_at is None
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        tasks = list(
+            (
+                await session.execute(
+                    select(Task).where(Task.campaign_id == campaign_id).order_by(Task.id)
+                )
+            ).scalars()
+        )
+        assert tasks[0].status is TaskStatus.COMPLETED
+        assert tasks[1].status is TaskStatus.PAUSED
+        assert tasks[1].pause_reason is PauseReason.POLICY_REVIEW
+        assert tasks[1].pause_detail == ANOMALY_CODE
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            await session.execute(
+                select(WalletAccount.balance).where(WalletAccount.id == account_id)
+            )
+        ).scalar_one() == owner_balance_before
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+    # Owner Resume cannot clear the review pause; repeated finalization and
+    # duplicate settlement never add audit/ticket/outbox rows, epoch bumps,
+    # refunds, or ledger transactions.
+    with pytest.raises(CampaignError) as exc:
+        async with UnitOfWork(session_factory) as uow:
+            await CampaignService(uow.session).resume(owner_id, campaign_id)
+    assert exc.value.code == "campaign_not_resumable"
+    with pytest.raises(CampaignError) as exc:
+        async with UnitOfWork(session_factory) as uow:
+            await CampaignService(uow.session).cancel(owner_id, campaign_id)
+    assert exc.value.code == "campaign_not_cancellable"
+    async with UnitOfWork(session_factory) as uow:
+        expired = await CampaignService(
+            uow.session, clock=FixedClock(t0 + timedelta(seconds=13))
+        ).expire(owner_id, campaign_id)
+        assert expired.changed is False
+        assert expired.refunded == 0
+    async with UnitOfWork(session_factory) as uow:
+        again = await SettlementService(
+            uow.session, clock=FixedClock(t0 + timedelta(seconds=14))
+        ).settle_attempt(
+            attempt_id,
+            user_id=worker_id,
+            verifier_result={"method": "timed_confirmation"},
+        )
+        assert again.duplicate is True
+        campaign = await uow.session.get(Campaign, campaign_id)
+        auto = (
+            await uow.session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None and campaign.status is CampaignStatus.PAUSED
+        assert auto.is_active is False and auto.queue_epoch == epoch_before + 1
+    async with session_factory() as session:
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+
+async def test_auto_escrow_shortfall_worker_fails_closed_to_policy_review(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        owner, account_id = await funded_owner(uow.session, 30210, amount=500)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session, owner.id, source.id, key="anomaly-worker", budget=105, gross=50
+        )
+        campaign_id, owner_id = campaign.id, owner.id
+        owner_telegram_id = owner.telegram_id
+        epoch_before = (
+            await uow.session.execute(
+                select(AutoCampaign.queue_epoch).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        await ingest_channel_post(
+            uow.session, event=post_event(211, update_id=2011), max_queue_rows=100
+        )
+        await ingest_channel_post(
+            uow.session, event=post_event(212, update_id=2012), max_queue_rows=100
+        )
+    await _corrupt_campaign_escrow_balance(session_factory, campaign_id, balance=5)
+    async with session_factory() as session:
+        work_ids = list(
+            (
+                await session.execute(select(AutoCampaignWork.id).order_by(AutoCampaignWork.id))
+            ).scalars()
+        )
+        ledger_before = int(
+            (await session.execute(text("SELECT count(*) FROM ledger_transactions"))).scalar_one()
+        )
+        owner_balance_before = int(
+            (
+                await session.execute(
+                    select(WalletAccount.balance).where(WalletAccount.id == account_id)
+                )
+            ).scalar_one()
+        )
+    assert len(work_ids) == 2
+
+    created = await process_due_auto_work(session_factory, limit=1)
+    assert created == 0
+    async with session_factory() as session:
+        # C=0<M=2, A=0, C+A<M and R=5<G: anomaly, not a queue skip.
+        assert (await session.execute(select(func.count()).select_from(Task))).scalar_one() == 0
+        campaign = await session.get(Campaign, campaign_id)
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None
+        assert campaign.status is CampaignStatus.PAUSED
+        assert campaign.pause_reason is PauseReason.POLICY_REVIEW
+        assert campaign.pause_detail == ANOMALY_CODE
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        first_work = await session.get(AutoCampaignWork, work_ids[0])
+        second_work = await session.get(AutoCampaignWork, work_ids[1])
+        assert first_work is not None and second_work is not None
+        assert first_work.status is AutoWorkStatus.FAILED
+        assert first_work.failure_code == ANOMALY_CODE
+        assert first_work.terminal_at is not None
+        assert first_work.lease_owner is None
+        assert first_work.failure_code not in {"budget_unavailable", "capacity_reached"}
+        assert second_work.status is AutoWorkStatus.PENDING
+        assert second_work.queue_epoch == epoch_before
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            await session.execute(
+                select(WalletAccount.balance).where(WalletAccount.id == account_id)
+            )
+        ).scalar_one() == owner_balance_before
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+    # Residual pending work for the inactive policy-review campaign is swept
+    # with the same durable anomaly reason and still creates no task.
+    cancelled = await sweep_auto_work(session_factory)
+    assert cancelled == 1
+    assert await process_due_auto_work(session_factory) == 0
+    async with session_factory() as session:
+        second_work = await session.get(AutoCampaignWork, work_ids[1])
+        assert second_work is not None
+        assert second_work.status is AutoWorkStatus.CANCELLED
+        assert second_work.failure_code == ANOMALY_CODE
+        assert second_work.terminal_at is not None
+        assert (await session.execute(select(func.count()).select_from(Task))).scalar_one() == 0
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+
+async def test_missing_auto_escrow_account_worker_fails_closed_to_policy_review(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        owner, account_id = await funded_owner(uow.session, 30220, amount=500)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session, owner.id, source.id, key="missing-worker", budget=105, gross=50
+        )
+        campaign_id, owner_id = campaign.id, owner.id
+        owner_telegram_id = owner.telegram_id
+        epoch_before = (
+            await uow.session.execute(
+                select(AutoCampaign.queue_epoch).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        await ingest_channel_post(
+            uow.session, event=post_event(221, update_id=2021), max_queue_rows=100
+        )
+    await _remove_campaign_escrow_account(session_factory, campaign_id)
+    async with session_factory() as session:
+        work_id = (await session.execute(select(AutoCampaignWork.id))).scalar_one()
+        ledger_before = int(
+            (await session.execute(text("SELECT count(*) FROM ledger_transactions"))).scalar_one()
+        )
+        owner_balance_before = int(
+            (
+                await session.execute(
+                    select(WalletAccount.balance).where(WalletAccount.id == account_id)
+                )
+            ).scalar_one()
+        )
+
+    created = await process_due_auto_work(session_factory)
+    assert created == 0
+    async with session_factory() as session:
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(WalletAccount)
+                .where(
+                    WalletAccount.owner_type == WalletOwnerType.CAMPAIGN,
+                    WalletAccount.owner_id == campaign_id,
+                    WalletAccount.account_type == WalletAccountType.CAMPAIGN_ESCROW,
+                )
+            )
+        ).scalar_one() == 0
+        assert (await session.execute(select(func.count()).select_from(Task))).scalar_one() == 0
+        work = await session.get(AutoCampaignWork, work_id)
+        assert work is not None
+        assert work.status is AutoWorkStatus.FAILED
+        assert work.failure_code == ANOMALY_CODE
+        assert work.failure_code != "budget_unavailable"
+        campaign = await session.get(Campaign, campaign_id)
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None
+        assert campaign.status is CampaignStatus.PAUSED
+        assert campaign.pause_reason is PauseReason.POLICY_REVIEW
+        assert campaign.pause_detail == ANOMALY_CODE
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        assert (
+            await session.execute(
+                select(WalletAccount.balance).where(WalletAccount.id == account_id)
+            )
+        ).scalar_one() == owner_balance_before
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+
+async def test_missing_auto_escrow_account_start_fails_closed_to_policy_review(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        owner, account_id = await funded_owner(uow.session, 30230, amount=500)
+        worker = await make_user(uow.session, 30231)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session, owner.id, source.id, key="missing-start", budget=105, gross=50
+        )
+        campaign_id, owner_id = campaign.id, owner.id
+        owner_telegram_id = owner.telegram_id
+        worker_id = worker.id
+        epoch_before = (
+            await uow.session.execute(
+                select(AutoCampaign.queue_epoch).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        await ingest_channel_post(
+            uow.session, event=post_event(231, update_id=2031), max_queue_rows=100
+        )
+    await process_due_auto_work(session_factory)
+    async with session_factory() as session:
+        task_id = (await session.execute(select(Task.id))).scalar_one()
+    await _remove_campaign_escrow_account(session_factory, campaign_id)
+    async with session_factory() as session:
+        ledger_before = int(
+            (await session.execute(text("SELECT count(*) FROM ledger_transactions"))).scalar_one()
+        )
+        owner_balance_before = int(
+            (
+                await session.execute(
+                    select(WalletAccount.balance).where(WalletAccount.id == account_id)
+                )
+            ).scalar_one()
+        )
+
+    with pytest.raises(CampaignExhaustedError) as exc:
+        async with UnitOfWork(session_factory) as uow:
+            await EarnService(uow.session, view_confirm_secret="secret").create_attempt(
+                worker_id, task_id, ttl_minutes=30
+            )
+    assert exc.value.code == "campaign_exhausted"
+    async with session_factory() as session:
+        # The route persisted despite the rejected Start, with no attempt/escrow
+        # row, no recreated campaign escrow and no financial movement.
+        assert (
+            await session.execute(select(func.count()).select_from(TaskAttempt))
+        ).scalar_one() == 0
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(WalletAccount)
+                .where(
+                    WalletAccount.owner_type == WalletOwnerType.CAMPAIGN,
+                    WalletAccount.owner_id == campaign_id,
+                    WalletAccount.account_type == WalletAccountType.CAMPAIGN_ESCROW,
+                )
+            )
+        ).scalar_one() == 0
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(WalletAccount)
+                .where(WalletAccount.owner_type == WalletOwnerType.ATTEMPT)
+            )
+        ).scalar_one() == 0
+        task = await session.get(Task, task_id)
+        assert task is not None
+        assert task.status is TaskStatus.PAUSED
+        assert task.pause_reason is PauseReason.POLICY_REVIEW
+        assert task.pause_detail == ANOMALY_CODE
+        campaign = await session.get(Campaign, campaign_id)
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None
+        assert campaign.status is CampaignStatus.PAUSED
+        assert campaign.pause_reason is PauseReason.POLICY_REVIEW
+        assert campaign.pause_detail == ANOMALY_CODE
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        assert (
+            await session.execute(
+                select(WalletAccount.balance).where(WalletAccount.id == account_id)
+            )
+        ).scalar_one() == owner_balance_before
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )

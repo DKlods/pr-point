@@ -13,6 +13,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.auto_sources import source_username_is_safe
+from pr_point.application.campaign_anomaly import (
+    AUTO_REVIEW_ELIGIBLE_STATUSES,
+    detect_auto_escrow_anomaly,
+    is_policy_review_campaign,
+    load_existing_campaign_escrow,
+    route_auto_campaign_to_policy_review,
+)
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.application.nonces import new_web_app_nonce
 from pr_point.application.reactions import (
@@ -980,6 +987,8 @@ class EarnService:
         now: datetime,
         *,
         check_capacity: bool,
+        auto_campaign: AutoCampaign | None = None,
+        route_anomaly: bool = False,
     ) -> int | None:
         if user.status is not UserStatus.ACTIVE:
             raise UserNotEligibleError("user cannot start new attempts")
@@ -999,6 +1008,37 @@ class EarnService:
             if not self._auto_task_identity_safe(task, source):
                 raise TaskNotAvailableError("source username is not verified")
         if check_capacity:
+            completed_total: int | None = None
+            active_reservations: int | None = None
+            if task.source_post_id is not None:
+                completed_total, active_reservations = await self._auto_campaign_usage(campaign)
+                anomaly = await detect_auto_escrow_anomaly(
+                    self.session,
+                    campaign,
+                    completed_total=completed_total,
+                    active_reservations=active_reservations,
+                    flush=False,
+                )
+                if anomaly is not None:
+                    # Missing/negative escrow or an unexplained shortfall with
+                    # C < M outside reservation pressure is an invariant
+                    # anomaly, never ordinary budget exhaustion. A locked
+                    # Start transition routes the campaign to policy review
+                    # and must persist even though Start itself is rejected;
+                    # preflight remains strictly read-only.
+                    if route_anomaly:
+                        if auto_campaign is None:
+                            raise TaskNotAvailableError("auto campaign is missing")
+                        await route_auto_campaign_to_policy_review(
+                            self.session,
+                            campaign,
+                            auto_campaign=auto_campaign,
+                            anomaly=anomaly,
+                        )
+                    error = CampaignExhaustedError("campaign escrow anomaly requires policy review")
+                    if route_anomaly:
+                        error.commit_on_raise = True
+                    raise error
             active = (
                 await self.session.execute(
                     select(func.count(TaskAttempt.id)).where(
@@ -1010,7 +1050,7 @@ class EarnService:
             if task.completed_count + active >= task.max_completions:
                 raise CampaignExhaustedError("task capacity reached")
             if task.source_post_id is not None:
-                completed_total, active_reservations = await self._auto_campaign_usage(campaign)
+                assert completed_total is not None and active_reservations is not None
                 if completed_total >= campaign.max_completions:
                     raise CampaignExhaustedError("campaign capacity reached")
                 if (
@@ -1021,18 +1061,19 @@ class EarnService:
                     # already reserved by a live attempt. Reject this new Start
                     # without declaring permanent exhaustion or mutating state.
                     raise TaskNotAvailableError("reservation pressure")
-            escrow_balance = (
-                await self.session.execute(
-                    select(func.coalesce(WalletAccount.balance, 0)).where(
-                        WalletAccount.owner_type == WalletOwnerType.CAMPAIGN,
-                        WalletAccount.owner_id == campaign.id,
-                        WalletAccount.account_type == WalletAccountType.CAMPAIGN_ESCROW,
-                        WalletAccount.currency == "PTS",
+            else:
+                escrow_balance = (
+                    await self.session.execute(
+                        select(func.coalesce(WalletAccount.balance, 0)).where(
+                            WalletAccount.owner_type == WalletOwnerType.CAMPAIGN,
+                            WalletAccount.owner_id == campaign.id,
+                            WalletAccount.account_type == WalletAccountType.CAMPAIGN_ESCROW,
+                            WalletAccount.currency == "PTS",
+                        )
                     )
-                )
-            ).scalar_one_or_none() or 0
-            if escrow_balance < campaign.gross_cost_per_completion:
-                raise CampaignExhaustedError("campaign escrow cannot cover one completion")
+                ).scalar_one_or_none() or 0
+                if escrow_balance < campaign.gross_cost_per_completion:
+                    raise CampaignExhaustedError("campaign escrow cannot cover one completion")
         if campaign.premium_only and not user.is_premium:
             raise UserNotEligibleError("premium is required")
         if await self._has_completion(user.id, task.id):
@@ -1233,6 +1274,17 @@ class EarnService:
             web_app_nonce=web_app_nonce,
         )
 
+    async def _discard_pending_attempt(self, attempt: TaskAttempt, escrow: WalletAccount) -> None:
+        """Remove freshly flushed Start rows before a fail-closed commit.
+
+        The anomaly transition is persisted with ``commit_on_raise``; partial
+        attempt/escrow rows from this rejected Start must never commit with it.
+        """
+        await self.session.delete(attempt)
+        await self.session.flush()
+        await self.session.delete(escrow)
+        await self.session.flush()
+
     async def _create_attempt_escrow(self) -> WalletAccount:
         """Create an unowned attempt escrow before the attempt row exists."""
         # The attempt PK is GENERATED ALWAYS, so the attempt cannot be inserted
@@ -1331,7 +1383,7 @@ class EarnService:
 
     async def _lock_auto_start_context(
         self, task_id: int, campaign_id: int
-    ) -> tuple[Task, Campaign]:
+    ) -> tuple[Task, Campaign, AutoCampaign]:
         """Lock an auto task in the global lock order before validation.
 
         Order: ``AutoSourceConnection -> AutoCampaign -> AutoSourcePost ->
@@ -1399,6 +1451,30 @@ class EarnService:
             )
         ).scalar_one()
 
+        if campaign.status in AUTO_REVIEW_ELIGIBLE_STATUSES and not is_policy_review_campaign(
+            campaign
+        ):
+            completed_total, active_reservations = await self._auto_campaign_usage(campaign)
+            anomaly = await detect_auto_escrow_anomaly(
+                self.session,
+                campaign,
+                completed_total=completed_total,
+                active_reservations=active_reservations,
+                flush=False,
+            )
+            if anomaly is not None:
+                # A legacy or raced drain/pause with an unexplained escrow
+                # discrepancy is an invariant anomaly: fail closed to policy
+                # review even though the campaign is no longer ACTIVE.
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=locked_auto,
+                    anomaly=anomaly,
+                )
+                error = CampaignExhaustedError("campaign escrow anomaly requires policy review")
+                error.commit_on_raise = True
+                raise error
         if not locked_auto.is_active:
             raise TaskNotAvailableError("auto campaign is not active")
         if (
@@ -1421,7 +1497,7 @@ class EarnService:
             raise TaskNotAvailableError("source is unavailable")
         if campaign.status is not CampaignStatus.ACTIVE:
             raise TaskNotAvailableError("campaign is not active")
-        return task, campaign
+        return task, campaign, locked_auto
 
     async def create_attempt(
         self,
@@ -1449,8 +1525,11 @@ class EarnService:
         if row is None:
             raise TaskNotFoundError()
         task, campaign = row
+        auto_campaign: AutoCampaign | None = None
         if task.source_post_id is not None:
-            task, campaign = await self._lock_auto_start_context(task.id, campaign.id)
+            task, campaign, auto_campaign = await self._lock_auto_start_context(
+                task.id, campaign.id
+            )
         else:
             locked = (
                 await self.session.execute(
@@ -1473,7 +1552,14 @@ class EarnService:
             )
         current = await self.clock.now(self.session)
         chat_id = await self._validate_common(
-            user, task, campaign, category, current, check_capacity=True
+            user,
+            task,
+            campaign,
+            category,
+            current,
+            check_capacity=True,
+            auto_campaign=auto_campaign,
+            route_anomaly=auto_campaign is not None,
         )
         confirm_after = None
         web_app_nonce = None
@@ -1560,14 +1646,44 @@ class EarnService:
         escrow.owner_id = attempt.id
         await self.session.flush()
 
-        campaign_escrow = await self.ledger.get_or_create_account(
-            owner_type=WalletOwnerType.CAMPAIGN,
-            owner_id=campaign.id,
-            account_type=WalletAccountType.CAMPAIGN_ESCROW,
-        )
-        locked = await self.ledger.lock_accounts([campaign_escrow.id, escrow.id])
-        if locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion:
-            raise CampaignExhaustedError("campaign escrow cannot cover one completion")
+        if auto_campaign is not None:
+            campaign_escrow = await load_existing_campaign_escrow(self.session, campaign.id)
+            if campaign_escrow is None:
+                await self._discard_pending_attempt(attempt, escrow)
+                anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=False)
+                if anomaly is not None:
+                    await route_auto_campaign_to_policy_review(
+                        self.session,
+                        campaign,
+                        auto_campaign=auto_campaign,
+                        anomaly=anomaly,
+                    )
+                error = CampaignExhaustedError("campaign escrow anomaly requires policy review")
+                error.commit_on_raise = True
+                raise error
+            locked = await self.ledger.lock_accounts([campaign_escrow.id, escrow.id])
+            if locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion:
+                await self._discard_pending_attempt(attempt, escrow)
+                anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=False)
+                if anomaly is not None:
+                    await route_auto_campaign_to_policy_review(
+                        self.session,
+                        campaign,
+                        auto_campaign=auto_campaign,
+                        anomaly=anomaly,
+                    )
+                error = CampaignExhaustedError("campaign escrow anomaly requires policy review")
+                error.commit_on_raise = True
+                raise error
+        else:
+            campaign_escrow = await self.ledger.get_or_create_account(
+                owner_type=WalletOwnerType.CAMPAIGN,
+                owner_id=campaign.id,
+                account_type=WalletAccountType.CAMPAIGN_ESCROW,
+            )
+            locked = await self.ledger.lock_accounts([campaign_escrow.id, escrow.id])
+            if locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion:
+                raise CampaignExhaustedError("campaign escrow cannot cover one completion")
 
         await self.ledger.post(
             operation_type=LedgerOperationType.ATTEMPT_RESERVE,

@@ -17,10 +17,17 @@ import logging
 import os
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.auto_sources import source_username_is_safe
+from pr_point.application.campaign_anomaly import (
+    ANOMALY_WORK_FAILURE_CODE,
+    auto_campaign_usage,
+    detect_auto_escrow_anomaly,
+    is_policy_review_campaign,
+    route_auto_campaign_to_policy_review,
+)
 from pr_point.application.clock import Clock, DatabaseClock
 from pr_point.domain.enums import (
     AttemptStatus,
@@ -32,8 +39,6 @@ from pr_point.domain.enums import (
     TaskStatus,
     TaskType,
     VerifierMode,
-    WalletAccountType,
-    WalletOwnerType,
 )
 from pr_point.infrastructure.db.models.campaign import (
     AutoCampaign,
@@ -43,8 +48,6 @@ from pr_point.infrastructure.db.models.campaign import (
     Campaign,
     Task,
 )
-from pr_point.infrastructure.db.models.task_execution import TaskAttempt
-from pr_point.infrastructure.db.models.wallet import WalletAccount
 from pr_point.infrastructure.db.unit_of_work import UnitOfWork
 
 logger = logging.getLogger(__name__)
@@ -187,6 +190,14 @@ async def process_work_item(
         ):
             # Lost the lease or another worker already resolved it.
             return "skipped"
+        if campaign is not None and is_policy_review_campaign(campaign):
+            return await _terminal(
+                uow.session,
+                work,
+                moment,
+                AutoWorkStatus.CANCELLED,
+                ANOMALY_WORK_FAILURE_CODE,
+            )
         if work.queue_epoch != auto.queue_epoch or not auto.is_active:
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.CANCELLED, "stale_epoch"
@@ -198,6 +209,32 @@ async def process_work_item(
                 moment,
                 AutoWorkStatus.CANCELLED,
                 "campaign_inactive",
+            )
+        completed_total, active_reservations = await auto_campaign_usage(session, campaign.id)
+        anomaly = await detect_auto_escrow_anomaly(
+            session,
+            campaign,
+            completed_total=completed_total,
+            active_reservations=active_reservations,
+            flush=False,
+        )
+        if anomaly is not None:
+            # Unexplained auto-campaign escrow shortage (or a missing/negative
+            # account) is an invariant anomaly, never ordinary budget
+            # exhaustion: fail closed to human policy review and invalidate
+            # work with a durable anomaly reason, without creating a task.
+            await route_auto_campaign_to_policy_review(
+                session,
+                campaign,
+                auto_campaign=auto,
+                anomaly=anomaly,
+            )
+            return await _terminal(
+                uow.session,
+                work,
+                moment,
+                AutoWorkStatus.FAILED,
+                ANOMALY_WORK_FAILURE_CODE,
             )
         if (
             source is None
@@ -227,15 +264,7 @@ async def process_work_item(
                 uow.session, work, moment, AutoWorkStatus.EXPIRED, "deferral_expired"
             )
 
-        completed_total = (
-            await session.execute(
-                select(func.coalesce(func.sum(Task.completed_count), 0)).where(
-                    Task.campaign_id == campaign.id
-                )
-            )
-        ).scalar_one()
-        capacity = int(completed_total)
-        if capacity >= campaign.max_completions:
+        if completed_total >= campaign.max_completions:
             if auto.is_active:
                 # Permanent exhaustion: stop new ingestion/task creation and
                 # invalidate remaining queued work; live reservations still
@@ -245,39 +274,16 @@ async def process_work_item(
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.SKIPPED, "capacity_reached"
             )
-        active_reservations = (
-            await session.execute(
-                select(func.count(TaskAttempt.id))
-                .join(Task, Task.id == TaskAttempt.task_id)
-                .where(
-                    Task.campaign_id == campaign.id,
-                    TaskAttempt.status.in_(_ACTIVE_ATTEMPT_STATUSES),
-                )
-            )
-        ).scalar_one()
-        escrow = (
-            await session.execute(
-                select(WalletAccount).where(
-                    WalletAccount.owner_type == WalletOwnerType.CAMPAIGN,
-                    WalletAccount.owner_id == campaign.id,
-                    WalletAccount.account_type == WalletAccountType.CAMPAIGN_ESCROW,
-                    WalletAccount.currency == "PTS",
-                )
-            )
-        ).scalar_one_or_none()
-        escrow_low = escrow is None or escrow.balance < campaign.gross_cost_per_completion
-        if int(active_reservations) and capacity + int(active_reservations) >= (
-            campaign.max_completions
+        if (
+            active_reservations
+            and completed_total < campaign.max_completions
+            and completed_total + active_reservations >= campaign.max_completions
         ):
             # C < M and C + A >= M: every remaining completion slot is already
             # reserved by a live attempt. The low escrow balance is temporary
             # reservation pressure, not permanent exhaustion. Defer under the
             # bounded queue policy so capacity reopens after a release.
             return await _defer(uow.session, work, moment, "reservation_pressure")
-        if escrow_low:
-            return await _terminal(
-                uow.session, work, moment, AutoWorkStatus.SKIPPED, "budget_unavailable"
-            )
         if post.edited_at is not None:
             return await _terminal(
                 uow.session, work, moment, AutoWorkStatus.CANCELLED, "post_edited"
@@ -515,6 +521,18 @@ async def sweep_auto_work(
             ).scalar_one_or_none()
             if auto is None:
                 continue
+            campaign = (
+                await uow.session.execute(
+                    select(Campaign)
+                    .where(Campaign.id == auto.campaign_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            failure_code = (
+                ANOMALY_WORK_FAILURE_CODE
+                if campaign is not None and is_policy_review_campaign(campaign)
+                else "campaign_inactive"
+            )
             rows = list(
                 (
                     await uow.session.execute(
@@ -532,7 +550,7 @@ async def sweep_auto_work(
             )
             for work in rows:
                 work.status = AutoWorkStatus.CANCELLED
-                work.failure_code = "campaign_inactive"
+                work.failure_code = failure_code
                 work.terminal_at = moment
                 work.lease_owner = None
                 work.lease_expires_at = None

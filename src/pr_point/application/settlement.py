@@ -8,6 +8,12 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.campaign_anomaly import (
+    AUTO_REVIEW_ELIGIBLE_STATUSES,
+    detect_auto_escrow_anomaly,
+    load_existing_campaign_escrow,
+    route_auto_campaign_to_policy_review,
+)
 from pr_point.application.campaign_finance import (
     maybe_finalize_cancellation,
     refund_unreserved_escrow,
@@ -107,6 +113,8 @@ class SettlementService:
             completion = await self._completion_for_attempt(attempt.id)
             if completion is None:
                 raise SettlementError("settled_without_completion")
+            if auto_campaign is not None:
+                await self._route_auto_anomaly_if_needed(campaign, auto_campaign, flush=False)
             return self._outcome(completion, duplicate=True)
 
         if attempt.status not in ACTIVE_ATTEMPT_STATUSES:
@@ -125,7 +133,7 @@ class SettlementService:
                 raise SettlementError("view_not_ready")
 
         if attempt.expires_at <= current:
-            await self._release_locked(
+            release = await self._release_locked(
                 attempt,
                 task=task,
                 campaign=campaign,
@@ -134,6 +142,8 @@ class SettlementService:
                 failure_code="expired",
                 now=current,
             )
+            if not release.released:
+                return self._unreleased_outcome(attempt)
             return self._released_outcome(attempt, expired=True)
 
         existing = await self._completion_for_attempt(attempt.id)
@@ -142,13 +152,15 @@ class SettlementService:
             attempt.settled_at = attempt.settled_at or current
             attempt.closed_at = attempt.closed_at or current
             await self.session.flush()
+            if auto_campaign is not None:
+                await self._route_auto_anomaly_if_needed(campaign, auto_campaign, flush=False)
             return self._outcome(existing, duplicate=True)
 
         if (
             task.status in UNAVAILABLE_TASK_STATUSES
             or campaign.status in UNAVAILABLE_CAMPAIGN_STATUSES
         ):
-            await self._release_locked(
+            release = await self._release_locked(
                 attempt,
                 task=task,
                 campaign=campaign,
@@ -157,10 +169,12 @@ class SettlementService:
                 failure_code="task_unavailable",
                 now=current,
             )
+            if not release.released:
+                return self._unreleased_outcome(attempt)
             return self._released_outcome(attempt)
 
         if task.completed_count >= task.max_completions:
-            await self._release_locked(
+            release = await self._release_locked(
                 attempt,
                 task=task,
                 campaign=campaign,
@@ -169,6 +183,8 @@ class SettlementService:
                 failure_code="capacity_reached",
                 now=current,
             )
+            if not release.released:
+                return self._unreleased_outcome(attempt)
             return self._released_outcome(attempt)
 
         # The performer row was already locked first by ``_lock_context`` in
@@ -194,14 +210,20 @@ class SettlementService:
             account_type=WalletAccountType.USER_AVAILABLE,
         )
         fee_account = await self.ledger.get_system_account(WalletAccountType.PLATFORM_FEE_REVENUE)
-        campaign_escrow = await self.ledger.get_or_create_account(
-            owner_type=WalletOwnerType.CAMPAIGN,
-            owner_id=campaign.id,
-            account_type=WalletAccountType.CAMPAIGN_ESCROW,
-        )
-        locked = await self.ledger.lock_accounts(
-            [escrow.id, performer_account.id, fee_account.id, campaign_escrow.id]
-        )
+        if auto_campaign is not None:
+            # Auto-campaign anomalies must fail closed: never recreate a
+            # missing campaign escrow account as a side effect of settlement.
+            campaign_escrow = await load_existing_campaign_escrow(self.session, campaign.id)
+        else:
+            campaign_escrow = await self.ledger.get_or_create_account(
+                owner_type=WalletOwnerType.CAMPAIGN,
+                owner_id=campaign.id,
+                account_type=WalletAccountType.CAMPAIGN_ESCROW,
+            )
+        account_ids = [escrow.id, performer_account.id, fee_account.id]
+        if campaign_escrow is not None:
+            account_ids.append(campaign_escrow.id)
+        locked = await self.ledger.lock_accounts(account_ids)
         if locked[escrow.id].balance < gross:
             raise SettlementError("attempt_escrow_underfunded")
 
@@ -259,26 +281,15 @@ class SettlementService:
         user.completed_tasks_count += 1
         await refresh_user_level(self.session, user)
 
-        if campaign.status is CampaignStatus.ACTIVE:
+        auto_review = False
+        if auto_campaign is not None:
+            auto_review = await self._route_auto_anomaly_if_needed(campaign, auto_campaign)
+
+        if not auto_review and campaign.status is CampaignStatus.ACTIVE:
             expired = campaign.expires_at is not None and campaign.expires_at <= current
             if auto_campaign is not None:
                 completed_total = await self._campaign_completed_total(campaign.id)
-                active_reservations = await self._campaign_active_reservation_count(campaign.id)
                 capacity_reached = completed_total >= campaign.max_completions
-                # C < M and C + A >= M: every remaining completion slot is
-                # already reserved by a live attempt. The low escrow balance is
-                # temporary reservation pressure, never permanent exhaustion:
-                # keep the campaign and AutoCampaign active and never advance
-                # the epoch. New Starts are already rejected by capacity checks
-                # and posts may defer under queue policy until a release.
-                reservation_pressure = (
-                    completed_total < campaign.max_completions
-                    and completed_total + active_reservations >= campaign.max_completions
-                )
-                escrow_short = (
-                    locked[campaign_escrow.id].balance < campaign.gross_cost_per_completion
-                )
-                budget_exhausted = escrow_short and not reservation_pressure
                 if expired:
                     # Preserve the explicit staged expiry drain: refund the
                     # unreserved escrow now and finalize as EXPIRED once no
@@ -306,7 +317,10 @@ class SettlementService:
                             actor_user_id=campaign.owner_id,
                             reason_code="expired",
                         )
-                elif capacity_reached or budget_exhausted:
+                elif capacity_reached:
+                    # Permanent exhaustion C >= M is the only capacity drain
+                    # for an auto campaign: never DRAINING with C < M, and an
+                    # escrow anomaly was already routed to policy review.
                     campaign.status = CampaignStatus.DRAINING
                     campaign.draining_started_at = current
                     campaign.activated_at = campaign.activated_at or current
@@ -326,12 +340,14 @@ class SettlementService:
                     campaign.activated_at = campaign.activated_at or current
                     await self._maybe_finalize_capacity_drain(campaign, auto_campaign, current)
         elif (
-            campaign.status is CampaignStatus.DRAINING
+            not auto_review
+            and campaign.status is CampaignStatus.DRAINING
             and campaign.cancellation_requested_at is None
         ):
             await self._maybe_finalize_capacity_drain(campaign, auto_campaign, current)
 
-        await maybe_finalize_cancellation(self.session, campaign, now=current)
+        if not auto_review:
+            await maybe_finalize_cancellation(self.session, campaign, now=current)
 
         if user.referred_by_user_id is not None:
             # The rate is selected from the referred user's Premium snapshot at
@@ -517,6 +533,32 @@ class SettlementService:
                 raise SettlementError("attempt_owner_changed")
         return user, attempt, task, campaign, auto_campaign
 
+    async def _route_auto_anomaly_if_needed(
+        self,
+        campaign: Campaign,
+        auto_campaign: AutoCampaign,
+        *,
+        flush: bool = True,
+    ) -> bool:
+        """Route an auto-campaign escrow invariant anomaly to policy review.
+
+        Returns True when an anomaly was detected (including when the campaign
+        was already paused for policy review), so callers skip drain/refund
+        transitions. The helper never moves money.
+        """
+        if campaign.status not in AUTO_REVIEW_ELIGIBLE_STATUSES:
+            return False
+        anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=flush)
+        if anomaly is None:
+            return False
+        await route_auto_campaign_to_policy_review(
+            self.session,
+            campaign,
+            auto_campaign=auto_campaign,
+            anomaly=anomaly,
+        )
+        return True
+
     async def _release_locked(
         self,
         attempt: TaskAttempt,
@@ -528,14 +570,36 @@ class SettlementService:
         failure_code: str,
         now: datetime,
     ) -> ReleaseOutcome:
-        destination = await self.ledger.get_or_create_account(
-            owner_type=WalletOwnerType.CAMPAIGN,
-            owner_id=campaign.id,
-            account_type=WalletAccountType.CAMPAIGN_ESCROW,
-        )
         escrow = await self.session.get(WalletAccount, attempt.escrow_account_id)
         if escrow is None:
             raise SettlementError("attempt_escrow_missing")
+        auto_review = False
+        if auto_campaign is not None:
+            destination = await load_existing_campaign_escrow(self.session, campaign.id)
+            if destination is None:
+                # Fail closed without recreating the missing destination or
+                # inventing a compensating ledger movement: route the campaign
+                # to policy review and leave the active-attempt escrow intact.
+                await self._route_auto_anomaly_if_needed(campaign, auto_campaign)
+                await self.session.flush()
+                return ReleaseOutcome(
+                    attempt_id=attempt.id,
+                    released=False,
+                    status=attempt.status.value,
+                    destination="none",
+                )
+            # A persisted shortfall must be classified before the release
+            # moves the reserved amount back into campaign escrow (which would
+            # otherwise mask a missing/negative/insufficient state).
+            auto_review = await self._route_auto_anomaly_if_needed(
+                campaign, auto_campaign, flush=False
+            )
+        else:
+            destination = await self.ledger.get_or_create_account(
+                owner_type=WalletOwnerType.CAMPAIGN,
+                owner_id=campaign.id,
+                account_type=WalletAccountType.CAMPAIGN_ESCROW,
+            )
         locked = await self.ledger.lock_accounts([escrow.id, destination.id])
         if locked[escrow.id].balance < attempt.reserved_amount:
             raise SettlementError("attempt_escrow_underfunded")
@@ -561,17 +625,25 @@ class SettlementService:
         attempt.status = status
         attempt.failure_code = failure_code
         attempt.closed_at = now
+        await self.session.flush()
+
+        if not auto_review and auto_campaign is not None:
+            auto_review = await self._route_auto_anomaly_if_needed(
+                campaign, auto_campaign, flush=False
+            )
 
         # A capacity-related drain (manual or auto) must reopen/finalize as
         # soon as the last reservation resolves instead of remaining stuck in
         # DRAINING. Explicit cancellation/expiry drains finalize below.
         if (
-            campaign.status is CampaignStatus.DRAINING
+            not auto_review
+            and campaign.status is CampaignStatus.DRAINING
             and campaign.cancellation_requested_at is None
         ):
             await self._maybe_finalize_capacity_drain(campaign, auto_campaign, now)
 
-        await maybe_finalize_cancellation(self.session, campaign, now=now)
+        if not auto_review:
+            await maybe_finalize_cancellation(self.session, campaign, now=now)
 
         user = await self.session.get(User, attempt.user_id)
         if user is not None:
@@ -659,6 +731,15 @@ class SettlementService:
             return False
         await self.session.flush()
         if auto_campaign is not None:
+            anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=False)
+            if anomaly is not None:
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+                return False
             completed_total = await self._campaign_completed_total(campaign.id)
             if completed_total < campaign.max_completions:
                 return False
@@ -727,6 +808,20 @@ class SettlementService:
             fee_rate_bps=completion.fee_rate_bps,
             fee_waiver_id=completion.fee_waiver_id,
             duplicate=duplicate,
+        )
+
+    def _unreleased_outcome(self, attempt: TaskAttempt) -> SettlementOutcome:
+        return SettlementOutcome(
+            attempt_id=attempt.id,
+            status=attempt.status.value,
+            completion_id=None,
+            reward_points=0,
+            platform_fee_points=0,
+            fee_rate_bps=attempt.fee_rate_bps,
+            fee_waiver_id=None,
+            duplicate=False,
+            expired=False,
+            released=False,
         )
 
     def _released_outcome(

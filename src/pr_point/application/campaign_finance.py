@@ -12,6 +12,12 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pr_point.application.campaign_anomaly import (
+    AUTO_REVIEW_ELIGIBLE_STATUSES,
+    detect_auto_escrow_anomaly,
+    load_existing_campaign_escrow,
+    route_auto_campaign_to_policy_review,
+)
 from pr_point.application.earn import ACTIVE_ATTEMPT_STATUSES
 from pr_point.application.outbox import enqueue_notification
 from pr_point.domain.enums import (
@@ -23,6 +29,7 @@ from pr_point.domain.enums import (
 from pr_point.domain.ledger import EntrySpec, campaign_refund_key
 from pr_point.infrastructure.db.ledger import WalletLedgerService
 from pr_point.infrastructure.db.models.campaign import (
+    AutoCampaign,
     Campaign,
     CampaignRefundOperation,
     Task,
@@ -47,6 +54,12 @@ async def active_attempt_count(session: AsyncSession, campaign_id: int) -> int:
     ).scalar_one()
 
 
+async def _auto_campaign_for(session: AsyncSession, campaign_id: int) -> AutoCampaign | None:
+    return (
+        await session.execute(select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id))
+    ).scalar_one_or_none()
+
+
 async def refund_unreserved_escrow(
     session: AsyncSession,
     campaign: Campaign,
@@ -59,13 +72,32 @@ async def refund_unreserved_escrow(
     Active reservations have already moved their gross amount into attempt
     escrow, so the campaign-escrow balance is precisely the unreserved part.
     A zero balance creates no refund row and no ledger transaction.
+
+    An anomalous auto campaign is routed to policy review instead of refunded
+    and its missing campaign escrow account is never recreated.
     """
     ledger = WalletLedgerService(session)
-    escrow = await ledger.get_or_create_account(
-        owner_type=WalletOwnerType.CAMPAIGN,
-        owner_id=campaign.id,
-        account_type=WalletAccountType.CAMPAIGN_ESCROW,
-    )
+    auto_campaign = await _auto_campaign_for(session, campaign.id)
+    if auto_campaign is not None:
+        anomaly = await detect_auto_escrow_anomaly(session, campaign)
+        if anomaly is not None:
+            if campaign.status in AUTO_REVIEW_ELIGIBLE_STATUSES:
+                await route_auto_campaign_to_policy_review(
+                    session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+            return 0
+        escrow = await load_existing_campaign_escrow(session, campaign.id)
+        if escrow is None:
+            return 0
+    else:
+        escrow = await ledger.get_or_create_account(
+            owner_type=WalletOwnerType.CAMPAIGN,
+            owner_id=campaign.id,
+            account_type=WalletAccountType.CAMPAIGN_ESCROW,
+        )
     owner_account = await ledger.get_or_create_account(
         owner_type=WalletOwnerType.USER,
         owner_id=campaign.owner_id,
@@ -129,6 +161,19 @@ async def maybe_finalize_cancellation(
     await session.flush()
     if await active_attempt_count(session, campaign.id) > 0:
         return 0
+
+    auto_campaign = await _auto_campaign_for(session, campaign.id)
+    if auto_campaign is not None:
+        anomaly = await detect_auto_escrow_anomaly(session, campaign, flush=False)
+        if anomaly is not None:
+            if campaign.status in AUTO_REVIEW_ELIGIBLE_STATUSES:
+                await route_auto_campaign_to_policy_review(
+                    session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+            return 0
 
     refunded = await refund_unreserved_escrow(
         session,

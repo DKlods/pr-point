@@ -91,15 +91,16 @@ stateDiagram-v2
 | `validating` | `rejected` | Validation failed | Reason stored; notify owner; no Points moved |
 | `validating` | `draft` | Owner edits after rejection | Clear validation state |
 | `validating` | `cancelled` | Owner abandons | No financial movement |
-| `active` | `draining` | No new attempt can be accepted: permanent exhaustion (auto `C >= M`; manual capacity/capacity-budget exhaustion), escrow below one gross cost without reservation pressure, `expires_at` passed, or owner cancel requested. Temporary auto reservation pressure (`C < M` and `C + A >= M`) does **not** enter `draining` | Stop new attempts; store `draining_started_at`; keep existing attempts. For auto exhaustion, deactivate `AutoCampaign` and increment `queue_epoch` |
+| `active` | `draining` | No new attempt can be accepted: for auto campaigns permanent exhaustion (`C >= M`) or `expires_at` passed/owner cancel requested (never temporary reservation pressure `C < M` and `C + A >= M`, and never an escrow invariant anomaly); for manual campaigns capacity/capacity-budget exhaustion, escrow below one gross cost without reservation pressure, expiry, or owner cancel requested | Stop new attempts; store `draining_started_at`; keep existing attempts. For auto exhaustion, deactivate `AutoCampaign` and increment `queue_epoch`. Auto escrow invariant anomalies pause for policy review instead |
+| `active` | `paused` | Auto escrow invariant anomaly (`C < M` outside reservation pressure with `R < G` unreconciled by `R + E + F + C*G = B0`, negative balance, or missing campaign-escrow account): fail closed to `PAUSED`/`policy_review`, `pause_detail = escrow_anomaly_policy_review`; deactivate `AutoCampaign` and increment `queue_epoch` once; preserve remaining/attempt escrow with no automatic refund or ledger movement; pause active/paused tasks and record audit/support ticket/owner outbox; active attempts resolve normally; owner Resume rejected; only privileged review may clear |
 | `active` | `paused` | Owner/admin/bot access loss/report/budget | Hide tasks from Earn; store `pause_reason`; existing attempts follow grace policy |
 | `active` | `cancelled` | Owner/admin; reason | Enter cancellation: stop new attempts; refund unreserved escrow; pending reserves resolved first |
 | `active` | `expired` | `now() >= expires_at` | Stop new attempts; refund unreserved; pending reserves grace/expiry |
-| `paused` | `active` | Owner action; fresh access/target/budget/policy check | Show tasks; clear pause reason; audit |
+| `paused` | `active` | Owner action; fresh access/target/budget/policy check; not a `policy_review`/review hold | Show tasks; clear pause reason; audit |
 | `paused` | `draining` | Resume succeeds but no capacity remains | No new attempts; notify owner |
 | `paused` | `cancelled` | Owner/admin; reason | Refund unreserved; pending reserves resolved |
 | `draining` | `active` | Transition was automatic; capacity/budget available again; no human pause/cancel; not expired | Show tasks; record the trigger in structured logs (no `campaign_status_events` yet, ADR-063) |
-| `draining` | `completed` | Target reached or conclusively exhausted (auto: `C >= M` only); **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder once; close task. Releasing the final attempt finalizes a capacity drain; repeated finalization is idempotent and never refunds twice |
+| `draining` | `completed` | Target reached or conclusively exhausted (auto: `C >= M` independently established and no escrow invariant anomaly); **no attempt in started/waiting/submitted/pending_retention**; all attempt escrows zero | Final reconciliation; refund remainder once; close task. Releasing the final attempt finalizes a capacity drain; repeated finalization is idempotent and never refunds twice. An auto escrow anomaly routes to `paused`/`policy_review` with no refund |
 | `draining` | `cancelled` | Owner/admin finalizes cancellation | Refund remaining unreserved escrow after reserves resolve |
 | `draining` | `expired` | `now() >= expires_at` and no reservations | Refund unreserved; close |
 | `completed` | `active` | Budget increase; not expired; access valid | Fund additional escrow; recalculate capacity |
@@ -1321,7 +1322,7 @@ Rules implemented:
 - The attempt escrow account is owned by the attempt ID; a sequence value is reserved before insert so no other attempt can share the account.
 - `task_attempt_settlement:{attempt_id}` and `task_attempt_release:{attempt_id}` make settlement/release idempotent. A second terminal call observes `settled`/`failed`/`expired` and returns without posting.
 - Fee waiver selection is evaluated inside settlement using `settled_at`. The attempt's base `fee_rate_bps` remains unchanged as historical evidence.
-- `active` campaigns become `draining` when capacity, escrow, or expiry removes the last usable slot; `completed` is set only when `completed_count` reaches capacity. No new attempt is created from `draining`, but outstanding attempts may settle or release.
+- For manual campaigns, `active` campaigns become `draining` when capacity, escrow, or expiry removes the last usable slot, and `completed` is set only when `completed_count` reaches capacity. No new attempt is created from `draining`, but outstanding attempts may settle or release. Auto campaigns follow the reservation-aware rules in section 27: capacity `draining` only at `C >= M`, temporary reservation pressure stays `active`, and escrow invariant anomalies pause for `policy_review`.
 - Referral rewards are created only after a completion exists and are funded from `marketing_budget` when possible; otherwise they are stored as accrued `referral_payable` liability.
 
 ### 24.2 Permission loss and restoration
@@ -1364,7 +1365,7 @@ A temporary Telegram API failure is not a `my_chat_member` access-loss event and
 | — | Wizard final confirmation + funding | `active` | Draft and task are created in the same transaction; task becomes active. |
 | `active` | Owner pause | `paused` | Task becomes `paused`; listing stops immediately. |
 | `paused` | Owner resume | `active` | Allowed only for `pause_reason = owner_paused`, target structurally valid, not expired, and escrow ≥ one gross cost. |
-| `active` | Budget exhausted | `draining` | Existing settlement behavior; no new attempts. |
+| `active` (manual) | Budget exhausted | `draining` | Existing manual-campaign settlement behavior; no new attempts. Auto campaigns never treat an escrow discrepancy as generic budget exhaustion or enter `draining` with `C < M` |
 | `active` / `paused` / `draining` | Owner cancellation | `cancelled` or `draining` | Immediate `cancelled` when no active reservation; otherwise `draining` + `cancellation_requested_at`. |
 | `draining` (cancellation pending) | Last reservation resolves | `cancelled` | Shared finalizer refunds the newly unreserved escrow once. |
 | `active` / `paused` / `draining` | Cancellation while reservations exist | `draining` | Existing attempts settle or release normally. |
@@ -1559,18 +1560,28 @@ channel_post
   |-- active campaign -> bounded work queue (queue_full -> terminal deferred_queue_full + notice)
   v
 worker leases work and revalidates source/campaign/epoch/post/work/campaign/task
+  |-- campaign already policy_review -> CANCELLED failure_code=escrow_anomaly_policy_review
+  |-- stale epoch / inactive campaign -> CANCELLED campaign_inactive
+  |-- escrow invariant anomaly (missing/negative account, or C < M outside pressure
+  |     with R < G unreconciled by R + E + F + C*G = B0)
+  |     -> route campaign PAUSED/policy_review (AutoCampaign inactive, queue_epoch += 1,
+  |        audit + policy_review ticket + owner outbox pause notice; no refund or ledger movement)
+  |     -> FAILED failure_code=escrow_anomaly_policy_review, no task
   |-- username_stale/mismatch -> CANCELLED failure_code=username_stale
+  |-- deferral expired -> EXPIRED failure_code=deferral_expired
   |-- C >= M -> AutoCampaign deactivated + queue_epoch += 1 -> SKIPPED capacity_reached
   |-- C < M and C + A >= M -> PENDING failure_code=reservation_pressure, attempt_count += 1,
   |                             lease cleared, next_attempt_at += backoff (bounded by deferral age)
-  |-- budget unavailable (no pressure) -> SKIPPED budget_unavailable
+  |-- post edited -> CANCELLED failure_code=post_edited
   |-- otherwise -> create task with URL from verified_username -> work task_created
 ```
 
 - **Temporary reservation pressure** (`C < M` and `C + A >= M`): campaign stays `ACTIVE`, `AutoCampaign.is_active = true`, epoch unchanged; new Starts are rejected with reservation pressure; posting work defers and retries; a released attempt reopens capacity, so deferred/new work proceeds with no refund or completion.
-- **Permanent exhaustion** (`C >= M`): no new ingestion/task creation; `AutoCampaign` deactivated and `queue_epoch` incremented; existing live attempts resolve normally; the campaign transitions to `completed` only at `C >= M` with zero active reservations, and `B0 mod G` is refunded once.
+- **Permanent exhaustion** (`C >= M`): no new ingestion/task creation; `AutoCampaign` deactivated and `queue_epoch` incremented; existing live attempts resolve normally; the campaign transitions to `completed` only at `C >= M` with zero active reservations and no invariant anomaly, and `B0 mod G` is refunded once.
+- **Escrow invariant anomaly** (`C < M` outside reservation pressure with `R < G` that does not reconcile via `R + E + F + C*G = B0`, negative escrow balance, or missing campaign-escrow account): fail closed to `PAUSED` with `pause_reason = policy_review` and `pause_detail = escrow_anomaly_policy_review`; deactivate `AutoCampaign` and increment `queue_epoch` once; reject new Starts/task creation; preserve remaining and active-attempt escrow with no automatic refund or compensating ledger movement; active attempts resolve under normal settlement/release rules; pause active/paused tasks; persist an `AdminAuditLog`, an open `policy_review` `SupportTicket`, and one idempotent owner outbox notice; residual pending work is swept as `CANCELLED` with the anomaly failure code. Owner Resume/cancel/expire cannot clear or bypass the pause; only the privileged policy-review/resolution path may clear it. Locked Start routes a persisted anomaly to the same review state before rejecting, without leaving partial attempt/escrow rows, and a missing escrow account is never recreated. No residual capacity-related auto `DRAINING` state with `C < M` is allowed.
 - **Expiry drain**: `pause_detail = expiry_pending`, `cancellation_requested_at` set, unreserved escrow refunded immediately, live reservations resolve under normal rules, final state `expired` at zero active attempts.
 - **Cancellation drain**: `cancellation_requested_at` set, unreserved escrow refunded immediately, live reservations resolve under normal rules, final state `cancelled` at zero active attempts.
+- Manual campaigns retain the generic escrow-exhaustion behavior (`draining` + `budget_exhausted`); the auto anomaly and reservation-pressure rules above do not change manual-campaign semantics.
 
 ### 27.3 Auto campaign wizard
 
@@ -1585,8 +1596,9 @@ worker leases work and revalidates source/campaign/epoch/post/work/campaign/task
 
 - Discovery is non-locking. Locks then follow `User -> AutoSourceConnection -> AutoCampaign -> Campaign -> Task -> TaskAttempt` (child evidence after attempt); attempt ownership and task linkage are revalidated after locking.
 - Reaction, manual-submission, and Web App paths use the same `lock_attempt_context`; `view_post` discovery is non-locking before settlement.
-- A capacity-related drain finalizes on the release that leaves zero active reservations and `C >= M` (auto); finalization is idempotent and completion remainder refund is issued at most once.
-- Expiry/cancellation drains keep their explicit reason and are finalized by `maybe_finalize_cancellation` only when no active reservation remains.
+- A capacity-related drain finalizes on the release that leaves zero active reservations and `C >= M` (auto); finalization is idempotent and completion remainder refund is issued at most once. Auto anomaly classification runs before release and finalization/refund transitions: missing/negative/unreconciled escrow routes the campaign to `PAUSED`/`policy_review` with no refund, compensating ledger movement, or recreated escrow account; active attempts still resolve normally, and duplicate settlement/completion early returns apply the same anomaly route.
+- Auto-campaign completion requires `C >= M` independently established with no escrow invariant anomaly; a capacity-related auto drain with `C < M` never stays or finalizes as `DRAINING`/`COMPLETED`. Residual queued work for an inactive policy-review campaign sweeps with `failure_code = escrow_anomaly_policy_review`.
+- Expiry/cancellation drains keep their explicit reason and are finalized by `maybe_finalize_cancellation` only when no active reservation remains; auto finalization checks for an escrow anomaly before refunding or closing, while manual campaigns keep their existing behavior.
 
 ### 27.5 Polling singleton liveness and offset safety
 

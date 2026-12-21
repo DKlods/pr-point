@@ -16,6 +16,12 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pr_point.application.auto_sources import source_username_is_safe
+from pr_point.application.campaign_anomaly import (
+    detect_auto_escrow_anomaly,
+    is_policy_review_campaign,
+    load_existing_campaign_escrow,
+    route_auto_campaign_to_policy_review,
+)
 from pr_point.application.campaign_finance import (
     CANCELLATION_PENDING,
     active_attempt_count,
@@ -941,6 +947,17 @@ class CampaignService:
             auto_campaign = await self._auto_campaign(campaign.id)
             if auto_campaign is None:
                 raise CampaignError("campaign_not_resumable")
+            anomaly = await detect_auto_escrow_anomaly(self.session, campaign)
+            if anomaly is not None:
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+                error = CampaignError("insufficient_budget")
+                error.commit_on_raise = True
+                raise error
             source = await self.session.get(
                 AutoSourceConnection, auto_campaign.source_connection_id
             )
@@ -951,11 +968,19 @@ class CampaignService:
                 or not source_username_is_safe(source)
             ):
                 raise CampaignError("campaign_not_resumable")
-            escrow = await self.ledger.get_or_create_account(
-                owner_type=WalletOwnerType.CAMPAIGN,
-                owner_id=campaign.id,
-                account_type=WalletAccountType.CAMPAIGN_ESCROW,
-            )
+            escrow = await load_existing_campaign_escrow(self.session, campaign.id)
+            if escrow is None:
+                anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=False)
+                if anomaly is not None:
+                    await route_auto_campaign_to_policy_review(
+                        self.session,
+                        campaign,
+                        auto_campaign=auto_campaign,
+                        anomaly=anomaly,
+                    )
+                error = CampaignError("insufficient_budget")
+                error.commit_on_raise = True
+                raise error
             locked = await self.ledger.lock_accounts([escrow.id])
             if (
                 locked[escrow.id].balance < campaign.gross_cost_per_completion
@@ -970,15 +995,42 @@ class CampaignService:
             await self.session.flush()
             return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
         auto_campaign = await self._auto_campaign(campaign.id)
+        if auto_campaign is not None:
+            anomaly = await detect_auto_escrow_anomaly(self.session, campaign)
+            if anomaly is not None:
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+                error = CampaignError("insufficient_budget")
+                error.commit_on_raise = True
+                raise error
         if auto_campaign is not None and not await self._auto_source_reconnected(campaign.id):
             # An explicitly owner-paused auto campaign must still fail closed
             # when its source became stale or lost membership while paused.
             raise CampaignError("campaign_not_resumable")
-        escrow = await self.ledger.get_or_create_account(
-            owner_type=WalletOwnerType.CAMPAIGN,
-            owner_id=campaign.id,
-            account_type=WalletAccountType.CAMPAIGN_ESCROW,
-        )
+        if auto_campaign is not None:
+            escrow = await load_existing_campaign_escrow(self.session, campaign.id)
+            if escrow is None:
+                anomaly = await detect_auto_escrow_anomaly(self.session, campaign, flush=False)
+                if anomaly is not None:
+                    await route_auto_campaign_to_policy_review(
+                        self.session,
+                        campaign,
+                        auto_campaign=auto_campaign,
+                        anomaly=anomaly,
+                    )
+                error = CampaignError("insufficient_budget")
+                error.commit_on_raise = True
+                raise error
+        else:
+            escrow = await self.ledger.get_or_create_account(
+                owner_type=WalletOwnerType.CAMPAIGN,
+                owner_id=campaign.id,
+                account_type=WalletAccountType.CAMPAIGN_ESCROW,
+            )
         locked = await self.ledger.lock_accounts([escrow.id])
         if locked[escrow.id].balance < campaign.gross_cost_per_completion and (
             auto_campaign is None
@@ -1115,6 +1167,10 @@ class CampaignService:
             CampaignStatus.EXPIRED,
         }:
             raise CampaignError("campaign_not_cancellable")
+        if is_policy_review_campaign(campaign):
+            # Only the privileged policy-review/resolution path may clear a
+            # policy-review pause; owner cancellation cannot bypass it.
+            raise CampaignError("campaign_not_cancellable")
         now = await self.clock.now(self.session)
         if campaign.status is CampaignStatus.DRAFT:
             campaign.status = CampaignStatus.CANCELLED
@@ -1126,6 +1182,25 @@ class CampaignService:
             await self._disable_auto_campaign(campaign.id)
             await self.session.flush()
             return CampaignActionResult(campaign.id, campaign.status.value, changed=True)
+
+        auto_campaign = await self._auto_campaign(campaign.id)
+        if auto_campaign is not None:
+            anomaly = await detect_auto_escrow_anomaly(self.session, campaign)
+            if anomaly is not None:
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+                await self.session.flush()
+                return CampaignActionResult(
+                    campaign.id,
+                    campaign.status.value,
+                    changed=True,
+                    refunded=0,
+                    pending=False,
+                )
 
         campaign.cancellation_requested_at = campaign.cancellation_requested_at or now
         campaign.pause_reason = None
@@ -1205,10 +1280,30 @@ class CampaignService:
             raise CampaignError("campaign_not_found")
         if campaign.status is CampaignStatus.EXPIRED:
             return CampaignActionResult(campaign.id, campaign.status.value, changed=False)
+        if is_policy_review_campaign(campaign):
+            return CampaignActionResult(campaign.id, campaign.status.value, changed=False)
         if campaign.status is not CampaignStatus.ACTIVE:
             return CampaignActionResult(campaign.id, campaign.status.value, changed=False)
         tasks = await self._lock_tasks(campaign.id)
         await self._lock_active_attempts(campaign.id)
+        auto_campaign = await self._auto_campaign(campaign.id)
+        if auto_campaign is not None:
+            anomaly = await detect_auto_escrow_anomaly(self.session, campaign)
+            if anomaly is not None:
+                await route_auto_campaign_to_policy_review(
+                    self.session,
+                    campaign,
+                    auto_campaign=auto_campaign,
+                    anomaly=anomaly,
+                )
+                await self.session.flush()
+                return CampaignActionResult(
+                    campaign.id,
+                    campaign.status.value,
+                    changed=True,
+                    refunded=0,
+                    pending=False,
+                )
         now = await self.clock.now(self.session)
         campaign.cancellation_requested_at = campaign.cancellation_requested_at or now
         campaign.pause_reason = None

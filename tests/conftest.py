@@ -160,6 +160,7 @@ async def clean_db(db_engine: AsyncEngine) -> None:
                 "task_submissions, user_hidden_tasks, reports, notification_outbox, "
                 "cheques, cheque_claims, "
                 "fee_waivers, managed_chats, processed_updates, "
+                "admin_audit_logs, support_tickets, "
                 "auto_campaigns, auto_campaign_posts, "
                 "auto_campaign_work, auto_source_posts, auto_source_requests, "
                 "auto_source_connections, telegram_update_inbox "
