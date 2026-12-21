@@ -176,10 +176,11 @@ async def detect_auto_escrow_anomaly(
     """Classify an auto-campaign escrow state for the current ``(C, A)``.
 
     Missing escrow accounts and negative balances are always anomalous.
-    ``0 <= R < G`` is anomalous only when ``C < M``, every remaining slot is
-    not already held by a live reservation, and the staged-refund/invariant
-    equation does not reconcile the balance. When ``C >= M`` a sub-``G``
-    balance is the expected integer completion remainder, never an anomaly.
+    ``0 <= R < G`` is anomalous whenever ``C < M`` and the financial invariant
+    ``R + E + F + C*G = B0`` does not reconcile, even under reservation
+    pressure: pressure explains a low unreserved balance only when the total
+    accounting still balances. When ``C >= M`` a sub-``G`` balance is the
+    expected integer completion remainder, never an anomaly.
     """
     if flush:
         await session.flush()
@@ -204,7 +205,6 @@ async def detect_auto_escrow_anomaly(
     elif escrow.balance < campaign.gross_cost_per_completion:
         anomalous = (
             completed_total < campaign.max_completions
-            and not reservation_pressure
             and not await _escrow_invariant_reconciles(
                 session,
                 campaign,

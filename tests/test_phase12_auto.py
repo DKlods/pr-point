@@ -2401,6 +2401,23 @@ async def _corrupt_campaign_escrow_balance(
         assert result.rowcount == 1
 
 
+async def _corrupt_attempt_escrow_balance(
+    session_factory, attempt_id: int, *, balance: int
+) -> None:
+    """Test-only invariant violation: detach an attempt escrow from its ledger."""
+    async with UnitOfWork(session_factory) as uow:
+        result = await uow.session.execute(
+            text(
+                "UPDATE wallet_accounts SET balance = :balance "
+                "WHERE id = ("
+                "SELECT escrow_account_id FROM task_attempts WHERE id = :attempt_id"
+                ")"
+            ),
+            {"balance": balance, "attempt_id": attempt_id},
+        )
+        assert result.rowcount == 1
+
+
 async def _remove_campaign_escrow_account(session_factory, campaign_id: int) -> None:
     """Test-only invariant violation: delete the campaign escrow account.
 
@@ -2965,6 +2982,271 @@ async def test_missing_auto_escrow_account_start_fails_closed_to_policy_review(
                 select(WalletAccount.balance).where(WalletAccount.id == account_id)
             )
         ).scalar_one() == owner_balance_before
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+
+async def test_reservation_pressure_with_unreconciled_attempt_escrow_routes_policy_review(
+    clean_db, session_factory
+) -> None:
+    async with UnitOfWork(session_factory) as uow:
+        owner, account_id = await funded_owner(uow.session, 30240, amount=500)
+        worker = await make_user(uow.session, 30241)
+        source = await make_source(uow.session, owner.id)
+        campaign = await create_auto_campaign(
+            uow.session,
+            owner.id,
+            source.id,
+            key="pressure-anomaly",
+            budget=105,
+            gross=50,
+        )
+        campaign_id, owner_id = campaign.id, owner.id
+        owner_telegram_id, worker_id = owner.telegram_id, worker.id
+        await ingest_channel_post(
+            uow.session, event=post_event(241, update_id=2041), max_queue_rows=100
+        )
+        await ingest_channel_post(
+            uow.session, event=post_event(242, update_id=2042), max_queue_rows=100
+        )
+    await process_due_auto_work(session_factory)
+    t0 = datetime.now(UTC)
+    async with session_factory() as session:
+        task_ids = list(
+            (
+                await session.execute(
+                    select(Task.id).where(Task.campaign_id == campaign_id).order_by(Task.id)
+                )
+            ).scalars()
+        )
+        epoch_before = (
+            await session.execute(
+                select(AutoCampaign.queue_epoch).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+    assert len(task_ids) == 2
+
+    attempt_ids: list[int] = []
+    for index, task_id in enumerate(task_ids):
+        async with UnitOfWork(session_factory) as uow:
+            start = await EarnService(
+                uow.session,
+                view_confirm_secret="secret",
+                clock=FixedClock(t0 + timedelta(seconds=index)),
+            ).create_attempt(worker_id, task_id, ttl_minutes=30)
+            attempt_ids.append(start.attempt_id)
+
+    async with session_factory() as session:
+        # Valid pressure before the fixture discrepancy: C=0, A=2, R=5, E=100.
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(
+                select(func.coalesce(func.sum(WalletAccount.balance), 0)).where(
+                    WalletAccount.owner_type == WalletOwnerType.ATTEMPT,
+                    WalletAccount.owner_id.in_(attempt_ids),
+                    WalletAccount.account_type == WalletAccountType.ATTEMPT_ESCROW,
+                    WalletAccount.currency == "PTS",
+                )
+            )
+        ).scalar_one() == 100
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert auto.is_active is True
+        assert auto.queue_epoch == epoch_before
+
+    # Queue two more posts while the campaign is under valid pressure, then
+    # corrupt one attempt escrow so R + E + F + C*G = 100 != B0 = 105.
+    async with UnitOfWork(session_factory) as uow:
+        first_post = await ingest_channel_post(
+            uow.session, event=post_event(243, update_id=2043), max_queue_rows=100
+        )
+        second_post = await ingest_channel_post(
+            uow.session, event=post_event(244, update_id=2044), max_queue_rows=100
+        )
+        assert first_post is not None and second_post is not None
+        queued_post_ids = (first_post.id, second_post.id)
+    async with session_factory() as session:
+        work_ids = list(
+            (
+                await session.execute(
+                    select(AutoCampaignWork.id)
+                    .where(AutoCampaignWork.source_post_id.in_(queued_post_ids))
+                    .order_by(AutoCampaignWork.id)
+                )
+            ).scalars()
+        )
+    assert len(work_ids) == 2
+    await _corrupt_attempt_escrow_balance(session_factory, attempt_ids[0], balance=45)
+    async with session_factory() as session:
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(
+                select(func.coalesce(func.sum(WalletAccount.balance), 0)).where(
+                    WalletAccount.owner_type == WalletOwnerType.ATTEMPT,
+                    WalletAccount.owner_id.in_(attempt_ids),
+                    WalletAccount.account_type == WalletAccountType.ATTEMPT_ESCROW,
+                    WalletAccount.currency == "PTS",
+                )
+            )
+        ).scalar_one() == 95
+        ledger_before = int(
+            (await session.execute(text("SELECT count(*) FROM ledger_transactions"))).scalar_one()
+        )
+        owner_balance_before = int(
+            (
+                await session.execute(
+                    select(WalletAccount.balance).where(WalletAccount.id == account_id)
+                )
+            ).scalar_one()
+        )
+        task_count_before = (
+            await session.execute(
+                select(func.count()).select_from(Task).where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        attempt_count_before = (
+            await session.execute(
+                select(func.count())
+                .select_from(TaskAttempt)
+                .join(Task, Task.id == TaskAttempt.task_id)
+                .where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert task_count_before == 2
+        assert attempt_count_before == 2
+
+    # Reservation pressure alone cannot excuse the unreconciled invariant: the
+    # Worker fails closed instead of deferring or creating a task.
+    created = await process_due_auto_work(session_factory, limit=1)
+    assert created == 0
+    async with session_factory() as session:
+        assert (
+            await session.execute(
+                select(func.count()).select_from(Task).where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one() == 2
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(TaskAttempt)
+                .join(Task, Task.id == TaskAttempt.task_id)
+                .where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one() == 2
+        work = await session.get(AutoCampaignWork, work_ids[0])
+        assert work is not None
+        assert work.status is AutoWorkStatus.FAILED
+        assert work.failure_code == ANOMALY_CODE
+        assert work.terminal_at is not None
+        assert work.lease_owner is None
+        residual = await session.get(AutoCampaignWork, work_ids[1])
+        assert residual is not None
+        assert residual.status is AutoWorkStatus.PENDING
+        assert residual.queue_epoch == epoch_before
+        campaign = await session.get(Campaign, campaign_id)
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert campaign is not None
+        assert campaign.status is CampaignStatus.PAUSED
+        assert campaign.pause_reason is PauseReason.POLICY_REVIEW
+        assert campaign.pause_detail == ANOMALY_CODE
+        assert campaign.draining_started_at is None
+        assert campaign.closed_at is None
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        tasks = list(
+            (
+                await session.execute(
+                    select(Task).where(Task.campaign_id == campaign_id).order_by(Task.id)
+                )
+            ).scalars()
+        )
+        assert all(task.status is TaskStatus.PAUSED for task in tasks)
+        assert all(task.pause_reason is PauseReason.POLICY_REVIEW for task in tasks)
+        assert all(task.pause_detail == ANOMALY_CODE for task in tasks)
+        assert await _campaign_escrow_balance(session, campaign_id) == 5
+        assert (
+            await session.execute(
+                select(func.coalesce(func.sum(WalletAccount.balance), 0)).where(
+                    WalletAccount.owner_type == WalletOwnerType.ATTEMPT,
+                    WalletAccount.owner_id.in_(attempt_ids),
+                    WalletAccount.account_type == WalletAccountType.ATTEMPT_ESCROW,
+                    WalletAccount.currency == "PTS",
+                )
+            )
+        ).scalar_one() == 95
+        assert (
+            await session.execute(select(func.count()).select_from(CampaignRefundOperation))
+        ).scalar_one() == 0
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
+        assert (
+            await session.execute(
+                select(WalletAccount.balance).where(WalletAccount.id == account_id)
+            )
+        ).scalar_one() == owner_balance_before
+        await _assert_policy_review_records(
+            session,
+            campaign_id=campaign_id,
+            owner_id=owner_id,
+            owner_telegram_id=owner_telegram_id,
+        )
+
+    # Residual work from the invalidated epoch is swept with the anomaly reason
+    # and still creates no task, attempt, refund, or ledger movement.
+    cancelled = await sweep_auto_work(session_factory)
+    assert cancelled == 1
+    assert await process_due_auto_work(session_factory) == 0
+    async with session_factory() as session:
+        residual = await session.get(AutoCampaignWork, work_ids[1])
+        assert residual is not None
+        assert residual.status is AutoWorkStatus.CANCELLED
+        assert residual.failure_code == ANOMALY_CODE
+        assert residual.terminal_at is not None
+        assert (
+            await session.execute(
+                select(func.count()).select_from(Task).where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one() == 2
+        assert (
+            await session.execute(
+                select(func.count())
+                .select_from(TaskAttempt)
+                .join(Task, Task.id == TaskAttempt.task_id)
+                .where(Task.campaign_id == campaign_id)
+            )
+        ).scalar_one() == 2
+        auto = (
+            await session.execute(
+                select(AutoCampaign).where(AutoCampaign.campaign_id == campaign_id)
+            )
+        ).scalar_one()
+        assert auto.is_active is False
+        assert auto.queue_epoch == epoch_before + 1
+        assert (
+            int(
+                (
+                    await session.execute(text("SELECT count(*) FROM ledger_transactions"))
+                ).scalar_one()
+            )
+            == ledger_before
+        )
         await _assert_policy_review_records(
             session,
             campaign_id=campaign_id,
